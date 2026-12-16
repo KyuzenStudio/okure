@@ -366,8 +366,8 @@ impl CentroidFallbackEst {
             let key = lbl.round() as i64;
             let entry = sums.entry(key).or_insert_with(|| (0, vec![0.0; x.cols]));
             entry.0 += 1;
-            for col in 0..x.cols {
-                entry.1[col] += x.get(row, col);
+            for (col, sum) in entry.1.iter_mut().enumerate().take(x.cols) {
+                *sum += x.get(row, col);
             }
         }
         let mut centroids = Vec::with_capacity(sums.len());
