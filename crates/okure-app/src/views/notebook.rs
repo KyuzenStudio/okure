@@ -1,0 +1,1608 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, img, prelude::FluentBuilder, px,
+};
+use okure_core::notebook::{Cell, CellKind, CellOutput, NotebookDoc, ScriptLanguage};
+use okure_kernels::{
+    AnsiSpan, ExecuteRequest, KernelEvent, KernelLanguage, KernelSession, KernelStatus,
+    LocalZmqKernelSession, parse_ansi, try_parse_html_table,
+};
+use serde_json::Value;
+
+use crate::runtime::spawn_tokio_channel;
+use crate::state::KernelEntry;
+use crate::theme::{OkurePalette, ansi_color_to_hsla};
+
+/// Events emitted by [`NotebookView`] to `OkureShell`.
+#[derive(Debug, Clone)]
+pub enum NotebookViewEvent {
+    DirtyChanged(bool),
+    Saved(PathBuf),
+    VariablesUpdated(Vec<okure_kernels::VariableInfo>),
+    RunOvernightKaggleRequested {
+        title: String,
+        notebook: Box<NotebookDoc>,
+    },
+    ActiveKernelChanged(Option<String>),
+}
+
+struct CellEntry {
+    id: String,
+    kind: CellKind,
+    execution_count: Option<u32>,
+    outputs: Vec<CellOutput>,
+    editor: Entity<EditorState>,
+    markdown_editing: bool,
+    running: bool,
+    queued: bool,
+    elapsed_ms: Option<u64>,
+    metadata: serde_json::Map<String, Value>,
+    _sub: Subscription,
+}
+
+enum ExecutionStreamMsg {
+    Kernel(KernelEvent),
+    SessionStarted(Arc<dyn KernelSession>),
+    Variables(Vec<okure_kernels::VariableInfo>),
+    Finished(Result<(), String>),
+}
+
+/// Polyglot interactive notebook view supporting `.ipynb` v4 and `# %%` / `// %%` percent scripts.
+pub struct NotebookView {
+    focus_handle: FocusHandle,
+    file_path: Option<PathBuf>,
+    script_language: ScriptLanguage,
+    is_percent_script: bool,
+    metadata: okure_core::notebook::NotebookMetadata,
+    cells: Vec<CellEntry>,
+    selected_cell: usize,
+    available_kernels: Vec<KernelEntry>,
+    selected_kernel_idx: Option<usize>,
+    exec_queue: VecDeque<usize>,
+    is_executing: bool,
+    active_cell_idx: Option<usize>,
+    active_run_started: Option<Instant>,
+    dirty: bool,
+    status_message: Option<String>,
+}
+
+impl EventEmitter<NotebookViewEvent> for NotebookView {}
+
+impl Focusable for NotebookView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl NotebookView {
+    /// Creates a [`NotebookView`] from an existing [`NotebookDoc`] and optional file path.
+    pub fn new(
+        doc: NotebookDoc,
+        file_path: Option<PathBuf>,
+        is_percent_script: bool,
+        available_kernels: Vec<KernelEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let script_language = infer_script_language(&doc, file_path.as_deref());
+        let mut cells = Vec::with_capacity(doc.cells.len().max(1));
+        for cell in doc.cells {
+            cells.push(Self::build_cell_entry(cell, script_language, window, cx));
+        }
+        if cells.is_empty() {
+            cells.push(Self::build_cell_entry(
+                Cell::code(""),
+                script_language,
+                window,
+                cx,
+            ));
+        }
+
+        let selected_kernel_idx =
+            pick_matching_kernel(&available_kernels, script_language.kernel_language());
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            file_path,
+            script_language,
+            is_percent_script,
+            metadata: doc.metadata,
+            cells,
+            selected_cell: 0,
+            available_kernels,
+            selected_kernel_idx,
+            exec_queue: VecDeque::new(),
+            is_executing: false,
+            active_cell_idx: None,
+            active_run_started: None,
+            dirty: false,
+            status_message: None,
+        }
+    }
+
+    fn build_cell_entry(
+        cell: Cell,
+        script_language: ScriptLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CellEntry {
+        let lang_name = match cell.kind {
+            CellKind::Code => match script_language {
+                ScriptLanguage::Python => "python",
+                ScriptLanguage::Rust => "rust",
+                _ => "python",
+            },
+            CellKind::Markdown => "markdown",
+            CellKind::Raw => "text",
+        };
+        let is_code = cell.kind == CellKind::Code;
+        let markdown_editing = cell.kind == CellKind::Markdown && cell.source.trim().is_empty();
+        let source = cell.source;
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang_name)
+                .line_number(is_code)
+                .default_value(source)
+        });
+        let cell_id = cell.id.clone();
+        let sub = cx.subscribe_in(&editor, window, |this, _, event, _window, cx| {
+            if matches!(event, InputEvent::Change) && !this.dirty {
+                this.dirty = true;
+                cx.emit(NotebookViewEvent::DirtyChanged(true));
+                cx.notify();
+            }
+        });
+        CellEntry {
+            id: cell_id,
+            kind: cell.kind,
+            execution_count: cell.execution_count,
+            outputs: cell.outputs,
+            editor,
+            markdown_editing,
+            running: false,
+            queued: false,
+            elapsed_ms: None,
+            metadata: cell.metadata,
+            _sub: sub,
+        }
+    }
+
+    /// Updates the list of discovered/active kernels known to the notebook picker.
+    pub fn set_available_kernels(&mut self, kernels: Vec<KernelEntry>, cx: &mut Context<Self>) {
+        let prev_id = self
+            .selected_kernel_idx
+            .and_then(|i| self.available_kernels.get(i))
+            .map(|k| k.id.clone());
+        self.available_kernels = kernels;
+        self.selected_kernel_idx = prev_id
+            .and_then(|id| self.available_kernels.iter().position(|k| k.id == id))
+            .or_else(|| {
+                pick_matching_kernel(
+                    &self.available_kernels,
+                    self.script_language.kernel_language(),
+                )
+            });
+        cx.notify();
+    }
+
+    /// Snapshots the notebook cells into an [`okure_core::notebook::NotebookDoc`].
+    pub fn to_notebook_doc(&self, cx: &gpui_kit::App) -> NotebookDoc {
+        let mut doc = NotebookDoc::new_for_language(self.script_language);
+        doc.metadata = self.metadata.clone();
+        doc.cells = self
+            .cells
+            .iter()
+            .map(|entry| Cell {
+                id: entry.id.clone(),
+                kind: entry.kind,
+                source: entry.editor.read(cx).value().to_string(),
+                execution_count: entry.execution_count,
+                outputs: entry.outputs.clone(),
+                metadata: entry.metadata.clone(),
+            })
+            .collect();
+        doc
+    }
+
+    /// Saves the notebook to disk in `.ipynb` v4 or `# %%` / `// %%` percent-script format.
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(ref path) = self.file_path else {
+            self.status_message = Some("No file path assigned yet".to_string());
+            cx.notify();
+            return;
+        };
+
+        let doc = self.to_notebook_doc(cx);
+        let serialized = if self.is_percent_script {
+            Ok(doc.to_percent_script(self.script_language))
+        } else {
+            doc.to_ipynb_string().map_err(|e| e.to_string())
+        };
+
+        match serialized {
+            Ok(body) => match fs::write(path, body) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.status_message = Some("Saved".to_string());
+                    cx.emit(NotebookViewEvent::DirtyChanged(false));
+                    cx.emit(NotebookViewEvent::Saved(path.clone()));
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("Save error: {err}"));
+                    cx.notify();
+                }
+            },
+            Err(err) => {
+                self.status_message = Some(format!("Serialize error: {err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_cell(&mut self, kind: CellKind, window: &mut Window, cx: &mut Context<Self>) {
+        let cell = match kind {
+            CellKind::Code => Cell::code(""),
+            CellKind::Markdown => Cell::markdown("## Section"),
+            CellKind::Raw => Cell::raw(""),
+        };
+        let mut entry = Self::build_cell_entry(cell, self.script_language, window, cx);
+        if kind == CellKind::Markdown {
+            entry.markdown_editing = true;
+        }
+        let editor_focus = entry.editor.read(cx).focus_handle(cx);
+        let insert_idx = (self.selected_cell + 1).min(self.cells.len());
+        self.cells.insert(insert_idx, entry);
+        self.selected_cell = insert_idx;
+        self.dirty = true;
+        editor_focus.focus(window, cx);
+        cx.emit(NotebookViewEvent::DirtyChanged(true));
+        cx.notify();
+    }
+
+    fn delete_cell(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.cells.len() <= 1 || idx >= self.cells.len() {
+            return;
+        }
+        self.cells.remove(idx);
+        if self.selected_cell >= self.cells.len() {
+            self.selected_cell = self.cells.len() - 1;
+        }
+        self.dirty = true;
+        cx.emit(NotebookViewEvent::DirtyChanged(true));
+        cx.notify();
+    }
+
+    fn move_cell(&mut self, idx: usize, delta: isize, cx: &mut Context<Self>) {
+        let target = idx as isize + delta;
+        if target < 0 || (target as usize) >= self.cells.len() || idx >= self.cells.len() {
+            return;
+        }
+        let target = target as usize;
+        self.cells.swap(idx, target);
+        self.selected_cell = target;
+        self.dirty = true;
+        cx.emit(NotebookViewEvent::DirtyChanged(true));
+        cx.notify();
+    }
+
+    fn enqueue_cell(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.cells.len() {
+            return;
+        }
+        if self.cells[idx].kind != CellKind::Code {
+            if self.cells[idx].kind == CellKind::Markdown {
+                let next_editing = !self.cells[idx].markdown_editing;
+                self.cells[idx].markdown_editing = next_editing;
+                if next_editing {
+                    let fh = self.cells[idx].editor.read(cx).focus_handle(cx);
+                    fh.focus(window, cx);
+                } else {
+                    self.focus_handle.focus(window, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if !self.exec_queue.contains(&idx) && self.active_cell_idx != Some(idx) {
+            self.cells[idx].queued = true;
+            self.exec_queue.push_back(idx);
+        }
+        self.pump_execution_queue(window, cx);
+    }
+
+    fn focused_editor_cell_idx(&self, window: &Window, cx: &App) -> Option<usize> {
+        self.cells
+            .iter()
+            .position(|c| c.editor.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn enter_markdown_edit(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cell) = self.cells.get_mut(idx)
+            && cell.kind == CellKind::Markdown
+        {
+            self.selected_cell = idx;
+            cell.markdown_editing = true;
+            let fh = cell.editor.read(cx).focus_handle(cx);
+            fh.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn run_cell_and_advance(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.cells.len() {
+            return;
+        }
+        match self.cells[idx].kind {
+            CellKind::Code => {
+                if !self.exec_queue.contains(&idx) && self.active_cell_idx != Some(idx) {
+                    self.cells[idx].queued = true;
+                    self.exec_queue.push_back(idx);
+                }
+                self.pump_execution_queue(window, cx);
+            }
+            CellKind::Markdown => {
+                self.cells[idx].markdown_editing = false;
+            }
+            CellKind::Raw => {}
+        }
+
+        if idx + 1 < self.cells.len() {
+            self.selected_cell = idx + 1;
+        } else {
+            let entry = Self::build_cell_entry(Cell::code(""), self.script_language, window, cx);
+            self.cells.push(entry);
+            self.selected_cell = self.cells.len() - 1;
+            self.dirty = true;
+            cx.emit(NotebookViewEvent::DirtyChanged(true));
+        }
+
+        if let Some(next_cell) = self.cells.get(self.selected_cell) {
+            if next_cell.kind == CellKind::Code || next_cell.markdown_editing {
+                let fh = next_cell.editor.read(cx).focus_handle(cx);
+                fh.focus(window, cx);
+            } else {
+                self.focus_handle.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+
+        if key == "enter" && mods.shift && !mods.control && !mods.platform && !mods.alt {
+            let idx = self
+                .focused_editor_cell_idx(window, cx)
+                .unwrap_or(self.selected_cell);
+            cx.stop_propagation();
+            self.run_cell_and_advance(idx, window, cx);
+            return;
+        }
+
+        if key == "enter"
+            && !mods.shift
+            && !mods.control
+            && !mods.platform
+            && !mods.alt
+            && self.focused_editor_cell_idx(window, cx).is_none()
+            && self
+                .cells
+                .get(self.selected_cell)
+                .is_some_and(|c| c.kind == CellKind::Markdown && !c.markdown_editing)
+        {
+            cx.stop_propagation();
+            self.enter_markdown_edit(self.selected_cell, window, cx);
+        }
+    }
+
+    fn run_all_cells(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (idx, cell) in self.cells.iter_mut().enumerate() {
+            if cell.kind == CellKind::Code
+                && !self.exec_queue.contains(&idx)
+                && self.active_cell_idx != Some(idx)
+            {
+                cell.queued = true;
+                self.exec_queue.push_back(idx);
+            }
+        }
+        self.pump_execution_queue(window, cx);
+    }
+
+    fn pump_execution_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        let Some(cell_idx) = self.exec_queue.pop_front() else {
+            return;
+        };
+        if cell_idx >= self.cells.len() {
+            self.pump_execution_queue(window, cx);
+            return;
+        }
+
+        let Some(kernel_idx) = self.selected_kernel_idx else {
+            self.cells[cell_idx].queued = false;
+            self.status_message =
+                Some("No kernel available. Discover or connect a kernel first.".to_string());
+            for c in &mut self.cells {
+                c.queued = false;
+            }
+            self.exec_queue.clear();
+            cx.notify();
+            return;
+        };
+
+        let Some(kernel) = self.available_kernels.get(kernel_idx).cloned() else {
+            return;
+        };
+
+        let cell_id = self.cells[cell_idx].id.clone();
+        let code = self.cells[cell_idx].editor.read(cx).value().to_string();
+        self.cells[cell_idx].queued = false;
+        self.cells[cell_idx].running = true;
+        self.cells[cell_idx].outputs.clear();
+        self.cells[cell_idx].elapsed_ms = None;
+        self.is_executing = true;
+        self.active_cell_idx = Some(cell_idx);
+        self.active_run_started = Some(Instant::now());
+        self.status_message = Some(format!("Executing on {}...", kernel.display_name));
+
+        let workdir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        let rx_res = spawn_tokio_channel(move |tx| async move {
+            let session: Arc<dyn KernelSession> = if let Some(s) = kernel.session {
+                s
+            } else if let Some(spec) = kernel.spec {
+                match LocalZmqKernelSession::start_in_dir(spec, Some(workdir)).await {
+                    Ok(started) => {
+                        let arc: Arc<dyn KernelSession> = Arc::new(started);
+                        let _ = tx
+                            .send(ExecutionStreamMsg::SessionStarted(arc.clone()))
+                            .await;
+                        arc
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(ExecutionStreamMsg::Finished(Err(err.to_string())))
+                            .await;
+                        return;
+                    }
+                }
+            } else {
+                let _ = tx
+                    .send(ExecutionStreamMsg::Finished(Err(
+                        "Selected kernel has no active session or kernelspec".to_string(),
+                    )))
+                    .await;
+                return;
+            };
+
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let req = ExecuteRequest::interactive(cell_id, code);
+            let exec_fut = session.execute_cell(req, ev_tx);
+            tokio::pin!(exec_fut);
+
+            let mut exec_result: Option<okure_core::OkureResult<()>> = None;
+            loop {
+                tokio::select! {
+                    maybe_ev = ev_rx.recv() => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                let _ = tx.send(ExecutionStreamMsg::Kernel(ev)).await;
+                            }
+                            None if exec_result.is_some() => break,
+                            None => {}
+                        }
+                    }
+                    res = &mut exec_fut, if exec_result.is_none() => {
+                        exec_result = Some(res);
+                        while let Ok(ev) = ev_rx.try_recv() {
+                            let _ = tx.send(ExecutionStreamMsg::Kernel(ev)).await;
+                        }
+                        if ev_rx.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Ok(vars) = session.inspect_variables().await {
+                let _ = tx.send(ExecutionStreamMsg::Variables(vars)).await;
+            }
+
+            let final_res = match exec_result {
+                Some(Ok(())) => Ok(()),
+                Some(Err(err)) => Err(err.to_string()),
+                None => Ok(()),
+            };
+            let _ = tx.send(ExecutionStreamMsg::Finished(final_res)).await;
+        });
+
+        match rx_res {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    while let Ok(msg) = rx.recv().await {
+                        let mut finished = false;
+                        let _ = entity.update_in(cx, |view, window, cx| match msg {
+                            ExecutionStreamMsg::SessionStarted(session) => {
+                                if let Some(entry) = view.available_kernels.get_mut(kernel_idx) {
+                                    entry.session = Some(session);
+                                    entry.status = KernelStatus::Idle;
+                                    cx.emit(NotebookViewEvent::ActiveKernelChanged(Some(
+                                        entry.display_name.clone(),
+                                    )));
+                                }
+                            }
+                            ExecutionStreamMsg::Kernel(ev) => {
+                                view.apply_kernel_event(cell_idx, ev, cx);
+                            }
+                            ExecutionStreamMsg::Variables(vars) => {
+                                cx.emit(NotebookViewEvent::VariablesUpdated(vars));
+                            }
+                            ExecutionStreamMsg::Finished(res) => {
+                                finished = true;
+                                if let Some(cell) = view.cells.get_mut(cell_idx) {
+                                    cell.running = false;
+                                    if cell.elapsed_ms.is_none()
+                                        && let Some(started) = view.active_run_started
+                                    {
+                                        cell.elapsed_ms =
+                                            Some(started.elapsed().as_millis() as u64);
+                                    }
+                                    if let Err(err) = res {
+                                        cell.outputs.push(CellOutput::Error {
+                                            ename: "KernelExecutionError".to_string(),
+                                            evalue: err.clone(),
+                                            traceback: Vec::new(),
+                                        });
+                                        view.status_message = Some(err);
+                                    } else {
+                                        view.status_message = Some("Ready".to_string());
+                                    }
+                                }
+                                view.is_executing = false;
+                                view.active_cell_idx = None;
+                                view.active_run_started = None;
+                                view.pump_execution_queue(window, cx);
+                                cx.notify();
+                            }
+                        });
+                        if finished {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.cells[cell_idx].running = false;
+                self.is_executing = false;
+                self.active_cell_idx = None;
+                self.status_message = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_kernel_event(&mut self, cell_idx: usize, event: KernelEvent, cx: &mut Context<Self>) {
+        let Some(cell) = self.cells.get_mut(cell_idx) else {
+            return;
+        };
+        match event {
+            KernelEvent::Started { .. } => {
+                cell.running = true;
+            }
+            KernelEvent::Stdout(text) => {
+                append_stream_output(&mut cell.outputs, "stdout", &text);
+            }
+            KernelEvent::Stderr(text) => {
+                append_stream_output(&mut cell.outputs, "stderr", &text);
+            }
+            KernelEvent::DisplayData { mime, data } => {
+                let mut map = serde_json::Map::new();
+                map.insert(mime, Value::String(data));
+                cell.outputs.push(CellOutput::DisplayData {
+                    data: map,
+                    metadata: serde_json::Map::new(),
+                });
+            }
+            KernelEvent::TablePreview(preview) => {
+                let html = format_table_preview_as_html(&preview);
+                let mut map = serde_json::Map::new();
+                map.insert("text/html".to_string(), Value::String(html));
+                cell.outputs.push(CellOutput::DisplayData {
+                    data: map,
+                    metadata: serde_json::Map::new(),
+                });
+            }
+            KernelEvent::Error {
+                ename,
+                evalue,
+                traceback,
+            } => {
+                cell.outputs.push(CellOutput::Error {
+                    ename,
+                    evalue,
+                    traceback,
+                });
+            }
+            KernelEvent::ExecutionCount(cnt) => {
+                cell.execution_count = Some(cnt);
+            }
+            KernelEvent::Status(status) => {
+                if let Some(idx) = self.selected_kernel_idx
+                    && let Some(k) = self.available_kernels.get_mut(idx)
+                {
+                    k.status = status;
+                }
+            }
+            KernelEvent::Completed { elapsed_ms } => {
+                cell.elapsed_ms = Some(elapsed_ms);
+                cell.running = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn interrupt_kernel(&mut self, cx: &mut Context<Self>) {
+        self.exec_queue.clear();
+        for cell in &mut self.cells {
+            cell.queued = false;
+        }
+        let Some(session) = self
+            .selected_kernel_idx
+            .and_then(|i| self.available_kernels.get(i))
+            .and_then(|k| k.session.clone())
+        else {
+            self.status_message = Some("No running kernel to interrupt".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.status_message = Some("Sending interrupt...".to_string());
+        if let Ok(rx) = spawn_tokio_channel(move |tx| async move {
+            let res = session.interrupt().await.map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        }) {
+            cx.spawn(async move |entity, cx| {
+                if let Ok(res) = rx.recv().await {
+                    let _ = entity.update(cx, |view, cx| {
+                        view.status_message = Some(match res {
+                            Ok(()) => "Kernel interrupted".to_string(),
+                            Err(err) => format!("Interrupt failed: {err}"),
+                        });
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn restart_kernel(&mut self, cx: &mut Context<Self>) {
+        self.exec_queue.clear();
+        let Some(session) = self
+            .selected_kernel_idx
+            .and_then(|i| self.available_kernels.get(i))
+            .and_then(|k| k.session.clone())
+        else {
+            self.status_message = Some("No active kernel to restart".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.status_message = Some("Restarting kernel...".to_string());
+        if let Ok(rx) = spawn_tokio_channel(move |tx| async move {
+            let res = session.restart().await.map_err(|e| e.to_string());
+            let _ = tx.send(res).await;
+        }) {
+            cx.spawn(async move |entity, cx| {
+                if let Ok(res) = rx.recv().await {
+                    let _ = entity.update(cx, |view, cx| {
+                        view.is_executing = false;
+                        view.active_cell_idx = None;
+                        for c in &mut view.cells {
+                            c.running = false;
+                            c.queued = false;
+                        }
+                        view.status_message = Some(match res {
+                            Ok(()) => "Kernel restarted".to_string(),
+                            Err(err) => format!("Restart failed: {err}"),
+                        });
+                        cx.emit(NotebookViewEvent::VariablesUpdated(Vec::new()));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn cycle_kernel(&mut self, cx: &mut Context<Self>) {
+        if self.available_kernels.is_empty() {
+            return;
+        }
+        let next = match self.selected_kernel_idx {
+            Some(i) => (i + 1) % self.available_kernels.len(),
+            None => 0,
+        };
+        self.selected_kernel_idx = Some(next);
+        let name = self.available_kernels[next].display_name.clone();
+        cx.emit(NotebookViewEvent::ActiveKernelChanged(Some(name)));
+        cx.notify();
+    }
+
+    fn run_overnight_kaggle(&mut self, cx: &mut Context<Self>) {
+        let doc = self.to_notebook_doc(cx);
+        let title = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "okure-overnight-run".to_string());
+        cx.emit(NotebookViewEvent::RunOvernightKaggleRequested {
+            title,
+            notebook: Box::new(doc),
+        });
+    }
+}
+
+impl Render for NotebookView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let palette = OkurePalette::from_theme(&theme);
+
+        let kernel_active = self
+            .selected_kernel_idx
+            .and_then(|i| self.available_kernels.get(i))
+            .is_some_and(|k| k.session.is_some());
+
+        let kernel_label: SharedString = self
+            .selected_kernel_idx
+            .and_then(|i| self.available_kernels.get(i))
+            .map(|k| k.display_name.clone())
+            .unwrap_or_else(|| "Select kernel".to_string())
+            .into();
+
+        let mut cell_cards: Vec<AnyElement> = Vec::with_capacity(self.cells.len());
+        for idx in 0..self.cells.len() {
+            cell_cards.push(
+                self.render_cell_card(idx, &theme, &palette, cx)
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .id("notebook-view-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .size_full()
+            .bg(theme.background)
+            .child(
+                // Compact 28px DataSpell-style notebook toolbar
+                h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .px_3()
+                    .gap_1()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.tab_bar)
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id("nb-run-all")
+                                    .h(px(20.))
+                                    .px(px(6.))
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_all_cells(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(12.))
+                                            .text_color(palette.badge_ok_fg),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child("Run All"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("nb-interrupt")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Square)
+                                    .tooltip("Interrupt Kernel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.interrupt_kernel(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("nb-restart")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RotateCw)
+                                    .tooltip("Restart Kernel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_kernel(cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
+                            .child(
+                                Button::new("nb-add-code")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .label("Code")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_cell(CellKind::Code, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("nb-add-md")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Markdown")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_cell(CellKind::Markdown, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when_some(self.status_message.clone(), |row, msg| {
+                                row.child(
+                                    div()
+                                        .max_w(px(180.))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(msg),
+                                )
+                                .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                            })
+                            .child(
+                                div()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded(px(3.))
+                                    .bg(if kernel_active {
+                                        palette.badge_ok_fg
+                                    } else {
+                                        theme.muted_foreground
+                                    }),
+                            )
+                            .child(
+                                Button::new("nb-kernel-picker")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(kernel_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_kernel(cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                            .child(
+                                Button::new("nb-kaggle-overnight")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Globe)
+                                    .label("Kaggle")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_overnight_kaggle(cx);
+                                    })),
+                            )
+                            .when(self.file_path.is_some(), |row| {
+                                row.child(
+                                    Button::new("nb-save")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                // Scrollable cell stack
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(v_flex().w_full().py_1().children(cell_cards)),
+            )
+    }
+}
+
+impl NotebookView {
+    fn render_cell_card(
+        &self,
+        idx: usize,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cell = &self.cells[idx];
+        let is_selected = self.selected_cell == idx;
+        let line_count = cell.editor.read(cx).value().lines().count().max(2);
+        let editor_height = ((line_count.min(24) as f32) * 21.0 + 20.0).max(74.0);
+
+        let exec_badge = match (cell.running, cell.queued, cell.execution_count) {
+            (true, _, _) => "[*]".to_string(),
+            (false, true, _) => "[Q]".to_string(),
+            (false, false, Some(n)) => format!("[{n}]"),
+            (false, false, None) => "[ ]".to_string(),
+        };
+
+        let kind_tag = match cell.kind {
+            CellKind::Code => self.script_language.kernel_language().label(),
+            CellKind::Markdown => "Markdown",
+            CellKind::Raw => "Raw",
+        };
+
+        let accent_bar_color = if cell.running || is_selected {
+            palette.ochre_accent
+        } else {
+            theme.border.opacity(0.0)
+        };
+
+        let markdown_preview_text = if cell.kind == CellKind::Markdown && !cell.markdown_editing {
+            Some(cell.editor.read(cx).value())
+        } else {
+            None
+        };
+
+        h_flex()
+            .id(("nb-cell", idx))
+            .w_full()
+            .relative()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(if is_selected {
+                palette.surface_card
+            } else {
+                theme.background
+            })
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.selected_cell = idx;
+                    if this
+                        .cells
+                        .get(idx)
+                        .is_some_and(|c| c.kind == CellKind::Markdown && !c.markdown_editing)
+                    {
+                        this.focus_handle.focus(window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                // 2px DataSpell selection / execution left stripe
+                div().w(px(2.)).flex_none().h_full().bg(accent_bar_color),
+            )
+            .child(
+                // Left execution gutter (42px)
+                v_flex()
+                    .w(px(42.))
+                    .flex_none()
+                    .py_2()
+                    .gap_1()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(theme.border.opacity(0.5))
+                    .child(
+                        Button::new(("cell-run", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(if cell.kind == CellKind::Code {
+                                IconName::Play
+                            } else {
+                                IconName::Eye
+                            })
+                            .tooltip(if cell.kind == CellKind::Code {
+                                "Run Cell (Shift+Enter)"
+                            } else if cell.markdown_editing {
+                                "Render Markdown (Shift+Enter)"
+                            } else {
+                                "Edit Markdown (Double-click / Enter)"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.enqueue_cell(idx, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(if cell.running {
+                                palette.ochre_accent
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(exec_badge),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        // Minimal cell metadata & action strip
+                        h_flex()
+                            .w_full()
+                            .h(px(22.))
+                            .px_3()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(kind_tag),
+                                    )
+                                    .when_some(cell.elapsed_ms, |row, ms| {
+                                        row.child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(palette.badge_ok_fg)
+                                                .child(format!("{ms}ms")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(2.))
+                                    .items_center()
+                                    .when(cell.kind == CellKind::Markdown, |row| {
+                                        let label = if cell.markdown_editing {
+                                            "Render"
+                                        } else {
+                                            "Edit"
+                                        };
+                                        row.child(
+                                            Button::new(("cell-md-toggle", idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(label)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.enqueue_cell(idx, window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("cell-up", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::ChevronUp)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_cell(idx, -1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("cell-down", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::ChevronDown)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_cell(idx, 1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("cell-del", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Delete)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_cell(idx, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        // Cell source editor or rendered markdown preview
+                        div().w_full().px_2().pb_2().map(|box_el| {
+                            if let Some(md_text) = markdown_preview_text {
+                                let preview_content = if md_text.trim().is_empty() {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(
+                                            "Empty Markdown cell (double-click or press Enter to edit)",
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    TextView::markdown(("nb-md-view", idx), md_text)
+                                        .selectable(true)
+                                        .into_any_element()
+                                };
+                                box_el.child(
+                                    div()
+                                        .id(("nb-md-preview", idx))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            gpui_kit::MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                                this.selected_cell = idx;
+                                                if ev.click_count >= 2 {
+                                                    this.enter_markdown_edit(idx, window, cx);
+                                                } else {
+                                                    this.focus_handle.focus(window, cx);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child(preview_content),
+                                )
+                            } else {
+                                box_el.child(
+                                    Editor::new(&cell.editor)
+                                        .h(px(editor_height))
+                                        .bordered(false),
+                                )
+                            }
+                        }),
+                    )
+                    .when(!cell.outputs.is_empty(), |card| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(theme.border.opacity(0.6))
+                                .bg(theme.background)
+                                .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
+                                    render_cell_output(out, idx, out_ix, theme, palette)
+                                })),
+                        )
+                    }),
+            )
+    }
+}
+
+fn render_cell_output(
+    output: &CellOutput,
+    cell_idx: usize,
+    out_idx: usize,
+    theme: &gpui_kit::component::theme::Theme,
+    palette: &OkurePalette,
+) -> gpui_kit::AnyElement {
+    match output {
+        CellOutput::Stream { name, text } => {
+            let is_err = name == "stderr";
+            let spans = parse_ansi(text);
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .when(is_err, |d| d.bg(palette.badge_err_bg).rounded(px(4.)))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .child(render_ansi_spans(&spans, theme, palette.is_dark))
+                .into_any_element()
+        }
+        CellOutput::DisplayData { data, .. } | CellOutput::ExecuteResult { data, .. } => {
+            render_mime_bundle(data, cell_idx, out_idx, theme, palette)
+        }
+        CellOutput::Error {
+            ename,
+            evalue,
+            traceback,
+        } => {
+            let tb_text = traceback.join("\n");
+            let tb_spans = parse_ansi(&tb_text);
+            v_flex()
+                .w_full()
+                .p_2()
+                .gap_1()
+                .rounded(px(4.))
+                .border_l_2()
+                .border_color(palette.badge_err_fg)
+                .bg(palette.badge_err_bg)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.badge_err_fg)
+                        .child(format!("{ename}: {evalue}")),
+                )
+                .when(!traceback.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .child(render_ansi_spans(&tb_spans, theme, palette.is_dark)),
+                    )
+                })
+                .into_any_element()
+        }
+    }
+}
+
+fn render_mime_bundle(
+    data: &serde_json::Map<String, Value>,
+    cell_idx: usize,
+    out_idx: usize,
+    theme: &gpui_kit::component::theme::Theme,
+    palette: &OkurePalette,
+) -> gpui_kit::AnyElement {
+    if let Some(b64) = data.get("image/png").and_then(Value::as_str) {
+        if let Some(bytes) = decode_base64_bytes(b64) {
+            let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
+            return div()
+                .w_full()
+                .p_2()
+                .rounded(px(6.))
+                .bg(theme.background)
+                .child(img(image).max_w_full().max_h(px(360.)))
+                .into_any_element();
+        }
+        return div()
+            .p_2()
+            .rounded(px(6.))
+            .bg(palette.badge_info_bg)
+            .text_xs()
+            .text_color(palette.badge_info_fg)
+            .child(format!("[image/png output: {} chars base64]", b64.len()))
+            .into_any_element();
+    }
+
+    if let Some(svg_text) = data.get("image/svg+xml").and_then(Value::as_str) {
+        let image = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            svg_text.as_bytes().to_vec(),
+        ));
+        return div()
+            .w_full()
+            .p_2()
+            .rounded(px(6.))
+            .bg(theme.background)
+            .child(img(image).max_w_full().max_h(px(360.)))
+            .into_any_element();
+    }
+
+    if let Some(html) = data.get("text/html").and_then(Value::as_str)
+        && let Some(table) = try_parse_html_table(html)
+    {
+        return render_inline_table(&table, theme, palette);
+    }
+
+    if let Some(md) = data.get("text/markdown").and_then(Value::as_str) {
+        return div()
+            .w_full()
+            .p_2()
+            .rounded(px(6.))
+            .bg(palette.surface_elevated)
+            .child(
+                TextView::markdown(("nb-out-md", cell_idx * 1024 + out_idx), md.to_string())
+                    .selectable(true),
+            )
+            .into_any_element();
+    }
+
+    if let Some(plain) = data.get("text/plain").and_then(Value::as_str) {
+        let spans = parse_ansi(plain);
+        return div()
+            .w_full()
+            .p_2()
+            .rounded(px(6.))
+            .bg(palette.surface_elevated)
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .child(render_ansi_spans(&spans, theme, palette.is_dark))
+            .into_any_element();
+    }
+
+    div()
+        .p_2()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(format!(
+            "[MIME bundle: {}]",
+            data.keys().cloned().collect::<Vec<_>>().join(", ")
+        ))
+        .into_any_element()
+}
+
+fn render_inline_table(
+    table: &okure_kernels::TablePreviewData,
+    theme: &gpui_kit::component::theme::Theme,
+    palette: &OkurePalette,
+) -> gpui_kit::AnyElement {
+    v_flex()
+        .w_full()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .bg(palette.surface_elevated)
+                .border_b_1()
+                .border_color(theme.border)
+                .children(table.columns.iter().take(8).map(|col| {
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(col.clone())
+                })),
+        )
+        .children(table.rows.iter().take(12).enumerate().map(|(r_ix, row)| {
+            h_flex()
+                .w_full()
+                .bg(if r_ix % 2 == 0 {
+                    theme.background
+                } else {
+                    palette.surface_card
+                })
+                .children(row.iter().take(8).map(|cell| {
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py(px(3.))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(cell.clone())
+                }))
+        }))
+        .into_any_element()
+}
+
+/// Splits ANSI spans on `\n` (stripping `\r`) so multiline tracebacks and stdout render line-by-line.
+fn split_ansi_spans_by_line(spans: &[AnsiSpan]) -> Vec<Vec<AnsiSpan>> {
+    let mut lines: Vec<Vec<AnsiSpan>> = vec![Vec::new()];
+
+    for span in spans {
+        let cleaned = span.text.replace('\r', "");
+        let mut parts = cleaned.split('\n');
+        if let Some(first) = parts.next()
+            && !first.is_empty()
+            && let Some(cur) = lines.last_mut()
+        {
+            cur.push(AnsiSpan {
+                text: first.to_string(),
+                style: span.style,
+            });
+        }
+        for part in parts {
+            let mut next_line = Vec::new();
+            if !part.is_empty() {
+                next_line.push(AnsiSpan {
+                    text: part.to_string(),
+                    style: span.style,
+                });
+            }
+            lines.push(next_line);
+        }
+    }
+
+    lines
+}
+
+/// Renders parsed ANSI spans cleanly as line-by-line wrapped styled runs.
+pub fn render_ansi_spans(
+    spans: &[AnsiSpan],
+    theme: &gpui_kit::component::theme::Theme,
+    is_dark: bool,
+) -> gpui_kit::AnyElement {
+    let lines = split_ansi_spans_by_line(spans);
+    v_flex()
+        .w_full()
+        .gap(px(1.))
+        .children(lines.into_iter().map(|line| {
+            if line.is_empty() {
+                div().h(px(14.)).child(" ").into_any_element()
+            } else {
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .children(line.into_iter().map(|span| {
+                        let fg = span
+                            .style
+                            .fg
+                            .map(|c| ansi_color_to_hsla(c, is_dark))
+                            .unwrap_or(theme.foreground);
+                        let mut el = div()
+                            .text_color(fg)
+                            .when(span.style.bold, |d| d.font_weight(FontWeight::BOLD));
+                        if let Some(bg) = span.style.bg {
+                            el = el.bg(ansi_color_to_hsla(bg, is_dark));
+                        }
+                        el.child(span.text)
+                    }))
+                    .into_any_element()
+            }
+        }))
+        .into_any_element()
+}
+
+fn append_stream_output(outputs: &mut Vec<CellOutput>, stream_name: &str, chunk: &str) {
+    if let Some(CellOutput::Stream { name, text }) = outputs.last_mut()
+        && name == stream_name
+    {
+        text.push_str(chunk);
+        return;
+    }
+    outputs.push(CellOutput::Stream {
+        name: stream_name.to_string(),
+        text: chunk.to_string(),
+    });
+}
+
+fn format_table_preview_as_html(preview: &okure_kernels::TablePreviewData) -> String {
+    let mut html = String::from("<table><thead><tr>");
+    for col in &preview.columns {
+        html.push_str(&format!("<th>{col}</th>"));
+    }
+    html.push_str("</tr></thead><tbody>");
+    for row in &preview.rows {
+        html.push_str("<tr>");
+        for cell in row {
+            html.push_str(&format!("<td>{cell}</td>"));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table>");
+    html
+}
+
+fn infer_script_language(doc: &NotebookDoc, path: Option<&Path>) -> ScriptLanguage {
+    if let Some(ext) = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .and_then(ScriptLanguage::from_extension)
+    {
+        return ext;
+    }
+    match doc
+        .metadata
+        .kernelspec
+        .as_ref()
+        .map(|k| KernelLanguage::from_spec_str(&k.language))
+    {
+        Some(KernelLanguage::R) => ScriptLanguage::R,
+        Some(KernelLanguage::Julia) => ScriptLanguage::Julia,
+        Some(KernelLanguage::Rust) => ScriptLanguage::Rust,
+        _ => ScriptLanguage::Python,
+    }
+}
+
+fn pick_matching_kernel(kernels: &[KernelEntry], lang: KernelLanguage) -> Option<usize> {
+    kernels
+        .iter()
+        .position(|k| k.language == lang && k.session.is_some())
+        .or_else(|| kernels.iter().position(|k| k.language == lang))
+        .or_else(|| (!kernels.is_empty()).then_some(0))
+}
+
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okure_kernels::{AnsiColor, AnsiStyle};
+
+    #[test]
+    fn split_ansi_spans_preserves_newlines_styles_and_blank_lines() {
+        let red_bold = AnsiStyle {
+            fg: Some(AnsiColor::Red),
+            bold: true,
+            ..Default::default()
+        };
+        let plain = AnsiStyle::default();
+        let spans = vec![
+            AnsiSpan {
+                text: "Traceback:\r\n\nline ".to_string(),
+                style: red_bold,
+            },
+            AnsiSpan {
+                text: "2\nline 3".to_string(),
+                style: plain,
+            },
+        ];
+
+        let lines = split_ansi_spans_by_line(&spans);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].len(), 1);
+        assert_eq!(lines[0][0].text, "Traceback:");
+        assert_eq!(lines[0][0].style, red_bold);
+        assert!(lines[1].is_empty());
+        assert_eq!(lines[2].len(), 2);
+        assert_eq!(lines[2][0].text, "line ");
+        assert_eq!(lines[2][0].style, red_bold);
+        assert_eq!(lines[2][1].text, "2");
+        assert_eq!(lines[2][1].style, plain);
+        assert_eq!(lines[3].len(), 1);
+        assert_eq!(lines[3][0].text, "line 3");
+        assert_eq!(lines[3][0].style, plain);
+    }
+}

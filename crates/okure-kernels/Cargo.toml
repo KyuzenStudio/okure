@@ -1,0 +1,25 @@
+[package]
+name = "okure-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust polyglot Jupyter ZMQ and WebSocket kernel engine + Variable Explorer for Okure"
+
+[lints]
+workspace = true
+
+[dependencies]
+okure-core.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+jupyter-protocol.workspace = true
+jupyter-websocket-client.workspace = true
+jupyter-zmq-client.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true

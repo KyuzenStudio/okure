@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.env
+.kaggle/
+*.dit
+*.gguf
+*.safetensors
+.DS_Store
+Thumbs.db

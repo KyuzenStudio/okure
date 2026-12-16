@@ -1,0 +1,28 @@
+[package]
+name = "okure-canvas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Visual ML/LLM/RL DAG engine, native pure-Rust ochreml executor, and deterministic .ipynb codegen for Okure"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["ochreml/wgpu"]
+
+[dependencies]
+okure-core.workspace = true
+ochreml.workspace = true
+csv.workspace = true
+parquet.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

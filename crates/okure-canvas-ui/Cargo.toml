@@ -1,0 +1,17 @@
+[package]
+name = "okure-canvas-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "120 FPS GPUI infinite pan/zoom Bezier node canvas for Okure"
+
+[lints]
+workspace = true
+
+[dependencies]
+okure-core.workspace = true
+okure-canvas.workspace = true
+gpui-kit.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
