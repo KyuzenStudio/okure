@@ -5761,7 +5761,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -5825,7 +5824,6 @@ dependencies = [
  "serde_json",
  "sysinfo 0.40.5",
  "tokio",
- "tracing",
 ]
 
 [[package]]

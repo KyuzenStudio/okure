@@ -108,11 +108,11 @@ pub fn default_jupyter_data_dirs() -> Vec<PathBuf> {
     dirs.extend(jupyter_zmq_client::dirs::data_dirs());
 
     // Explicit platform-standard fallback directories (Linux, macOS, Windows).
+    #[cfg(not(target_os = "windows"))]
     if let Some(home) = home_directory() {
         #[cfg(target_os = "macos")]
         dirs.push(home.join("Library").join("Jupyter"));
 
-        #[cfg(not(target_os = "windows"))]
         dirs.push(home.join(".local").join("share").join("jupyter"));
     }
 
