@@ -63,6 +63,8 @@ actions!(
         NewCanvasAction,
         NewCanvasQloraAction,
         NewCanvasRlAction,
+        OpenFileAction,
+        OpenDirectoryAction,
         ExportCanvasAction,
         SaveActiveTabAction,
         CloseActiveTabAction,
@@ -83,6 +85,9 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("New Canvas: Classical ML", NewCanvasAction),
                 MenuItem::action("New Canvas: QLoRA Finetune", NewCanvasQloraAction),
                 MenuItem::action("New Canvas: RL CartPole", NewCanvasRlAction),
+                MenuItem::separator(),
+                MenuItem::action("Open File...", OpenFileAction),
+                MenuItem::action("Open Directory...", OpenDirectoryAction),
                 MenuItem::separator(),
                 MenuItem::action("Save Active Tab", SaveActiveTabAction),
                 MenuItem::action("Close Active Tab", CloseActiveTabAction),
@@ -199,9 +204,9 @@ pub fn builtin_palette_commands() -> Vec<PaletteCommand> {
     vec![
         PaletteCommand {
             id: PaletteCommandId::OpenWorkspaceFolder,
-            title: "Open Folder / Switch Workspace",
-            subtitle: "Focus workspace folder path bar in Files sidebar",
-            shortcut: "",
+            title: "Open Directory / Switch Workspace",
+            subtitle: "Choose a workspace directory to open in Project Files",
+            shortcut: "Ctrl+K Ctrl+O",
         },
         PaletteCommand {
             id: PaletteCommandId::NewNotebook,
@@ -598,8 +603,6 @@ pub struct OkureShell {
     store: Option<LocalStore>,
     settings: AppSettings,
     workspace_root: PathBuf,
-    workspace_path_input: Entity<InputState>,
-    workspace_path_picker_open: bool,
     workspace_scan: WorkspaceScan,
     expanded_dirs: BTreeSet<PathBuf>,
     node_search_input: Entity<InputState>,
@@ -683,11 +686,6 @@ impl OkureShell {
             let _ = st.record_workspace(&workspace_root);
         }
 
-        let workspace_path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Workspace folder path...")
-                .default_value(workspace_root.display().to_string())
-        });
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Run shell command in workspace (Enter)...")
         });
@@ -700,16 +698,6 @@ impl OkureShell {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search 74 nodes..."));
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe_in(
-            &workspace_path_input,
-            window,
-            |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let raw = this.workspace_path_input.read(cx).value().to_string();
-                    this.switch_workspace(PathBuf::from(raw.trim()), window, cx);
-                }
-            },
-        ));
         subscriptions.push(cx.subscribe_in(
             &terminal_input,
             window,
@@ -799,8 +787,6 @@ impl OkureShell {
             store,
             settings,
             workspace_root,
-            workspace_path_input,
-            workspace_path_picker_open: false,
             workspace_scan,
             expanded_dirs: BTreeSet::new(),
             node_search_input,
@@ -947,6 +933,27 @@ impl OkureShell {
             };
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.open_file(chosen, PaneTarget::Left, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Directory in Okure".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = receiver.await else {
+                return;
+            };
+            let Some(chosen) = paths.pop() else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.switch_workspace(chosen, window, cx);
             });
         })
         .detach();
@@ -1835,9 +1842,7 @@ impl OkureShell {
             PaletteCommandId::OpenWorkspaceFolder => {
                 self.active_sidebar = SidebarSection::Files;
                 self.sidebar_visible = true;
-                self.workspace_path_picker_open = true;
-                let fh = self.workspace_path_input.read(cx).focus_handle(cx).clone();
-                fh.focus(window, cx);
+                self.open_folder_dialog(window, cx);
             }
             PaletteCommandId::NewNotebook => {
                 let mut doc = NotebookDoc::new_for_language(ScriptLanguage::Python);
@@ -2509,6 +2514,12 @@ impl Render for OkureShell {
             .on_action(cx.listener(|this, _: &NewCanvasRlAction, window, cx| {
                 this.run_palette_command(PaletteCommandId::NewCanvasRl, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenFileAction, window, cx| {
+                this.open_file_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDirectoryAction, window, cx| {
+                this.run_palette_command(PaletteCommandId::OpenWorkspaceFolder, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ExportCanvasAction, window, cx| {
                 this.run_palette_command(PaletteCommandId::ExportActiveCanvasToIpynb, window, cx);
             }))
@@ -2801,8 +2812,9 @@ impl OkureShell {
                         Button::new("rib-open")
                             .xsmall()
                             .ghost()
-                            .icon(IconName::FolderOpen)
-                            .label("Open...")
+                            .icon(IconName::FileText)
+                            .label("Open File...")
+                            .tooltip("Open File (.csv, .parquet, .ipynb, .ochre, .dit)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_file_dialog(window, cx);
                             })),
@@ -3137,15 +3149,13 @@ impl OkureShell {
                             .gap(px(2.))
                             .items_center()
                             .child(
-                                Button::new("files-toggle-path")
+                                Button::new("files-open-dir")
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::FolderOpen)
-                                    .tooltip("Change Workspace Path")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_path_picker_open =
-                                            !this.workspace_path_picker_open;
-                                        cx.notify();
+                                    .tooltip("Open Directory... (Ctrl+K Ctrl+O)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_folder_dialog(window, cx);
                                     })),
                             )
                             .child(
@@ -3160,34 +3170,18 @@ impl OkureShell {
                             ),
                     ),
             )
-            .when(self.workspace_path_picker_open, |col| {
-                col.child(
-                    h_flex()
-                        .w_full()
-                        .px_2()
-                        .py_1()
-                        .gap_1()
-                        .border_b_1()
-                        .border_color(theme.sidebar_border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.workspace_path_input).xsmall()),
-                        )
-                        .child(
-                            Button::new("files-open-ws")
-                                .xsmall()
-                                .ghost()
-                                .label("Open")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let raw =
-                                        this.workspace_path_input.read(cx).value().to_string();
-                                    this.workspace_path_picker_open = false;
-                                    this.switch_workspace(PathBuf::from(raw.trim()), window, cx);
-                                })),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py(px(4.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .border_b_1()
+                    .border_color(theme.sidebar_border.opacity(0.6))
+                    .truncate()
+                    .child(shorten_home_path(&self.workspace_root)),
+            )
             .child(
                 div()
                     .flex_1()
