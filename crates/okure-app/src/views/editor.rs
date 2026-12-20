@@ -1,14 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Window, div, prelude::FluentBuilder, px,
+    AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, ScrollEvent,
+    SharedString, Styled, Subscription, Window, div, point, prelude::FluentBuilder, px,
 };
 use okure_core::notebook::ScriptLanguage;
+
+use crate::views::smooth_scroll::{
+    SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
+};
 
 /// Events emitted by [`EditorView`] to `OkureShell`.
 #[derive(Debug, Clone)]
@@ -50,6 +55,7 @@ pub struct EditorView {
     language_name: &'static str,
     script_language: Option<ScriptLanguage>,
     editor_state: gpui_kit::Entity<EditorState>,
+    smooth_scroll: SmoothScrollAnimator,
     dirty: bool,
     status_hint: Option<String>,
     _sub: Subscription,
@@ -91,6 +97,7 @@ impl EditorView {
             language_name,
             script_language,
             editor_state,
+            smooth_scroll: SmoothScrollAnimator::new(),
             dirty: false,
             status_hint: None,
             _sub: sub,
@@ -156,6 +163,73 @@ impl EditorView {
             content,
             language: lang,
         });
+    }
+
+    fn handle_smooth_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.reduce_motion() {
+            self.smooth_scroll.cancel();
+            return;
+        }
+        let line_height = self
+            .editor_state
+            .read(cx)
+            .line_height()
+            .unwrap_or_else(|| window.line_height());
+        let Some((dx, dy)) = discrete_wheel_pixel_delta(event, line_height) else {
+            self.smooth_scroll.cancel();
+            return;
+        };
+
+        self.smooth_scroll.push_delta(dx, dy, Instant::now());
+        self.schedule_smooth_scroll(window, cx);
+        cx.stop_propagation();
+    }
+
+    fn schedule_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.smooth_scroll.mark_scheduled() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.smooth_scroll.clear_scheduled();
+                this.tick_smooth_scroll(window, cx);
+            });
+        });
+    }
+
+    fn tick_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (step_x, step_y) = self.smooth_scroll.step(Instant::now());
+        if step_x == 0.0 && step_y == 0.0 {
+            return;
+        }
+
+        let hit_y_edge = self.editor_state.update(cx, |state, cx| {
+            if step_x.abs() > f64::EPSILON {
+                let current = state.scroll_offset();
+                let next_y = state.scroll_y_f64() + step_y;
+                state
+                    .set_scroll_offset(point(current.x + px(step_x as f32), px(next_y as f32)), cx);
+                false
+            } else {
+                let before_y = state.scroll_y_f64();
+                state.scroll_by_y_f64(step_y, cx);
+                let after_y = state.scroll_y_f64();
+                step_y.abs() > 0.0 && (after_y - before_y).abs() < 1e-4
+            }
+        });
+
+        if hit_y_edge {
+            self.smooth_scroll.clear_y();
+        }
+        if self.smooth_scroll.has_remaining() {
+            self.schedule_smooth_scroll(window, cx);
+        }
     }
 }
 
@@ -258,8 +332,15 @@ impl Render for EditorView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p_2()
-                    .child(Editor::new(&self.editor_state).h_full().bordered(false)),
+                    .child(SmoothScrollCapture::new(
+                        div()
+                            .size_full()
+                            .p_2()
+                            .child(Editor::new(&self.editor_state).h_full().bordered(false)),
+                        cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            this.handle_smooth_scroll(event, window, cx);
+                        }),
+                    )),
             )
     }
 }

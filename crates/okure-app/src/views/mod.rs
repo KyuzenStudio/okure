@@ -4,6 +4,7 @@ pub mod editor;
 pub mod model_hub;
 pub mod notebook;
 pub mod settings;
+pub mod smooth_scroll;
 
 use std::path::{Path, PathBuf};
 

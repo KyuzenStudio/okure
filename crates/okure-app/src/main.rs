@@ -15,9 +15,9 @@ use tracing_subscriber::EnvFilter;
 use crate::shell::{
     CloseActiveTabAction, ClosePaletteAction, DiscoverKernelsAction, ExportCanvasAction,
     NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction, NewNotebookAction, OkureShell,
-    OpenSettingsAction, QuitAction, RefreshWorkspaceAction, SaveActiveTabAction,
-    ToggleBottomDrawer, ToggleCommandPalette, ToggleInspectorAction, ToggleSidebarAction,
-    ToggleSplitPaneAction, ToggleThemeAction,
+    OpenDirectoryAction, OpenFileAction, OpenSettingsAction, QuitAction, RefreshWorkspaceAction,
+    SaveActiveTabAction, ToggleBottomDrawer, ToggleCommandPalette, ToggleInspectorAction,
+    ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
 };
 
 fn main() {
@@ -40,6 +40,14 @@ fn main() {
                 KeyBinding::new("ctrl-shift-c", NewCanvasAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-l", NewCanvasQloraAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-r", NewCanvasRlAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-o", OpenFileAction, Some("OkureShell")),
+                KeyBinding::new("cmd-o", OpenFileAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-k ctrl-o", OpenDirectoryAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-k o", OpenDirectoryAction, Some("OkureShell")),
+                KeyBinding::new("cmd-k cmd-o", OpenDirectoryAction, Some("OkureShell")),
+                KeyBinding::new("cmd-k o", OpenDirectoryAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-o", OpenDirectoryAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-e", ExportCanvasAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-s", SaveActiveTabAction, Some("OkureShell")),
                 KeyBinding::new("cmd-s", SaveActiveTabAction, Some("OkureShell")),
