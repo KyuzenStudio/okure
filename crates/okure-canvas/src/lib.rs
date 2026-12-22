@@ -19,7 +19,7 @@ pub use preflight::{
 };
 pub use registry::{
     NodeCatalog, NodeTemplate, classical_ml_starter, clustering_starter, qlora_finetune_starter,
-    rl_cartpole_starter,
+    quick_demo_starter, rl_cartpole_starter,
 };
 
 pub use okure_core::canvas::{
@@ -152,6 +152,7 @@ mod tests {
         assert!(!catalog.search("pca").is_empty());
 
         for starter in [
+            quick_demo_starter(),
             classical_ml_starter(),
             clustering_starter(),
             qlora_finetune_starter(),
@@ -621,8 +622,16 @@ mod tests {
             .unwrap();
         assert_eq!(summary.completed_nodes, graph.nodes.len());
 
-        // Verify deterministic codegen across Classical ML, Clustering, and RL starters too.
+        // Verify deterministic codegen across Quick Demo, Classical ML, Clustering, and RL starters too.
+        let demo = quick_demo_starter();
+        let (demo_tx, _demo_rx) = mpsc::unbounded_channel();
+        let demo_summary = NativeCanvasExecutor::new()
+            .execute(&demo, Arc::new(AtomicBool::new(false)), demo_tx)
+            .unwrap();
+        assert_eq!(demo_summary.completed_nodes, 4);
+
         for starter in [
+            quick_demo_starter(),
             classical_ml_starter(),
             clustering_starter(),
             rl_cartpole_starter(),

@@ -993,6 +993,26 @@ fn add_from_catalog(
     NodeId::new()
 }
 
+/// Builds a minimal 4-node beginner demo DAG:
+/// `CsvParquetLoader -> TrainTestSplit -> Ridge -> MetricsEval`.
+pub fn quick_demo_starter() -> CanvasGraph {
+    let catalog = NodeCatalog::builtin();
+    let mut graph = CanvasGraph::new("Quick Demo: Tabular Prediction");
+    graph.description = "4-step beginner pipeline: loads built-in sample data, splits 80/20, trains Ridge Regression natively in Rust (ochreml), and scores R² & RMSE.".to_string();
+
+    let loader = add_from_catalog(&mut graph, &catalog, "CsvParquetLoader", [40.0, 140.0]);
+    let split = add_from_catalog(&mut graph, &catalog, "TrainTestSplit", [320.0, 140.0]);
+    let ridge = add_from_catalog(&mut graph, &catalog, "Ridge", [600.0, 100.0]);
+    let eval = add_from_catalog(&mut graph, &catalog, "MetricsEval", [880.0, 140.0]);
+
+    let _ = graph.connect(loader, "data", split, "data");
+    let _ = graph.connect(split, "train", ridge, "data");
+    let _ = graph.connect(ridge, "model", eval, "model");
+    let _ = graph.connect(split, "test", eval, "data");
+
+    graph
+}
+
 /// Builds a complete Classical ML starter DAG:
 /// `CsvParquetLoader -> ColumnSelect -> TrainTestSplit -> StandardScaler -> Ridge -> MetricsEval` + `SaveDit`.
 pub fn classical_ml_starter() -> CanvasGraph {
