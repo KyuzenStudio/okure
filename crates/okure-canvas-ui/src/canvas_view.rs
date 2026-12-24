@@ -11,7 +11,7 @@ use gpui_kit::{
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels, Point, Render,
     ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
-    TextAlign, TextRun, Window, anchored, canvas, div, fill, hsla, point, px, quad, size,
+    TextAlign, TextRun, Window, canvas, div, fill, hsla, point, px, quad, size,
 };
 use okure_canvas::{
     CanvasExecEvent, CanvasGraph, CodegenTarget, NodeCatalog, NodeId, NodePreview, NodeSpec,
@@ -128,7 +128,6 @@ pub struct CanvasView {
     preflight: PreflightReport,
     is_running: bool,
     export_target: CodegenTarget,
-    export_menu_open: bool,
     drag_mode: Option<DragMode>,
     right_press_screen: Option<[f32; 2]>,
     context_menu_pos: Option<[f32; 2]>,
@@ -163,7 +162,6 @@ impl CanvasView {
             preflight,
             is_running: false,
             export_target: CodegenTarget::PythonLocal,
-            export_menu_open: false,
             drag_mode: None,
             right_press_screen: None,
             context_menu_pos: None,
@@ -327,9 +325,15 @@ impl CanvasView {
         self.is_running
     }
 
-    /// Returns the active notebook export target selected in the canvas HUD.
+    /// Returns the active notebook export target.
     pub fn export_target(&self) -> CodegenTarget {
         self.export_target
+    }
+
+    /// Updates the active notebook export target.
+    pub fn set_export_target(&mut self, target: CodegenTarget, cx: &mut Context<Self>) {
+        self.export_target = target;
+        cx.notify();
     }
 
     /// Fits all graph nodes comfortably into the active canvas viewport.
@@ -428,7 +432,6 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        self.export_menu_open = false;
         self.context_menu_pos = None;
         self.context_menu_group = None;
         let screen = self.local_screen_pos(event.position);
@@ -536,7 +539,6 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        self.export_menu_open = false;
         self.context_menu_pos = None;
         self.context_menu_group = None;
         let screen = self.local_screen_pos(event.position);
@@ -720,7 +722,6 @@ impl CanvasView {
         if key == "escape" {
             self.drag_mode = None;
             self.right_press_screen = None;
-            self.export_menu_open = false;
             self.context_menu_pos = None;
             self.context_menu_group = None;
             cx.notify();
@@ -735,207 +736,6 @@ impl CanvasView {
             self.delete_node_by_id(node_id, cx);
             cx.stop_propagation();
         }
-    }
-
-    fn render_floating_run_hud(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme_colors = cx.theme().colors;
-        let is_dark = cx.theme().is_dark();
-        let target_label = codegen_target_short_label(self.export_target);
-        let run_dot_color = if self.is_running {
-            status_color(NodeStatus::Error, is_dark)
-        } else {
-            status_color(NodeStatus::Done, is_dark)
-        };
-
-        div()
-            .id("canvas-floating-run-hud")
-            .absolute()
-            .top(px(12.0))
-            .left(px(12.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .h_flex()
-            .h(px(30.0))
-            .px(px(8.0))
-            .gap(px(4.0))
-            .items_center()
-            .rounded(px(6.0))
-            .bg(theme_colors.popover.opacity(0.96))
-            .border_1()
-            .border_color(theme_colors.border)
-            .child(
-                div()
-                    .id("canvas-hud-run")
-                    .h(px(22.0))
-                    .px(px(9.0))
-                    .gap(px(6.0))
-                    .h_flex()
-                    .items_center()
-                    .rounded(px(4.0))
-                    .bg(if self.is_running {
-                        theme_colors.danger.opacity(0.16)
-                    } else {
-                        theme_colors.primary.opacity(0.18)
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme_colors.primary.opacity(0.28)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.is_running {
-                            cx.emit(CanvasViewEvent::StopRequested);
-                        } else {
-                            let g = this.scene.borrow().graph.clone();
-                            cx.emit(CanvasViewEvent::RunNativeRequested(g));
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .rounded(px(3.0))
-                            .bg(run_dot_color),
-                    )
-                    .child(div().text_xs().text_color(theme_colors.foreground).child(
-                        if self.is_running {
-                            "Stop"
-                        } else {
-                            "Run Native"
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(12.0))
-                    .mx(px(2.0))
-                    .bg(theme_colors.border),
-            )
-            .child(
-                div()
-                    .relative()
-                    .h_flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .id("canvas-hud-export")
-                            .h(px(20.0))
-                            .px(px(6.0))
-                            .h_flex()
-                            .items_center()
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme_colors.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_menu_open = false;
-                                let g = this.scene.borrow().graph.clone();
-                                cx.emit(CanvasViewEvent::ExportNotebookRequested(
-                                    g,
-                                    this.export_target,
-                                ));
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme_colors.foreground)
-                                    .child("Export .ipynb"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("canvas-hud-target")
-                            .h(px(20.0))
-                            .px(px(5.0))
-                            .h_flex()
-                            .items_center()
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme_colors.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_menu_open = !this.export_menu_open;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme_colors.muted_foreground)
-                                    .child(format!("{target_label} v")),
-                            ),
-                    )
-                    .when(self.export_menu_open, |container| {
-                        container.child(
-                            anchored().snap_to_window().child(
-                                div()
-                                    .v_flex()
-                                    .mt_7()
-                                    .min_w(px(156.0))
-                                    .p_1()
-                                    .gap(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme_colors.popover)
-                                    .border_1()
-                                    .border_color(theme_colors.border)
-                                    .children(all_codegen_targets().into_iter().map(
-                                        |(target, label)| {
-                                            let active = target == self.export_target;
-                                            div()
-                                                .id(SharedString::from(format!("target-{label}")))
-                                                .h(px(22.0))
-                                                .px_2()
-                                                .h_flex()
-                                                .items_center()
-                                                .rounded(px(2.0))
-                                                .cursor_pointer()
-                                                .when(active, |d| d.bg(theme_colors.list_active))
-                                                .hover(|s| s.bg(theme_colors.accent))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.export_target = target;
-                                                    this.export_menu_open = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(if active {
-                                                            theme_colors.foreground
-                                                        } else {
-                                                            theme_colors.muted_foreground
-                                                        })
-                                                        .child(label),
-                                                )
-                                        },
-                                    )),
-                            ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(12.0))
-                    .mx(px(2.0))
-                    .bg(theme_colors.border),
-            )
-            .child(
-                div()
-                    .id("canvas-hud-kaggle")
-                    .h(px(20.0))
-                    .px(px(6.0))
-                    .h_flex()
-                    .items_center()
-                    .rounded(px(3.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme_colors.accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let g = this.scene.borrow().graph.clone();
-                        cx.emit(CanvasViewEvent::RunKaggleOvernightRequested(g));
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme_colors.muted_foreground)
-                            .child("Kaggle"),
-                    ),
-            )
     }
 
     fn render_floating_viewport_hud(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1388,7 +1188,6 @@ impl Render for CanvasView {
                 )
                 .size_full(),
             )
-            .child(self.render_floating_run_hud(cx))
             .child(self.render_floating_viewport_hud(cx))
             .when_some(context_menu_pos, |surface, pos| {
                 surface.child(self.render_context_menu(pos, cx))
@@ -2256,24 +2055,6 @@ fn estimate_preflight_safe(graph: &CanvasGraph) -> PreflightReport {
                 message: err.to_string(),
             }],
         })
-}
-
-fn all_codegen_targets() -> [(CodegenTarget, &'static str); 4] {
-    [
-        (CodegenTarget::PythonLocal, "Python Local"),
-        (CodegenTarget::PythonKaggleOvernight, "Kaggle Overnight"),
-        (CodegenTarget::PythonColab, "Google Colab"),
-        (CodegenTarget::RustEvcxr, "Rust evcxr"),
-    ]
-}
-
-fn codegen_target_short_label(target: CodegenTarget) -> &'static str {
-    match target {
-        CodegenTarget::PythonLocal => "Python",
-        CodegenTarget::PythonKaggleOvernight => "Kaggle",
-        CodegenTarget::PythonColab => "Colab",
-        CodegenTarget::RustEvcxr => "evcxr",
-    }
 }
 
 #[cfg(test)]

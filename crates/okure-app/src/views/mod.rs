@@ -5,6 +5,7 @@ pub mod model_hub;
 pub mod notebook;
 pub mod settings;
 pub mod smooth_scroll;
+pub mod welcome;
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,7 @@ pub use editor::{EditorView, EditorViewEvent};
 pub use model_hub::{ModelHubView, ModelHubViewEvent};
 pub use notebook::{NotebookView, NotebookViewEvent};
 pub use settings::{SettingsView, SettingsViewEvent};
+pub use welcome::{WelcomeQuickFile, WelcomeStarterKind, WelcomeView, WelcomeViewEvent};
 
 /// High-level route used to decide which view opens a workspace file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,7 @@ pub fn route_file_extension(path: &Path) -> FileTabRoute {
 /// Typed view entity hosted inside an editor/workspace tab.
 #[derive(Clone)]
 pub enum TabKind {
+    Welcome(Entity<WelcomeView>),
     Notebook(Entity<NotebookView>),
     Editor(Entity<EditorView>),
     Canvas(Entity<CanvasTabView>),
