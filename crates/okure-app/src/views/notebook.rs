@@ -13,7 +13,7 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
     ParentElement, Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, div, img, point, prelude::FluentBuilder, px,
+    Styled, Subscription, Window, div, img, point, prelude::FluentBuilder, px,
 };
 use okure_core::notebook::{Cell, CellKind, CellOutput, NotebookDoc, ScriptLanguage};
 use okure_kernels::{
@@ -82,8 +82,6 @@ pub struct NotebookView {
     status_message: Option<String>,
     scroll_handle: ScrollHandle,
     smooth_scroll: SmoothScrollAnimator,
-    cell_scroll_target: Option<WeakEntity<EditorState>>,
-    cell_smooth_scroll: SmoothScrollAnimator,
 }
 
 impl EventEmitter<NotebookViewEvent> for NotebookView {}
@@ -139,8 +137,6 @@ impl NotebookView {
             status_message: None,
             scroll_handle: ScrollHandle::new(),
             smooth_scroll: SmoothScrollAnimator::new(),
-            cell_scroll_target: None,
-            cell_smooth_scroll: SmoothScrollAnimator::new(),
         }
     }
 
@@ -166,13 +162,16 @@ impl NotebookView {
             EditorState::new(window, cx)
                 .language(lang_name)
                 .line_number(is_code)
+                .scroll_beyond_last_line(Some(0))
                 .default_value(source)
         });
         let cell_id = cell.id.clone();
         let sub = cx.subscribe_in(&editor, window, |this, _, event, _window, cx| {
-            if matches!(event, InputEvent::Change) && !this.dirty {
-                this.dirty = true;
-                cx.emit(NotebookViewEvent::DirtyChanged(true));
+            if matches!(event, InputEvent::Change) {
+                if !this.dirty {
+                    this.dirty = true;
+                    cx.emit(NotebookViewEvent::DirtyChanged(true));
+                }
                 cx.notify();
             }
         });
@@ -1052,106 +1051,6 @@ impl NotebookView {
         }
     }
 
-    fn handle_cell_smooth_scroll(
-        &mut self,
-        editor: &Entity<EditorState>,
-        editor_height: f32,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if cx.reduce_motion() {
-            self.cell_smooth_scroll.cancel();
-            return;
-        }
-        let (line_height, content_h, cur_y) = {
-            let state = editor.read(cx);
-            (
-                state.line_height().unwrap_or_else(|| window.line_height()),
-                state.content_height_f64(),
-                state.scroll_y_f64(),
-            )
-        };
-        let Some((dx, dy)) = discrete_wheel_pixel_delta(event, line_height) else {
-            self.cell_smooth_scroll.cancel();
-            return;
-        };
-
-        let max_scroll = (content_h - f64::from(editor_height)).max(0.0);
-        let cell_can_scroll_y = max_scroll > 1.0
-            && ((dy > 0.0 && cur_y < -0.5) || (dy < 0.0 && cur_y > -(max_scroll - 0.5)));
-
-        if cell_can_scroll_y || dx.abs() > f64::EPSILON {
-            let target_changed = self
-                .cell_scroll_target
-                .as_ref()
-                .is_none_or(|prev| prev.entity_id() != editor.entity_id());
-            if target_changed {
-                self.cell_smooth_scroll.cancel();
-                self.cell_scroll_target = Some(editor.downgrade());
-            }
-            let scroll_y = if cell_can_scroll_y { dy } else { 0.0 };
-            self.cell_smooth_scroll
-                .push_delta(dx, scroll_y, Instant::now());
-            self.schedule_cell_smooth_scroll(window, cx);
-            cx.stop_propagation();
-        } else if dy.abs() > f64::EPSILON {
-            // Cell doesn't overflow (or reached its edge): seamlessly hand off
-            // to the outer notebook smooth scroller.
-            self.cell_smooth_scroll.cancel();
-            self.smooth_scroll.push_delta(0.0, dy, Instant::now());
-            self.schedule_notebook_smooth_scroll(window, cx);
-            cx.stop_propagation();
-        }
-    }
-
-    fn schedule_cell_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.cell_smooth_scroll.mark_scheduled() {
-            return;
-        }
-        let weak = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.cell_smooth_scroll.clear_scheduled();
-                this.tick_cell_smooth_scroll(window, cx);
-            });
-        });
-    }
-
-    fn tick_cell_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (step_x, step_y) = self.cell_smooth_scroll.step(Instant::now());
-        if step_x == 0.0 && step_y == 0.0 {
-            return;
-        }
-
-        let Some(target) = self.cell_scroll_target.as_ref().and_then(|w| w.upgrade()) else {
-            self.cell_smooth_scroll.cancel();
-            return;
-        };
-
-        let hit_y_edge = target.update(cx, |state, cx| {
-            if step_x.abs() > f64::EPSILON {
-                let current = state.scroll_offset();
-                let next_y = state.scroll_y_f64() + step_y;
-                state
-                    .set_scroll_offset(point(current.x + px(step_x as f32), px(next_y as f32)), cx);
-                false
-            } else {
-                let before_y = state.scroll_y_f64();
-                state.scroll_by_y_f64(step_y, cx);
-                let after_y = state.scroll_y_f64();
-                step_y.abs() > 0.0 && (after_y - before_y).abs() < 1e-4
-            }
-        });
-
-        if hit_y_edge {
-            self.cell_smooth_scroll.clear_y();
-        }
-        if self.cell_smooth_scroll.has_remaining() {
-            self.schedule_cell_smooth_scroll(window, cx);
-        }
-    }
-
     fn render_cell_card(
         &self,
         idx: usize,
@@ -1161,8 +1060,7 @@ impl NotebookView {
     ) -> impl IntoElement {
         let cell = &self.cells[idx];
         let is_selected = self.selected_cell == idx;
-        let line_count = cell.editor.read(cx).value().lines().count().max(2);
-        let editor_height = ((line_count.min(24) as f32) * 21.0 + 20.0).max(74.0);
+        let editor_height = compute_cell_editor_height(cell.editor.read(cx));
 
         let exec_badge = match (cell.running, cell.queued, cell.execution_count) {
             (true, _, _) => "[*]".to_string(),
@@ -1192,6 +1090,7 @@ impl NotebookView {
         h_flex()
             .id(("nb-cell", idx))
             .w_full()
+            .flex_none()
             .relative()
             .border_b_1()
             .border_color(theme.border)
@@ -1380,19 +1279,12 @@ impl NotebookView {
                                         .child(preview_content),
                                 )
                             } else {
-                                let cell_editor = cell.editor.clone();
                                 box_el.child(SmoothScrollCapture::new(
                                     Editor::new(&cell.editor)
                                         .h(px(editor_height))
                                         .bordered(false),
-                                    cx.listener(move |this, event: &ScrollEvent, window, cx| {
-                                        this.handle_cell_smooth_scroll(
-                                            &cell_editor,
-                                            editor_height,
-                                            event,
-                                            window,
-                                            cx,
-                                        );
+                                    cx.listener(|this, event: &ScrollEvent, window, cx| {
+                                        this.handle_notebook_smooth_scroll(event, window, cx);
                                     }),
                                 ))
                             }
@@ -1402,6 +1294,7 @@ impl NotebookView {
                         card.child(
                             v_flex()
                                 .w_full()
+                                .flex_none()
                                 .px_3()
                                 .py_2()
                                 .gap_1()
@@ -1415,6 +1308,24 @@ impl NotebookView {
                     }),
             )
     }
+}
+
+fn compute_cell_editor_height(state: &EditorState) -> f32 {
+    let raw_lines = state.value().split('\n').count();
+    let display_rows = state.display_map().display_row_count();
+    let line_h = state
+        .line_height()
+        .map(f32::from)
+        .filter(|h| *h > 1.0)
+        .unwrap_or(21.0);
+    compute_cell_editor_height_for_rows(raw_lines.max(display_rows), line_h)
+}
+
+fn compute_cell_editor_height_for_rows(rows: usize, line_height: f32) -> f32 {
+    let rows = rows.max(2);
+    // Size::Medium editor has 8px top + 8px bottom padding (16px); add 8px
+    // cushion so cells always fit their full content without inner scrolling.
+    ((rows as f32) * line_height + 24.0).ceil().max(64.0)
 }
 
 fn render_cell_output(
@@ -1773,6 +1684,20 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use okure_kernels::{AnsiColor, AnsiStyle};
+
+    #[test]
+    fn cell_editor_height_expands_without_line_cap() {
+        let short = compute_cell_editor_height_for_rows(1, 21.0);
+        let medium = compute_cell_editor_height_for_rows(24, 21.0);
+        let tall = compute_cell_editor_height_for_rows(60, 21.0);
+
+        assert!(short >= 64.0);
+        assert!(medium > short);
+        assert!(
+            tall > medium * 2.0,
+            "60-line cell should grow freely beyond 24 lines (medium={medium}, tall={tall})"
+        );
+    }
 
     #[test]
     fn split_ansi_spans_preserves_newlines_styles_and_blank_lines() {
