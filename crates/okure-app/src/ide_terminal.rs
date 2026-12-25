@@ -1496,7 +1496,12 @@ mod tests {
             assert!(session.is_pty());
         }
 
-        session.send_input("echo okure_pty\"\"_ok\n").unwrap();
+        let echo_cmd = if cfg!(windows) {
+            "echo okure_pty^_ok\r\n"
+        } else {
+            "echo okure_pty\"\"_ok\n"
+        };
+        session.send_input(echo_cmd).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut collected = String::new();

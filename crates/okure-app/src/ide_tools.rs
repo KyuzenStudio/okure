@@ -1375,12 +1375,14 @@ mod tests {
         } else {
             ("sh", "-c")
         };
+        let two_line_cmd = if cfg!(windows) {
+            "echo okure_line_1& echo okure_line_2"
+        } else {
+            "echo okure_line_1; echo okure_line_2"
+        };
         let rx = spawn_streaming_command(
             shell.to_string(),
-            vec![
-                flag.to_string(),
-                "echo okure_line_1; echo okure_line_2".to_string(),
-            ],
+            vec![flag.to_string(), two_line_cmd.to_string()],
             dir.path.clone(),
             cancel,
         )
@@ -1401,12 +1403,14 @@ mod tests {
 
         // Test cancellation kills a long-running command quickly.
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_cmd = if cfg!(windows) {
+            "echo started& ping -n 11 127.0.0.1 >nul& echo finished"
+        } else {
+            "echo started; sleep 10; echo finished"
+        };
         let rx_cancel = spawn_streaming_command(
             shell.to_string(),
-            vec![
-                flag.to_string(),
-                "echo started; sleep 10; echo finished".to_string(),
-            ],
+            vec![flag.to_string(), cancel_cmd.to_string()],
             dir.path.clone(),
             Arc::clone(&cancel_flag),
         )
@@ -1439,6 +1443,7 @@ mod tests {
 
         let repo = TempDir::new("git_repo");
         run_git(&repo.path, &["init"]);
+        run_git(&repo.path, &["config", "core.autocrlf", "false"]);
         run_git(&repo.path, &["config", "user.email", "test@example.com"]);
         run_git(&repo.path, &["config", "user.name", "Test User"]);
 
@@ -1522,6 +1527,7 @@ mod tests {
     fn git_branch_create_list_checkout_and_validation() {
         let repo = TempDir::new("git_branches");
         run_git(&repo.path, &["init", "-b", "main"]);
+        run_git(&repo.path, &["config", "core.autocrlf", "false"]);
         run_git(&repo.path, &["config", "user.email", "test@example.com"]);
         run_git(&repo.path, &["config", "user.name", "Test User"]);
 
@@ -1597,6 +1603,7 @@ mod tests {
     fn git_log_parsing_and_snapshot() {
         let repo = TempDir::new("git_log");
         run_git(&repo.path, &["init", "-b", "main"]);
+        run_git(&repo.path, &["config", "core.autocrlf", "false"]);
         run_git(&repo.path, &["config", "user.email", "alice@example.com"]);
         run_git(&repo.path, &["config", "user.name", "Alice"]);
 
@@ -1641,6 +1648,7 @@ mod tests {
     fn git_stash_push_list_and_pop() {
         let repo = TempDir::new("git_stash");
         run_git(&repo.path, &["init", "-b", "main"]);
+        run_git(&repo.path, &["config", "core.autocrlf", "false"]);
         run_git(&repo.path, &["config", "user.email", "test@example.com"]);
         run_git(&repo.path, &["config", "user.name", "Test User"]);
 
