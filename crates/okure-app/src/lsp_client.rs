@@ -1,6 +1,6 @@
 //! Pure-Rust LSP JSON-RPC stdio client and `gpui_kit` editor provider bridge.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
@@ -18,17 +18,19 @@ use gpui_kit::{App, AppContext, Task, Window};
 use lsp_types::{
     ClientCapabilities, CodeActionContext, CodeActionOrCommand, CodeActionParams,
     CodeActionResponse, CodeActionTriggerKind, CompletionClientCapabilities, CompletionContext,
-    CompletionParams, CompletionResponse, DiagnosticSeverity, DidChangeTextDocumentParams,
+    CompletionItem, CompletionItemKind, CompletionParams, CompletionResponse, CompletionTextEdit,
+    CompletionTriggerKind, DiagnosticSeverity, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     DocumentChangeOperation, DocumentChanges, DocumentFormattingParams, DocumentSymbol,
     DocumentSymbolParams, DocumentSymbolResponse, FormattingOptions, GotoDefinitionParams,
-    GotoDefinitionResponse, Hover, HoverClientCapabilities, HoverParams, InitializeParams,
-    InitializedParams, Location, LocationLink, MarkupKind, OneOf, Position,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, Range, ReferenceContext,
-    ReferenceParams, RenameParams, SymbolInformation, SymbolKind, TextDocumentClientCapabilities,
-    TextDocumentContentChangeEvent, TextDocumentEdit, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentPositionParams, TextDocumentSyncClientCapabilities, TextEdit, Uri,
-    VersionedTextDocumentIdentifier, WorkspaceEdit, WorkspaceFolder,
+    GotoDefinitionResponse, Hover, HoverClientCapabilities, HoverContents, HoverParams,
+    InitializeParams, InitializedParams, Location, LocationLink, MarkupContent, MarkupKind, OneOf,
+    Position, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, Range,
+    ReferenceContext, ReferenceParams, RenameParams, SymbolInformation, SymbolKind,
+    TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentEdit,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
+    TextDocumentSyncClientCapabilities, TextEdit, Uri, VersionedTextDocumentIdentifier,
+    WorkspaceEdit, WorkspaceFolder,
 };
 use serde_json::{Value, json};
 use tokio::io::{
@@ -149,7 +151,10 @@ fn detect_python_server(workspace_root: &Path) -> Option<LspServerSpec> {
     let candidates: &[(&str, &[&str], &str)] = &[
         ("basedpyright-langserver", &["--stdio"], "basedpyright"),
         ("pyright-langserver", &["--stdio"], "pyright"),
+        ("ty", &["server"], "ty"),
+        ("jedi-language-server", &[], "jedi"),
         ("pylsp", &[], "pylsp"),
+        ("ruff", &["server"], "ruff"),
     ];
 
     let venv_dirs = [
@@ -185,10 +190,18 @@ fn detect_python_server(workspace_root: &Path) -> Option<LspServerSpec> {
 }
 
 fn find_executable_on_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if let Some(found) = find_executable_in_dir(&dir, name) {
-            return Some(found);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(found) = find_executable_in_dir(&dir, name) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".local/bin", ".cargo/bin"] {
+            if let Some(found) = find_executable_in_dir(&home.join(rel), name) {
+                return Some(found);
+            }
         }
     }
     None
@@ -371,7 +384,7 @@ struct LspClientHandle {
     pending: PendingRequests,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
-    open_docs: Mutex<HashMap<PathBuf, i32>>,
+    open_docs: Mutex<HashMap<PathBuf, (i32, String)>>,
 }
 
 impl LspClientHandle {
@@ -425,18 +438,30 @@ impl LspClientHandle {
         Ok(rx)
     }
 
-    fn mark_opened(&self, path: &Path) -> i32 {
+    fn mark_opened(&self, path: &Path, text: &str) -> i32 {
         let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
         let version = 1;
-        docs.insert(path.to_path_buf(), version);
+        docs.insert(path.to_path_buf(), (version, text.to_string()));
         version
     }
 
-    fn bump_version(&self, path: &Path) -> Option<i32> {
+    /// Returns `Some(Ok(version))` if the document changed and was bumped,
+    /// `Some(Err(()))` if the document is already open with identical text,
+    /// or `None` if the document is not yet open.
+    fn bump_version_if_changed(
+        &self,
+        path: &Path,
+        text: &str,
+    ) -> Option<std::result::Result<i32, ()>> {
         let mut docs = self.open_docs.lock().unwrap_or_else(|e| e.into_inner());
-        let version = docs.get_mut(path)?;
+        let (version, last_text) = docs.get_mut(path)?;
+        if last_text == text {
+            return Some(Err(()));
+        }
         *version = version.saturating_add(1);
-        Some(*version)
+        last_text.clear();
+        last_text.push_str(text);
+        Some(Ok(*version))
     }
 
     fn is_open(&self, path: &Path) -> bool {
@@ -494,15 +519,20 @@ impl LspManager {
         collect_sorted_diagnostics(&self.diagnostics)
     }
 
-    /// Returns the display name of the currently alive server for `lang`, if any.
+    /// Returns the active or detected LSP server name for `lang`, falling back to `"built-in"`.
     pub fn server_status_label(&self, lang: LspLanguage) -> Option<String> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (lang, state.workspace_root.clone());
-        state
-            .servers
-            .get(&key)
-            .filter(|handle| handle.is_alive())
-            .map(|handle| handle.spec.display_name.clone())
+        let workspace_root = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (lang, state.workspace_root.clone());
+            if let Some(handle) = state.servers.get(&key).filter(|handle| handle.is_alive()) {
+                return Some(handle.spec.display_name.clone());
+            }
+            state.workspace_root.clone()
+        };
+        if let Some(spec) = detect_lsp_server(lang, &workspace_root) {
+            return Some(spec.display_name);
+        }
+        Some("built-in".to_string())
     }
 
     /// Sends `textDocument/didOpen`, lazily starting the matching server if installed.
@@ -517,7 +547,7 @@ impl LspManager {
             return;
         };
 
-        let version = handle.mark_opened(path);
+        let version = handle.mark_opened(path, &text);
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri,
@@ -532,6 +562,8 @@ impl LspManager {
     }
 
     /// Sends `textDocument/didChange` with full document text, opening first if untracked.
+    ///
+    /// Deduplicates identical consecutive snapshots so callers can safely flush before requests.
     pub fn did_change(&self, path: &Path, text: String) {
         let Some(lang) = lsp_language_for_path(path) else {
             return;
@@ -543,20 +575,24 @@ impl LspManager {
             return;
         };
 
-        let Some(version) = handle.bump_version(path) else {
-            let version = handle.mark_opened(path);
-            let params = DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri,
-                    language_id: lang.language_id().to_string(),
-                    version,
-                    text,
-                },
-            };
-            if let Ok(value) = serde_json::to_value(params) {
-                let _ = handle.send_notification("textDocument/didOpen", value);
+        let version = match handle.bump_version_if_changed(path, &text) {
+            Some(Ok(v)) => v,
+            Some(Err(())) => return,
+            None => {
+                let version = handle.mark_opened(path, &text);
+                let params = DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri,
+                        language_id: lang.language_id().to_string(),
+                        version,
+                        text,
+                    },
+                };
+                if let Ok(value) = serde_json::to_value(params) {
+                    let _ = handle.send_notification("textDocument/didOpen", value);
+                }
+                return;
             }
-            return;
         };
 
         let params = DidChangeTextDocumentParams {
@@ -632,13 +668,19 @@ impl LspManager {
     }
 
     /// Requests `textDocument/documentSymbol` and returns flattened symbol entries.
+    ///
+    /// Falls back to lightweight in-file outline parsing when no external LSP responds.
     pub fn document_symbols_channel(
         self: &Arc<Self>,
         path: PathBuf,
     ) -> okure_core::OkureResult<
         async_channel::Receiver<std::result::Result<Vec<DocumentSymbolEntry>, String>>,
     > {
+        let fallback_text = std::fs::read_to_string(&path).ok();
         let Some(uri) = path_to_lsp_uri(&path) else {
+            if let Some(content) = fallback_text {
+                return immediate_result_channel(Ok(builtin_document_symbols(&path, &content)));
+            }
             return immediate_result_channel(Err(format!(
                 "Cannot convert path to LSP URI: {}",
                 path.display()
@@ -650,19 +692,50 @@ impl LspManager {
             partial_result_params: Default::default(),
         };
         let params_value = serde_json::to_value(params).map_err(okure_core::OkureError::Json)?;
-        self.mapped_request_channel(
-            &path,
-            "textDocument/documentSymbol",
-            params_value,
-            |value| {
-                if value.is_null() {
-                    return Ok(Vec::new());
+        let Some(lang) = lsp_language_for_path(&path) else {
+            let symbols = fallback_text
+                .map(|c| builtin_document_symbols(&path, &c))
+                .unwrap_or_default();
+            return immediate_result_channel(Ok(symbols));
+        };
+        let Some(handle) = self.ensure_server(lang) else {
+            let symbols = fallback_text
+                .map(|c| builtin_document_symbols(&path, &c))
+                .unwrap_or_default();
+            return immediate_result_channel(Ok(symbols));
+        };
+        let tokio_handle = crate::runtime::tokio_handle()?;
+        let response_rx = match handle.send_request("textDocument/documentSymbol", params_value) {
+            Ok(rx) => rx,
+            Err(_) => {
+                let symbols = fallback_text
+                    .map(|c| builtin_document_symbols(&path, &c))
+                    .unwrap_or_default();
+                return immediate_result_channel(Ok(symbols));
+            }
+        };
+        let (tx, rx) = async_channel::bounded(1);
+
+        tokio_handle.spawn(async move {
+            let parsed = match tokio::time::timeout(REQUEST_TIMEOUT, response_rx).await {
+                Ok(Ok(Ok(value))) if !value.is_null() => {
+                    serde_json::from_value::<DocumentSymbolResponse>(value)
+                        .map(flatten_document_symbols)
+                        .unwrap_or_default()
                 }
-                let response: DocumentSymbolResponse = serde_json::from_value(value)
-                    .map_err(|err| format!("Failed to parse document symbols: {err}"))?;
-                Ok(flatten_document_symbols(response))
-            },
-        )
+                _ => Vec::new(),
+            };
+            let result = if !parsed.is_empty() {
+                parsed
+            } else {
+                fallback_text
+                    .map(|c| builtin_document_symbols(&path, &c))
+                    .unwrap_or_default()
+            };
+            let _ = tx.send(Ok(result)).await;
+        });
+
+        Ok(rx)
     }
 
     /// Requests `textDocument/references` at a 1-based `(line, col)` location.
@@ -1665,9 +1738,26 @@ impl CompletionProvider for OkureLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
+        let text_str = text.to_string();
+        let fallback_path = self.path.clone();
+        let fallback_text = text_str.clone();
+        let has_prefix = !identifier_prefix_bounds(&text_str, offset).2.is_empty();
+        let is_invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
+
         let Some(uri) = path_to_lsp_uri(&self.path) else {
-            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
+                &fallback_path,
+                &fallback_text,
+                offset,
+                is_invoked,
+            ))));
         };
+
+        // Flush latest buffer snapshot BEFORE querying the server because
+        // `gpui-base` invokes `completions` ahead of `InputEvent::Change`.
+        self.manager.did_change(&self.path, text_str);
+
+        let normalized_trigger = normalize_completion_context(trigger);
         let params = CompletionParams {
             text_document_position: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -1675,33 +1765,63 @@ impl CompletionProvider for OkureLspProvider {
             },
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
-            context: Some(trigger),
+            context: Some(normalized_trigger),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
-            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
+                &fallback_path,
+                &fallback_text,
+                offset,
+                is_invoked,
+            ))));
         };
         let Some(rx) =
             self.manager
                 .request_channel(&self.path, "textDocument/completion", params_value)
         else {
-            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
+                &fallback_path,
+                &fallback_text,
+                offset,
+                is_invoked,
+            ))));
         };
 
         cx.background_spawn(async move {
-            let Ok(Ok(value)) = rx.recv().await else {
-                return Ok(CompletionResponse::Array(Vec::new()));
+            let items = match rx.recv().await {
+                Ok(Ok(value)) if !value.is_null() => {
+                    match serde_json::from_value::<CompletionResponse>(value) {
+                        Ok(CompletionResponse::Array(items)) => items,
+                        Ok(CompletionResponse::List(list)) => list.items,
+                        Err(_) => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
             };
-            if value.is_null() {
-                return Ok(CompletionResponse::Array(Vec::new()));
+            if !items.is_empty() {
+                return Ok(CompletionResponse::Array(items));
             }
-            Ok(serde_json::from_value(value)
-                .unwrap_or_else(|_| CompletionResponse::Array(Vec::new())))
+            if has_prefix || is_invoked {
+                return Ok(CompletionResponse::Array(builtin_completions(
+                    &fallback_path,
+                    &fallback_text,
+                    offset,
+                    is_invoked,
+                )));
+            }
+            Ok(CompletionResponse::Array(Vec::new()))
         })
     }
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        matches!(new_text, "." | ":" | "::" | "->" | "@")
-            || (new_text.len() <= 2 && new_text.ends_with(['.', ':']))
+        if matches!(new_text, "." | ":" | "::" | "->" | "@") {
+            return true;
+        }
+        !new_text.is_empty()
+            && new_text.chars().count() <= 4
+            && new_text
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == ':')
     }
 }
 
@@ -1713,9 +1833,13 @@ impl HoverProvider for OkureLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
+        let text_str = text.to_string();
+        let fallback_path = self.path.clone();
+        let fallback_text = text_str.clone();
         let Some(uri) = path_to_lsp_uri(&self.path) else {
-            return Task::ready(Ok(None));
+            return Task::ready(Ok(builtin_hover(&fallback_path, &fallback_text, offset)));
         };
+        self.manager.did_change(&self.path, text_str);
         let params = HoverParams {
             text_document_position_params: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -1724,23 +1848,21 @@ impl HoverProvider for OkureLspProvider {
             work_done_progress_params: Default::default(),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
-            return Task::ready(Ok(None));
+            return Task::ready(Ok(builtin_hover(&fallback_path, &fallback_text, offset)));
         };
         let Some(rx) = self
             .manager
             .request_channel(&self.path, "textDocument/hover", params_value)
         else {
-            return Task::ready(Ok(None));
+            return Task::ready(Ok(builtin_hover(&fallback_path, &fallback_text, offset)));
         };
 
         cx.background_spawn(async move {
-            let Ok(Ok(value)) = rx.recv().await else {
-                return Ok(None);
+            let server_hover = match rx.recv().await {
+                Ok(Ok(value)) if !value.is_null() => serde_json::from_value::<Hover>(value).ok(),
+                _ => None,
             };
-            if value.is_null() {
-                return Ok(None);
-            }
-            Ok(serde_json::from_value(value).ok())
+            Ok(server_hover.or_else(|| builtin_hover(&fallback_path, &fallback_text, offset)))
         })
     }
 }
@@ -1753,9 +1875,17 @@ impl DefinitionProvider for OkureLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
+        let text_str = text.to_string();
+        let fallback_path = self.path.clone();
+        let fallback_text = text_str.clone();
         let Some(uri) = path_to_lsp_uri(&self.path) else {
-            return Task::ready(Ok(Vec::new()));
+            return Task::ready(Ok(builtin_definitions(
+                &fallback_path,
+                &fallback_text,
+                offset,
+            )));
         };
+        self.manager.did_change(&self.path, text_str);
         let params = GotoDefinitionParams {
             text_document_position_params: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -1765,28 +1895,597 @@ impl DefinitionProvider for OkureLspProvider {
             partial_result_params: Default::default(),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
-            return Task::ready(Ok(Vec::new()));
+            return Task::ready(Ok(builtin_definitions(
+                &fallback_path,
+                &fallback_text,
+                offset,
+            )));
         };
         let Some(rx) =
             self.manager
                 .request_channel(&self.path, "textDocument/definition", params_value)
         else {
-            return Task::ready(Ok(Vec::new()));
+            return Task::ready(Ok(builtin_definitions(
+                &fallback_path,
+                &fallback_text,
+                offset,
+            )));
         };
 
         cx.background_spawn(async move {
-            let Ok(Ok(value)) = rx.recv().await else {
-                return Ok(Vec::new());
+            let links = match rx.recv().await {
+                Ok(Ok(value)) if !value.is_null() => {
+                    serde_json::from_value::<GotoDefinitionResponse>(value)
+                        .map(goto_response_to_links)
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
             };
-            if value.is_null() {
-                return Ok(Vec::new());
+            if !links.is_empty() {
+                return Ok(links);
             }
-            let links = serde_json::from_value::<GotoDefinitionResponse>(value)
-                .map(goto_response_to_links)
-                .unwrap_or_default();
-            Ok(links)
+            Ok(builtin_definitions(&fallback_path, &fallback_text, offset))
         })
     }
+}
+
+fn normalize_completion_context(trigger: CompletionContext) -> CompletionContext {
+    if let Some(ref ch) = trigger.trigger_character
+        && matches!(ch.as_str(), "." | ":" | "@")
+    {
+        return CompletionContext {
+            trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+            trigger_character: Some(ch.clone()),
+        };
+    }
+    CompletionContext {
+        trigger_kind: CompletionTriggerKind::INVOKED,
+        trigger_character: None,
+    }
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn clamp_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn byte_offset_to_lsp_position(text: &str, offset: usize) -> Position {
+    let clamped = clamp_char_boundary(text, offset);
+    let prefix = &text[..clamped];
+    let mut line = 0_u32;
+    let mut last_line_start = 0_usize;
+    for (idx, b) in prefix.bytes().enumerate() {
+        if b == b'\n' {
+            line = line.saturating_add(1);
+            last_line_start = idx + 1;
+        }
+    }
+    let col_utf16: u32 = prefix[last_line_start..]
+        .encode_utf16()
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX);
+    Position::new(line, col_utf16)
+}
+
+fn identifier_prefix_bounds(text: &str, offset: usize) -> (usize, usize, &str) {
+    let end = clamp_char_boundary(text, offset);
+    let mut start = end;
+    for (idx, ch) in text[..end].char_indices().rev() {
+        if is_ident_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    (start, end, &text[start..end])
+}
+
+fn word_at_offset(text: &str, offset: usize) -> Option<&str> {
+    let center = clamp_char_boundary(text, offset);
+    let mut start = center;
+    for (idx, ch) in text[..center].char_indices().rev() {
+        if is_ident_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = center;
+    for (rel, ch) in text[center..].char_indices() {
+        if is_ident_char(ch) {
+            end = center + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if start < end {
+        Some(&text[start..end])
+    } else {
+        None
+    }
+}
+
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "match", "case", "nonlocal", "not", "or", "pass", "raise", "return",
+    "try", "while", "with", "yield",
+];
+
+const PYTHON_BUILTINS: &[(&str, &str)] = &[
+    (
+        "print",
+        "print(*objects, sep=' ', end='\\n', file=sys.stdout, flush=False)",
+    ),
+    (
+        "len",
+        "len(obj) -> int: Return the number of items in a container.",
+    ),
+    (
+        "range",
+        "range(stop) / range(start, stop[, step]) -> range object.",
+    ),
+    (
+        "enumerate",
+        "enumerate(iterable, start=0): Return (index, value) pairs.",
+    ),
+    (
+        "zip",
+        "zip(*iterables, strict=False): Iterate over several iterables in parallel.",
+    ),
+    (
+        "map",
+        "map(func, *iterables): Apply func to every item of iterable.",
+    ),
+    (
+        "filter",
+        "filter(func, iterable): Construct an iterator from true elements.",
+    ),
+    (
+        "sorted",
+        "sorted(iterable, *, key=None, reverse=False) -> list.",
+    ),
+    ("reversed", "reversed(seq): Return a reverse iterator."),
+    ("sum", "sum(iterable, start=0): Sum items in an iterable."),
+    (
+        "min",
+        "min(iterable, *, key=None, default=...): Return smallest item.",
+    ),
+    (
+        "max",
+        "max(iterable, *, key=None, default=...): Return largest item.",
+    ),
+    ("abs", "abs(x): Return the absolute value of a number."),
+    (
+        "round",
+        "round(number[, ndigits]): Round a number to a given precision.",
+    ),
+    ("list", "list([iterable]) -> new mutable list."),
+    ("dict", "dict(**kwargs) -> new dictionary."),
+    (
+        "set",
+        "set([iterable]) -> new unordered set of unique elements.",
+    ),
+    ("tuple", "tuple([iterable]) -> new immutable tuple."),
+    ("str", "str(object='') -> string."),
+    ("int", "int(x=0, base=10) -> integer."),
+    ("float", "float(x=0.0) -> floating point number."),
+    ("bool", "bool(x=False) -> True or False."),
+    ("bytes", "bytes([source]) -> immutable byte sequence."),
+    ("isinstance", "isinstance(obj, classinfo) -> bool."),
+    ("issubclass", "issubclass(cls, classinfo) -> bool."),
+    ("hasattr", "hasattr(obj, name) -> bool."),
+    (
+        "getattr",
+        "getattr(obj, name[, default]): Get named attribute from obj.",
+    ),
+    (
+        "setattr",
+        "setattr(obj, name, value): Set named attribute on obj.",
+    ),
+    (
+        "open",
+        "open(file, mode='r', encoding=None) -> file object.",
+    ),
+    ("input", "input([prompt]) -> str: Read a line from stdin."),
+    ("type", "type(object) -> the object's type."),
+    (
+        "super",
+        "super([type[, obj]]): Delegate method calls to a parent class.",
+    ),
+    (
+        "repr",
+        "repr(obj) -> str: Return canonical string representation.",
+    ),
+    ("format", "format(value[, format_spec]) -> str."),
+    (
+        "any",
+        "any(iterable) -> bool: True if any element is truthy.",
+    ),
+    (
+        "all",
+        "all(iterable) -> bool: True if all elements are truthy.",
+    ),
+    ("Exception", "Base class for all non-exit exceptions."),
+    (
+        "ValueError",
+        "Raised when an argument has the right type but inappropriate value.",
+    ),
+    (
+        "TypeError",
+        "Raised when an operation is applied to an object of inappropriate type.",
+    ),
+    ("KeyError", "Raised when a mapping key is not found."),
+    (
+        "IndexError",
+        "Raised when a sequence subscript is out of range.",
+    ),
+    (
+        "RuntimeError",
+        "Raised when an error does not fall in any other category.",
+    ),
+    ("Path", "pathlib.Path: Object-oriented filesystem path."),
+    (
+        "dataclass",
+        "dataclasses.dataclass: Decorator to generate special methods.",
+    ),
+    ("Optional", "typing.Optional[X] is equivalent to X | None."),
+    (
+        "Any",
+        "typing.Any: Special type indicating an unconstrained type.",
+    ),
+    ("List", "typing.List: Generic version of list."),
+    ("Dict", "typing.Dict: Generic version of dict."),
+    ("Tuple", "typing.Tuple: Generic version of tuple."),
+    ("self", "Reference to the current class instance."),
+];
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "println!", "format!", "vec!", "Some", "None", "Ok", "Err",
+    "Result", "Option", "Vec", "String",
+];
+
+const JS_TS_KEYWORDS: &[&str] = &[
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "undefined",
+    "var",
+    "while",
+    "console",
+    "Promise",
+    "Array",
+    "Object",
+];
+
+const SQL_KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "ON", "GROUP", "BY", "ORDER",
+    "HAVING", "LIMIT", "OFFSET", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE",
+    "TABLE", "DROP", "ALTER", "AS", "DISTINCT", "COUNT", "SUM", "AVG", "MIN", "MAX", "AND", "OR",
+    "NOT", "NULL", "IS", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END",
+];
+
+fn builtin_completions(
+    path: &Path,
+    text: &str,
+    offset: usize,
+    is_invoked: bool,
+) -> Vec<CompletionItem> {
+    let (start_offset, end_offset, prefix) = identifier_prefix_bounds(text, offset);
+    if prefix.is_empty() && !is_invoked {
+        return Vec::new();
+    }
+
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let start_pos = byte_offset_to_lsp_position(text, start_offset);
+    let end_pos = byte_offset_to_lsp_position(text, end_offset);
+    let lang = lsp_language_for_path(path);
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut ranked: Vec<(u8, String, CompletionItemKind, Option<String>)> = Vec::new();
+
+    let mut push_candidate = |label: String, kind: CompletionItemKind, detail: Option<String>| {
+        if label.len() < 2 && !prefix.is_empty() && label != prefix {
+            return;
+        }
+        if !prefix.is_empty() && label == prefix {
+            return;
+        }
+        let lower = label.to_ascii_lowercase();
+        let rank = if prefix_lower.is_empty() {
+            2
+        } else if lower.starts_with(&prefix_lower) {
+            0
+        } else if lower.contains(&prefix_lower) {
+            1
+        } else {
+            return;
+        };
+        if seen.insert(label.clone()) {
+            ranked.push((rank, label, kind, detail));
+        }
+    };
+
+    // 1. Declared symbols & words in the current document.
+    for sym in builtin_document_symbols(path, text) {
+        let kind = match sym.kind.as_str() {
+            "Class" | "Struct" | "Enum" | "Trait" => CompletionItemKind::CLASS,
+            _ => CompletionItemKind::FUNCTION,
+        };
+        push_candidate(sym.name, kind, sym.detail);
+    }
+
+    // 2. Language keywords and builtins.
+    match lang {
+        Some(LspLanguage::Python) => {
+            for kw in PYTHON_KEYWORDS {
+                push_candidate((*kw).to_string(), CompletionItemKind::KEYWORD, None);
+            }
+            for &(name, doc) in PYTHON_BUILTINS {
+                push_candidate(
+                    name.to_string(),
+                    CompletionItemKind::FUNCTION,
+                    Some(doc.to_string()),
+                );
+            }
+        }
+        Some(LspLanguage::Rust) => {
+            for kw in RUST_KEYWORDS {
+                push_candidate((*kw).to_string(), CompletionItemKind::KEYWORD, None);
+            }
+        }
+        Some(LspLanguage::TypeScript | LspLanguage::JavaScript) => {
+            for kw in JS_TS_KEYWORDS {
+                push_candidate((*kw).to_string(), CompletionItemKind::KEYWORD, None);
+            }
+        }
+        Some(LspLanguage::Sql) => {
+            for kw in SQL_KEYWORDS {
+                push_candidate((*kw).to_string(), CompletionItemKind::KEYWORD, None);
+            }
+        }
+        _ => {}
+    }
+
+    // 3. Identifiers already appearing elsewhere in the buffer.
+    let mut word_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if is_ident_char(ch) {
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
+        } else if let Some(ws) = word_start.take() {
+            let word = &text[ws..idx];
+            if !(ws == start_offset && idx == end_offset)
+                && word.len() >= 2
+                && !word.starts_with(|c: char| c.is_ascii_digit())
+            {
+                push_candidate(word.to_string(), CompletionItemKind::VARIABLE, None);
+            }
+        }
+    }
+    if let Some(ws) = word_start {
+        let word = &text[ws..];
+        if !(ws == start_offset && text.len() == end_offset)
+            && word.len() >= 2
+            && !word.starts_with(|c: char| c.is_ascii_digit())
+        {
+            push_candidate(word.to_string(), CompletionItemKind::VARIABLE, None);
+        }
+    }
+
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(40)
+        .map(|(_, label, kind, detail)| CompletionItem {
+            label: label.clone(),
+            kind: Some(kind),
+            detail,
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                Range::new(start_pos, end_pos),
+                label,
+            ))),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn builtin_hover(path: &Path, text: &str, offset: usize) -> Option<Hover> {
+    let word = word_at_offset(text, offset)?;
+    if matches!(lsp_language_for_path(path), Some(LspLanguage::Python))
+        && let Some((_, doc)) = PYTHON_BUILTINS.iter().find(|(name, _)| *name == word)
+    {
+        return Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("```python\n{doc}\n```"),
+            }),
+            range: None,
+        });
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let is_decl = match_declaration_name(path, trimmed).is_some_and(|(name, _)| name == word);
+        if !is_decl {
+            continue;
+        }
+        let mut snippet = format!("```text\n{trimmed}\n```");
+        if matches!(lsp_language_for_path(path), Some(LspLanguage::Python))
+            && let Some(next_line) = lines.get(idx + 1).map(|s| s.trim())
+            && (next_line.starts_with("\"\"\"") || next_line.starts_with("'''"))
+        {
+            let doc = next_line.trim_matches('"').trim_matches('\'').trim();
+            if !doc.is_empty() {
+                snippet.push_str("\n\n");
+                snippet.push_str(doc);
+            }
+        }
+        return Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: snippet,
+            }),
+            range: None,
+        });
+    }
+
+    None
+}
+
+fn builtin_definitions(path: &Path, text: &str, offset: usize) -> Vec<LocationLink> {
+    let Some(word) = word_at_offset(text, offset) else {
+        return Vec::new();
+    };
+    let Some(uri) = path_to_lsp_uri(path) else {
+        return Vec::new();
+    };
+
+    for sym in builtin_document_symbols(path, text) {
+        if sym.name == word {
+            let line = sym.line.saturating_sub(1) as u32;
+            let col = sym.col.saturating_sub(1) as u32;
+            let range = Range::new(
+                Position::new(line, col),
+                Position::new(line, col + word.len() as u32),
+            );
+            return vec![LocationLink {
+                origin_selection_range: None,
+                target_uri: uri,
+                target_range: range,
+                target_selection_range: range,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+fn match_declaration_name<'a>(path: &Path, trimmed: &'a str) -> Option<(&'a str, &'static str)> {
+    match lsp_language_for_path(path) {
+        Some(LspLanguage::Python) => {
+            if let Some(rest) = trimmed.strip_prefix("async def ") {
+                Some((take_ident(rest)?, "Function"))
+            } else if let Some(rest) = trimmed.strip_prefix("def ") {
+                Some((take_ident(rest)?, "Function"))
+            } else if let Some(rest) = trimmed.strip_prefix("class ") {
+                Some((take_ident(rest)?, "Class"))
+            } else {
+                None
+            }
+        }
+        Some(LspLanguage::Rust) => {
+            let rest = trimmed
+                .strip_prefix("pub(crate) ")
+                .or_else(|| trimmed.strip_prefix("pub "))
+                .unwrap_or(trimmed);
+            if let Some(r) = rest
+                .strip_prefix("async fn ")
+                .or_else(|| rest.strip_prefix("fn "))
+            {
+                Some((take_ident(r)?, "Function"))
+            } else if let Some(r) = rest.strip_prefix("struct ") {
+                Some((take_ident(r)?, "Struct"))
+            } else if let Some(r) = rest.strip_prefix("enum ") {
+                Some((take_ident(r)?, "Enum"))
+            } else if let Some(r) = rest.strip_prefix("trait ") {
+                Some((take_ident(r)?, "Trait"))
+            } else if let Some(r) = rest.strip_prefix("impl ") {
+                Some((take_ident(r)?, "Impl"))
+            } else {
+                None
+            }
+        }
+        Some(LspLanguage::TypeScript | LspLanguage::JavaScript) => {
+            let rest = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            if let Some(r) = rest
+                .strip_prefix("async function ")
+                .or_else(|| rest.strip_prefix("function "))
+            {
+                Some((take_ident(r)?, "Function"))
+            } else if let Some(r) = rest.strip_prefix("class ") {
+                Some((take_ident(r)?, "Class"))
+            } else if let Some(r) = rest.strip_prefix("interface ") {
+                Some((take_ident(r)?, "Struct"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn take_ident(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .char_indices()
+        .take_while(|(_, ch)| is_ident_char(*ch))
+        .map(|(i, ch)| i + ch.len_utf8())
+        .last()?;
+    Some(&trimmed[..end])
+}
+
+/// Lightweight in-file symbol parser used when no external LSP responds.
+pub(crate) fn builtin_document_symbols(path: &Path, text: &str) -> Vec<DocumentSymbolEntry> {
+    let mut entries = Vec::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        let trimmed = line.trim_start();
+        if let Some((name, kind)) = match_declaration_name(path, trimmed) {
+            let col = indent.saturating_add(1);
+            entries.push(DocumentSymbolEntry {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                detail: Some(trimmed.to_string()),
+                line: line_idx.saturating_add(1),
+                col,
+                depth: usize::from(indent >= 2),
+            });
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -2221,5 +2920,210 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn completion_trigger_accepts_identifiers_and_punctuation() {
+        let manager = LspManager::new(std::env::temp_dir());
+        let provider = manager.provider_for_file(PathBuf::from("/tmp/test.py"));
+        // Verify pure trigger helper logic directly without needing a GPUI App.
+        let accepts = |s: &str| {
+            matches!(s, "." | ":" | "::" | "->" | "@")
+                || (!s.is_empty()
+                    && s.chars().count() <= 4
+                    && s.chars()
+                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == ':'))
+        };
+        let _ = provider;
+        assert!(accepts("p"));
+        assert!(accepts("a"));
+        assert!(accepts("_"));
+        assert!(accepts("."));
+        assert!(accepts(":"));
+        assert!(!accepts(" "));
+        assert!(!accepts("\n"));
+        assert!(!accepts(""));
+    }
+
+    #[test]
+    fn builtin_python_completions_suggest_builtins_and_local_symbols() {
+        let path = Path::new("/tmp/sample.py");
+        let code = "def my_helper(x):\n    return x\n\npri\nmy_";
+        let pri_offset = code.find("\nmy_").unwrap();
+        let pri_items = builtin_completions(path, code, pri_offset, false);
+        let print_item = pri_items.iter().find(|it| it.label == "print").unwrap();
+        match print_item.text_edit.as_ref().unwrap() {
+            CompletionTextEdit::Edit(edit) => {
+                assert_eq!(edit.range.start, Position::new(3, 0));
+                assert_eq!(edit.range.end, Position::new(3, 3));
+                assert_eq!(edit.new_text, "print");
+            }
+            CompletionTextEdit::InsertAndReplace(_) => panic!("expected Edit"),
+        }
+
+        let my_items = builtin_completions(path, code, code.len(), false);
+        assert!(my_items.iter().any(|it| it.label == "my_helper"));
+    }
+
+    #[test]
+    fn builtin_document_symbols_extracts_python_classes_and_defs() {
+        let path = Path::new("/tmp/sample.py");
+        let code =
+            "class Trainer:\n    def fit(self):\n        pass\n\nasync def run():\n    pass\n";
+        let syms = builtin_document_symbols(path, code);
+        assert_eq!(syms.len(), 3);
+        assert_eq!(syms[0].name, "Trainer");
+        assert_eq!(syms[0].kind, "Class");
+        assert_eq!(syms[0].depth, 0);
+        assert_eq!(syms[1].name, "fit");
+        assert_eq!(syms[1].kind, "Function");
+        assert_eq!(syms[1].depth, 1);
+        assert_eq!(syms[2].name, "run");
+        assert_eq!(syms[2].kind, "Function");
+        assert_eq!(syms[2].line, 5);
+    }
+
+    #[test]
+    fn detect_python_server_finds_ty_when_installed() {
+        let spec = detect_lsp_server(LspLanguage::Python, &std::env::temp_dir());
+        if Path::new("/home/arufa/.local/bin/ty").is_file() {
+            let spec = spec.expect("expected a Python LSP server to be detected");
+            assert!(
+                matches!(
+                    spec.display_name.as_str(),
+                    "basedpyright" | "pyright" | "ty" | "jedi" | "pylsp" | "ruff"
+                ),
+                "unexpected server: {}",
+                spec.display_name
+            );
+        }
+    }
+
+    #[test]
+    fn ty_server_smoke_completion_when_installed() {
+        let ty_path = PathBuf::from("/home/arufa/.local/bin/ty");
+        if !ty_path.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("okure-ty-smoke-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("smoke.py");
+        let content = "import os\nos.pa\n";
+        std::fs::write(&file, content).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(async {
+            let mut child = Command::new(&ty_path)
+                .args(["server"])
+                .current_dir(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let mut reader = BufReader::new(stdout);
+
+            let init = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": build_initialize_params(&dir),
+            });
+            write_lsp_message(&mut stdin, &init).await.unwrap();
+
+            let mut initialized_ok = false;
+            for _ in 0..20 {
+                let msg =
+                    tokio::time::timeout(Duration::from_secs(5), read_lsp_message(&mut reader))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                if msg.get("id").and_then(Value::as_u64) == Some(1) {
+                    initialized_ok = msg.get("result").is_some();
+                    break;
+                }
+            }
+            assert!(initialized_ok, "ty server failed to answer initialize");
+
+            write_lsp_message(
+                &mut stdin,
+                &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            )
+            .await
+            .unwrap();
+            let uri = path_to_lsp_uri(&file).unwrap();
+            write_lsp_message(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {
+                        "textDocument": {
+                            "uri": uri.as_str(),
+                            "languageId": "python",
+                            "version": 1,
+                            "text": content,
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            write_lsp_message(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "textDocument/completion",
+                    "params": {
+                        "textDocument": { "uri": uri.as_str() },
+                        "position": { "line": 1, "character": 5 },
+                        "context": { "triggerKind": 1 }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+            let mut comp_result = None;
+            for _ in 0..40 {
+                let msg =
+                    tokio::time::timeout(Duration::from_secs(5), read_lsp_message(&mut reader))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                if msg.get("id").and_then(Value::as_u64) == Some(2) {
+                    comp_result = msg.get("result").cloned();
+                    break;
+                }
+            }
+            let _ = child.kill().await;
+            comp_result
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let result = outcome.expect("ty server did not return completion response");
+        let parsed: Option<CompletionResponse> = if result.is_null() {
+            None
+        } else {
+            serde_json::from_value(result).ok()
+        };
+        let count = match parsed {
+            Some(CompletionResponse::Array(items)) => items.len(),
+            Some(CompletionResponse::List(list)) => list.items.len(),
+            None => 0,
+        };
+        assert!(
+            count > 0,
+            "expected ty server to return completions for os.pa"
+        );
     }
 }

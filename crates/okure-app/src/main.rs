@@ -15,6 +15,7 @@ mod theme;
 mod views;
 
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{AppContext, KeyBinding, WindowOptions, px, size};
 use tracing_subscriber::EnvFilter;
 
@@ -85,6 +86,11 @@ fn main() {
                 KeyBinding::new("ctrl-shift-t", ToggleThemeAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-k", DiscoverKernelsAction, Some("OkureShell")),
                 KeyBinding::new("f5", RefreshWorkspaceAction, Some("OkureShell")),
+                KeyBinding::new(
+                    "ctrl-space",
+                    ShowCompletions,
+                    Some("Input && mode == editor"),
+                ),
                 KeyBinding::new("ctrl-q", QuitAction, Some("OkureShell")),
                 KeyBinding::new("escape", ClosePaletteAction, Some("OkureShell")),
             ]);
