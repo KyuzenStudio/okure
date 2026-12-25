@@ -28,6 +28,7 @@ use crate::shell::{
     RenameSymbolAction, RunActiveFileAction, SaveActiveTabAction, ToggleBottomDrawer,
     ToggleBreakpointAction, ToggleCommandPalette, ToggleInspectorAction, ToggleOutlineAction,
     ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
+    ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 
 fn main() {
@@ -84,6 +85,16 @@ fn main() {
                 KeyBinding::new("ctrl-w", CloseActiveTabAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-,", OpenSettingsAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-t", ToggleThemeAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-+", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("cmd-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("cmd-+", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("ctrl--", ZoomOutAction, Some("OkureShell")),
+                KeyBinding::new("cmd--", ZoomOutAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-0", ZoomResetAction, Some("OkureShell")),
+                KeyBinding::new("cmd-0", ZoomResetAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-k", DiscoverKernelsAction, Some("OkureShell")),
                 KeyBinding::new("f5", RefreshWorkspaceAction, Some("OkureShell")),
                 KeyBinding::new(
@@ -249,5 +260,27 @@ mod tests {
                 "src/views/mod.rs"
             ]
         );
+    }
+
+    #[test]
+    fn zoom_keybindings_parse_cleanly() {
+        let bindings = [
+            "ctrl-=",
+            "ctrl-+",
+            "ctrl-shift-=",
+            "cmd-=",
+            "cmd-+",
+            "cmd-shift-=",
+            "ctrl--",
+            "cmd--",
+            "ctrl-0",
+            "cmd-0",
+        ];
+        for spec in bindings {
+            assert!(
+                gpui_kit::Keystroke::parse(spec).is_ok(),
+                "expected keystroke `{spec}` to parse"
+            );
+        }
     }
 }

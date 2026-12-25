@@ -27,8 +27,12 @@ const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(1);
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn default_ui_zoom_pct() -> u16 {
+    100
+}
+
 /// Persisted layout and open-tab state for a workspace session.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceSessionState {
     pub workspace_root: PathBuf,
     pub left_tabs: Vec<PathBuf>,
@@ -40,6 +44,26 @@ pub struct WorkspaceSessionState {
     pub inspector_visible: bool,
     pub drawer_open: bool,
     pub auto_save: bool,
+    #[serde(default = "default_ui_zoom_pct")]
+    pub ui_zoom_pct: u16,
+}
+
+impl Default for WorkspaceSessionState {
+    fn default() -> Self {
+        Self {
+            workspace_root: PathBuf::new(),
+            left_tabs: Vec::new(),
+            left_active: 0,
+            right_tabs: Vec::new(),
+            right_active: 0,
+            split_visible: false,
+            sidebar_visible: false,
+            inspector_visible: false,
+            drawer_open: false,
+            auto_save: false,
+            ui_zoom_pct: default_ui_zoom_pct(),
+        }
+    }
 }
 
 /// Returns the default platform path for persisting the workspace session JSON.
@@ -337,6 +361,7 @@ mod tests {
             inspector_visible: true,
             drawer_open: true,
             auto_save: true,
+            ui_zoom_pct: 120,
         };
 
         save_session_to(&path, &state).unwrap();
@@ -368,6 +393,27 @@ mod tests {
         let corrupt = dir.path.join("corrupt.json");
         std::fs::write(&corrupt, "{ not valid json").unwrap();
         assert!(load_session_from(&corrupt).is_none());
+    }
+
+    #[test]
+    fn load_session_defaults_ui_zoom_pct_for_legacy_json() {
+        let dir = TempDir::new("session-legacy-zoom");
+        let path = dir.path.join("session.json");
+        let legacy = r#"{
+  "workspace_root": "/workspace/demo",
+  "left_tabs": [],
+  "left_active": 0,
+  "right_tabs": [],
+  "right_active": 0,
+  "split_visible": false,
+  "sidebar_visible": false,
+  "inspector_visible": false,
+  "drawer_open": false,
+  "auto_save": false
+}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = load_session_from(&path).unwrap();
+        assert_eq!(loaded.ui_zoom_pct, 100);
     }
 
     #[test]

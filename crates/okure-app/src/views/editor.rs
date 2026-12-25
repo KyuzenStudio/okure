@@ -15,7 +15,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, ScrollEvent,
-    SharedString, Styled, Subscription, Task, Window, div, point, prelude::FluentBuilder, px,
+    SharedString, Styled, Subscription, Task, Window, div, point, prelude::FluentBuilder, px, rems,
 };
 use okure_core::notebook::ScriptLanguage;
 
@@ -727,7 +727,7 @@ impl Render for EditorView {
                 // Quiet editorial breadcrumb & contextual action strip
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.125))
                     .px_4()
                     .gap_2()
                     .items_center()
@@ -815,7 +815,7 @@ impl Render for EditorView {
                             .when_some(debuggable_path, |row, path| {
                                 row.child(
                                     Button::new("editor-debug-script")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .icon(LucideIcon::Bug)
                                         .tooltip("Debug Script (Ctrl+F5)")
@@ -829,7 +829,7 @@ impl Render for EditorView {
                             .when_some(runnable_path, |row, path| {
                                 row.child(
                                     Button::new("editor-run-script")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .icon(IconName::Play)
                                         .tooltip("Run Script (Ctrl+Alt+R)")
@@ -843,7 +843,7 @@ impl Render for EditorView {
                             .when(self.script_language.is_some(), |row| {
                                 row.child(
                                     Button::new("editor-open-notebook")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("Notebook")
                                         .tooltip("Open # %% Script as Interactive Notebook")
@@ -855,7 +855,7 @@ impl Render for EditorView {
                             .when(self.file_path.is_some(), |row| {
                                 row.child(
                                     Button::new("editor-reload")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .icon(IconName::RotateCw)
                                         .tooltip("Reload from Disk")
@@ -867,7 +867,7 @@ impl Render for EditorView {
                             .when(self.dirty, |row| {
                                 row.child(
                                     Button::new("editor-save")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("Save")
                                         .tooltip("Save File (Ctrl+S)")

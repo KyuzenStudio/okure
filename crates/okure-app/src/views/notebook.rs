@@ -13,7 +13,7 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
     ParentElement, Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, img, point, prelude::FluentBuilder, px,
+    Styled, Subscription, Window, div, img, point, prelude::FluentBuilder, px, rems,
 };
 use okure_core::notebook::{Cell, CellKind, CellOutput, NotebookDoc, ScriptLanguage};
 use okure_kernels::{
@@ -898,7 +898,7 @@ impl Render for NotebookView {
                 // Whisper-quiet editorial notebook toolbar
                 h_flex()
                     .w_full()
-                    .h(px(30.))
+                    .h(rems(2.25))
                     .px_3()
                     .gap(px(2.))
                     .items_center()
@@ -912,7 +912,7 @@ impl Render for NotebookView {
                             .items_center()
                             .child(
                                 Button::new("nb-add-code")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Plus)
                                     .label("Code")
@@ -923,7 +923,7 @@ impl Render for NotebookView {
                             )
                             .child(
                                 Button::new("nb-add-md")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Plus)
                                     .label("Markdown")
@@ -942,7 +942,7 @@ impl Render for NotebookView {
                             .child(
                                 h_flex()
                                     .id("nb-run-all")
-                                    .h(px(22.))
+                                    .h(rems(1.5))
                                     .px(px(6.))
                                     .gap(px(5.))
                                     .items_center()
@@ -954,7 +954,7 @@ impl Render for NotebookView {
                                     }))
                                     .child(
                                         Icon::new(IconName::Play)
-                                            .size(px(11.))
+                                            .size(rems(0.8))
                                             .text_color(palette.badge_ok_fg),
                                     )
                                     .child(
@@ -967,7 +967,7 @@ impl Render for NotebookView {
                             .when(self.is_executing, |row| {
                                 row.child(
                                     Button::new("nb-interrupt")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .icon(IconName::Square)
                                         .tooltip("Interrupt Kernel")
@@ -978,7 +978,7 @@ impl Render for NotebookView {
                             })
                             .child(
                                 Button::new("nb-restart")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::RotateCw)
                                     .tooltip("Restart Kernel")
@@ -989,7 +989,7 @@ impl Render for NotebookView {
                             .when(has_any_outputs, |row| {
                                 row.child(
                                     Button::new("nb-clear-all-outputs")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("Clear All Outputs")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1026,7 +1026,7 @@ impl Render for NotebookView {
                             )
                             .child(
                                 Button::new("nb-kernel-picker")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label(kernel_label)
                                     .tooltip("Switch Kernel")
@@ -1036,7 +1036,7 @@ impl Render for NotebookView {
                             )
                             .child(
                                 Button::new("nb-kaggle-overnight")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Globe)
                                     .tooltip("Run Overnight on Kaggle")
@@ -1047,7 +1047,7 @@ impl Render for NotebookView {
                             .when(self.file_path.is_some() && self.dirty, |row| {
                                 row.child(
                                     Button::new("nb-save")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
                                         .label("Save")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1130,7 +1130,7 @@ impl Render for NotebookView {
                                                     .items_center()
                                                     .child(
                                                         Button::new("nb-bottom-add-code")
-                                                            .xsmall()
+                                                            .small()
                                                             .ghost()
                                                             .icon(IconName::Plus)
                                                             .label("Code")
@@ -1146,7 +1146,7 @@ impl Render for NotebookView {
                                                     )
                                                     .child(
                                                         Button::new("nb-bottom-add-md")
-                                                            .xsmall()
+                                                            .small()
                                                             .ghost()
                                                             .icon(IconName::Plus)
                                                             .label("Markdown")
@@ -1276,9 +1276,9 @@ impl NotebookView {
         let floating_toolbar = show_actions.then(|| {
             h_flex()
                 .absolute()
-                .top(px(-10.))
+                .top(rems(-0.85))
                 .right(px(8.))
-                .h(px(22.))
+                .h(rems(1.75))
                 .px(px(3.))
                 .gap(px(1.))
                 .items_center()
@@ -1290,7 +1290,7 @@ impl NotebookView {
                     let is_editing = cell.markdown_editing;
                     bar.child(
                         Button::new(("cell-md-toggle", idx))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(if is_editing {
                                 IconName::Check
@@ -1310,7 +1310,7 @@ impl NotebookView {
                 .when(can_move_up, |bar| {
                     bar.child(
                         Button::new(("cell-up", idx))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::ChevronUp)
                             .tooltip("Move Cell Up")
@@ -1322,7 +1322,7 @@ impl NotebookView {
                 .when(can_move_down, |bar| {
                     bar.child(
                         Button::new(("cell-down", idx))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::ChevronDown)
                             .tooltip("Move Cell Down")
@@ -1334,7 +1334,7 @@ impl NotebookView {
                 .when(has_outputs, |bar| {
                     bar.child(
                         Button::new(("cell-clear-out", idx))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Close)
                             .tooltip("Clear Cell Output")
@@ -1346,7 +1346,7 @@ impl NotebookView {
                 .when(can_delete, |bar| {
                     bar.child(
                         Button::new(("cell-del", idx))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Delete)
                             .tooltip("Delete Cell")
@@ -1465,7 +1465,7 @@ impl NotebookView {
                             .child(
                                 // Quiet VS Code left gutter: Play trigger + execution count
                                 v_flex()
-                                    .w(px(34.))
+                                    .w(rems(2.35))
                                     .flex_none()
                                     .pt(px(4.))
                                     .gap(px(4.))
@@ -1481,7 +1481,7 @@ impl NotebookView {
                                                     })
                                                     .child(
                                                         Button::new(("cell-run", idx))
-                                                            .xsmall()
+                                                            .small()
                                                             .ghost()
                                                             .icon(if cell.running {
                                                                 IconName::Square

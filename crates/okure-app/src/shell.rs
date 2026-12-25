@@ -32,7 +32,10 @@ use crate::state::{
     scan_workspace_tree, spawn_telemetry_channel, start_local_kernel_channel,
     submit_kaggle_job_channel,
 };
-use crate::theme::{OkurePalette, apply_theme_mode, init_ochre_themes};
+use crate::theme::{
+    DEFAULT_UI_ZOOM_PCT, OkurePalette, apply_theme_mode, apply_ui_zoom, clamp_ui_zoom_pct,
+    init_ochre_themes, step_ui_zoom_pct,
+};
 use crate::views::notebook::render_ansi_spans;
 use crate::views::{
     CanvasTabEvent, CanvasTabView, DataFrameView, DataFrameViewEvent, EditorView, EditorViewEvent,
@@ -52,7 +55,7 @@ use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem, MouseButton, OwnedMenu,
     ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Subscription,
-    Window, actions, div, prelude::FluentBuilder, px,
+    Window, actions, div, prelude::FluentBuilder, px, rems,
 };
 use lsp_types::DiagnosticSeverity;
 use okure_canvas::{
@@ -104,6 +107,9 @@ actions!(
         CloseActiveTabAction,
         OpenSettingsAction,
         ToggleThemeAction,
+        ZoomInAction,
+        ZoomOutAction,
+        ZoomResetAction,
         RefreshWorkspaceAction,
         DiscoverKernelsAction,
         ClosePaletteAction,
@@ -153,6 +159,10 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Toggle Split Pane", ToggleSplitPaneAction),
                 MenuItem::separator(),
                 MenuItem::action("Switch Theme (Dark / Light)", ToggleThemeAction),
+                MenuItem::separator(),
+                MenuItem::action("Zoom In", ZoomInAction),
+                MenuItem::action("Zoom Out", ZoomOutAction),
+                MenuItem::action("Reset Zoom (100%)", ZoomResetAction),
             ])
             .owned(),
         Menu::new("Debug")
@@ -269,6 +279,9 @@ pub enum PaletteCommandId {
     NewCanvasQlora,
     NewCanvasRl,
     SwitchTheme,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     ToggleBottomDrawer,
     ToggleSplitPane,
     OpenSettings,
@@ -444,6 +457,24 @@ pub fn builtin_palette_commands() -> Vec<PaletteCommand> {
             subtitle: "Scan Python, R, Julia, and Rust (evcxr) kernelspecs",
             shortcut: "",
         },
+        PaletteCommand {
+            id: PaletteCommandId::ZoomIn,
+            title: "View: Zoom In",
+            subtitle: "Increase UI and editor zoom level",
+            shortcut: "Ctrl+=",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::ZoomOut,
+            title: "View: Zoom Out",
+            subtitle: "Decrease UI and editor zoom level",
+            shortcut: "Ctrl+-",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::ZoomReset,
+            title: "View: Reset Zoom (100%)",
+            subtitle: "Restore default UI and editor zoom level",
+            shortcut: "Ctrl+0",
+        },
     ]
 }
 
@@ -558,9 +589,10 @@ enum StatusBarEvent {
     Problems,
     Logs,
     Theme,
+    ZoomReset,
 }
 
-/// Isolated 22px native status bar entity so 1 Hz telemetry updates never re-render the canvas or workbench.
+/// Isolated native status bar entity so 1 Hz telemetry updates never re-render the canvas or workbench.
 struct StatusBarView {
     telemetry: Option<TelemetrySnapshot>,
     active_kernels: usize,
@@ -569,6 +601,7 @@ struct StatusBarView {
     warn_count: usize,
     diag_errors: usize,
     diag_warnings: usize,
+    ui_zoom_pct: u16,
     status_message: String,
 }
 
@@ -584,6 +617,7 @@ impl StatusBarView {
             warn_count: 0,
             diag_errors: 0,
             diag_warnings: 0,
+            ui_zoom_pct: DEFAULT_UI_ZOOM_PCT,
             status_message: status_message.into(),
         }
     }
@@ -604,7 +638,7 @@ impl Render for StatusBarView {
 
         h_flex()
             .w_full()
-            .h(px(22.))
+            .h(rems(1.5))
             .px_2()
             .justify_between()
             .items_center()
@@ -624,7 +658,7 @@ impl Render for StatusBarView {
                     ))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(rems(0.72))
                             .text_color(theme.foreground)
                             .child(format!(
                                 "Kernels {}/{}",
@@ -636,7 +670,7 @@ impl Render for StatusBarView {
                         div()
                             .id("sb-problems-btn")
                             .px(px(5.))
-                            .h(px(17.))
+                            .h(rems(1.15))
                             .gap_1()
                             .h_flex()
                             .items_center()
@@ -646,16 +680,18 @@ impl Render for StatusBarView {
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(StatusBarEvent::Problems);
                             }))
-                            .child(Icon::new(LucideIcon::CircleAlert).size(px(11.)).text_color(
-                                if self.diag_errors > 0 {
-                                    palette.badge_err_fg
-                                } else {
-                                    theme.muted_foreground
-                                },
-                            ))
+                            .child(
+                                Icon::new(LucideIcon::CircleAlert)
+                                    .size(rems(0.72))
+                                    .text_color(if self.diag_errors > 0 {
+                                        palette.badge_err_fg
+                                    } else {
+                                        theme.muted_foreground
+                                    }),
+                            )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.72))
                                     .text_color(if self.diag_errors > 0 {
                                         palette.badge_err_fg
                                     } else {
@@ -665,7 +701,7 @@ impl Render for StatusBarView {
                             )
                             .child(
                                 Icon::new(LucideIcon::TriangleAlert)
-                                    .size(px(11.))
+                                    .size(rems(0.72))
                                     .text_color(if self.diag_warnings > 0 {
                                         palette.badge_warn_fg
                                     } else {
@@ -674,7 +710,7 @@ impl Render for StatusBarView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.72))
                                     .text_color(if self.diag_warnings > 0 {
                                         palette.badge_warn_fg
                                     } else {
@@ -688,7 +724,7 @@ impl Render for StatusBarView {
                         div()
                             .id("sb-logs-btn")
                             .px(px(5.))
-                            .h(px(17.))
+                            .h(rems(1.15))
                             .gap_1()
                             .h_flex()
                             .items_center()
@@ -710,7 +746,7 @@ impl Render for StatusBarView {
                             })
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.72))
                                     .text_color(if self.error_count > 0 {
                                         palette.badge_err_fg
                                     } else if self.warn_count > 0 {
@@ -728,7 +764,7 @@ impl Render for StatusBarView {
                     .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(rems(0.72))
                             .text_color(theme.muted_foreground)
                             .truncate()
                             .child(self.status_message.clone()),
@@ -741,16 +777,41 @@ impl Render for StatusBarView {
                     .child(
                         div()
                             .font_family(theme.mono_font_family.clone())
-                            .text_size(px(11.))
+                            .text_size(rems(0.72))
                             .text_color(theme.muted_foreground)
                             .child(telem_text),
                     )
+                    .when(self.ui_zoom_pct != DEFAULT_UI_ZOOM_PCT, |row| {
+                        row.child(div().w(px(1.)).h(px(11.)).bg(theme.border))
+                            .child(
+                                div()
+                                    .id("sb-zoom-reset-btn")
+                                    .px(px(5.))
+                                    .h(rems(1.15))
+                                    .h_flex()
+                                    .items_center()
+                                    .rounded(px(3.))
+                                    .bg(palette.ochre_soft_bg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(StatusBarEvent::ZoomReset);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(rems(0.72))
+                                            .text_color(palette.ochre_accent)
+                                            .child(format!("{}%", self.ui_zoom_pct)),
+                                    ),
+                            )
+                    })
                     .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
                     .child(
                         div()
                             .id("sb-theme-btn")
                             .px(px(5.))
-                            .h(px(17.))
+                            .h(rems(1.15))
                             .h_flex()
                             .items_center()
                             .rounded(px(2.))
@@ -761,7 +822,7 @@ impl Render for StatusBarView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.72))
                                     .text_color(theme.muted_foreground)
                                     .child(if palette.is_dark { "Dark" } else { "Light" }),
                             ),
@@ -890,6 +951,7 @@ pub struct OkureShell {
     pending_confirm: Option<PendingUnsavedAction>,
 
     status_bar: Entity<StatusBarView>,
+    ui_zoom_pct: u16,
     status_message: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -918,6 +980,17 @@ impl OkureShell {
         let menu_bar = AppMenuBar::new(cx);
 
         let restored_session = load_session().filter(|s| s.workspace_root.is_dir());
+        let ui_zoom_pct = restored_session
+            .as_ref()
+            .map(|s| clamp_ui_zoom_pct(s.ui_zoom_pct))
+            .unwrap_or(DEFAULT_UI_ZOOM_PCT);
+        apply_ui_zoom(
+            ui_zoom_pct,
+            settings.ui_font_size,
+            settings.editor_font_size,
+            window,
+            cx,
+        );
         let workspace_root = restored_session
             .as_ref()
             .map(|s| s.workspace_root.clone())
@@ -1126,7 +1199,7 @@ impl OkureShell {
             cx.subscribe_in(
                 &status_bar,
                 window,
-                |this, _, event, _window, cx| match event {
+                |this, _, event, window, cx| match event {
                     StatusBarEvent::Problems => {
                         this.drawer_open =
                             !this.drawer_open || this.drawer_tab != BottomDrawerTab::Problems;
@@ -1143,6 +1216,9 @@ impl OkureShell {
                     }
                     StatusBarEvent::Theme => {
                         this.toggle_theme(cx);
+                    }
+                    StatusBarEvent::ZoomReset => {
+                        this.set_ui_zoom(DEFAULT_UI_ZOOM_PCT, window, cx);
                     }
                 },
             ),
@@ -1283,6 +1359,7 @@ impl OkureShell {
             rename_error: None,
             pending_confirm: None,
             status_bar,
+            ui_zoom_pct,
             status_message: "Ready".to_string(),
             _subscriptions: subscriptions,
         };
@@ -1369,11 +1446,13 @@ impl OkureShell {
             .filter(|p| p.severity == DiagnosticSeverity::WARNING)
             .count();
         let status_msg = self.status_message.clone();
+        let zoom_pct = self.ui_zoom_pct;
         self.status_bar.update(cx, |sb, cx| {
             sb.error_count = err_cnt;
             sb.warn_count = warn_cnt;
             sb.diag_errors = diag_errors;
             sb.diag_warnings = diag_warnings;
+            sb.ui_zoom_pct = zoom_pct;
             sb.status_message = status_msg;
             cx.notify();
         });
@@ -1401,6 +1480,7 @@ impl OkureShell {
             inspector_visible: self.inspector_visible,
             drawer_open: self.drawer_open,
             auto_save: self.auto_save,
+            ui_zoom_pct: self.ui_zoom_pct,
         }
     }
 
@@ -3018,10 +3098,17 @@ impl OkureShell {
         }
         let settings = self.settings.clone();
         let view = cx.new(|cx| SettingsView::new(settings, window, cx));
-        let sub = cx.subscribe_in(&view, window, |this, _, event, _w, cx| {
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
             match event {
                 SettingsViewEvent::SettingsSaved(updated) => {
                     this.settings = (**updated).clone();
+                    apply_ui_zoom(
+                        this.ui_zoom_pct,
+                        this.settings.ui_font_size,
+                        this.settings.editor_font_size,
+                        window,
+                        cx,
+                    );
                     if let Some(ref st) = this.store {
                         let _ = st.save_settings(updated);
                     }
@@ -3347,6 +3434,27 @@ impl OkureShell {
         if let Some(ref st) = self.store {
             let _ = st.save_settings(&self.settings);
         }
+        cx.notify();
+    }
+
+    fn set_ui_zoom(&mut self, next_pct: u16, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = clamp_ui_zoom_pct(next_pct);
+        self.ui_zoom_pct = clamped;
+        apply_ui_zoom(
+            clamped,
+            self.settings.ui_font_size,
+            self.settings.editor_font_size,
+            window,
+            cx,
+        );
+        self.status_message = format!("Zoom: {clamped}%");
+        let status_msg = self.status_message.clone();
+        self.status_bar.update(cx, |sb, cx| {
+            sb.ui_zoom_pct = clamped;
+            sb.status_message = status_msg;
+            cx.notify();
+        });
+        self.persist_session();
         cx.notify();
     }
 
@@ -3872,6 +3980,15 @@ impl OkureShell {
             }
             PaletteCommandId::SwitchTheme => {
                 self.toggle_theme(cx);
+            }
+            PaletteCommandId::ZoomIn => {
+                self.set_ui_zoom(step_ui_zoom_pct(self.ui_zoom_pct, 1), window, cx);
+            }
+            PaletteCommandId::ZoomOut => {
+                self.set_ui_zoom(step_ui_zoom_pct(self.ui_zoom_pct, -1), window, cx);
+            }
+            PaletteCommandId::ZoomReset => {
+                self.set_ui_zoom(DEFAULT_UI_ZOOM_PCT, window, cx);
             }
             PaletteCommandId::ToggleBottomDrawer => {
                 self.drawer_open = !self.drawer_open;
@@ -5084,6 +5201,15 @@ impl Render for OkureShell {
             .on_action(cx.listener(|this, _: &ToggleThemeAction, _, cx| {
                 this.toggle_theme(cx);
             }))
+            .on_action(cx.listener(|this, _: &ZoomInAction, window, cx| {
+                this.set_ui_zoom(step_ui_zoom_pct(this.ui_zoom_pct, 1), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOutAction, window, cx| {
+                this.set_ui_zoom(step_ui_zoom_pct(this.ui_zoom_pct, -1), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomResetAction, window, cx| {
+                this.set_ui_zoom(DEFAULT_UI_ZOOM_PCT, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &RefreshWorkspaceAction, window, cx| {
                 this.refresh_workspace_and_git(window, cx);
             }))
@@ -5340,7 +5466,7 @@ impl OkureShell {
         };
 
         TitleBar::new()
-            .h(px(36.))
+            .h(rems(2.5))
             .bg(theme.background)
             .border_b_1()
             .border_color(theme.border.opacity(0.55))
@@ -5382,7 +5508,7 @@ impl OkureShell {
                         // Calm clickable editorial Command Center pill
                         h_flex()
                             .id("hdr-command-center")
-                            .h(px(23.))
+                            .h(rems(1.65))
                             .px_3()
                             .gap_2()
                             .items_center()
@@ -5397,12 +5523,12 @@ impl OkureShell {
                             }))
                             .child(
                                 Icon::new(IconName::Search)
-                                    .size(px(11.))
+                                    .size(rems(0.8))
                                     .text_color(theme.muted_foreground),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.75))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .truncate()
@@ -5410,13 +5536,13 @@ impl OkureShell {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.75))
                                     .text_color(theme.muted_foreground)
                                     .child("·"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(rems(0.75))
                                     .text_color(theme.muted_foreground)
                                     .truncate()
                                     .child(tab_label),
@@ -5465,7 +5591,7 @@ impl OkureShell {
                             .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
                             .child(
                                 Button::new("hdr-focus-mode")
-                                    .xsmall()
+                                    .small()
                                     .label(if self.focus_mode {
                                         "Exit Reading"
                                     } else {
@@ -5566,8 +5692,8 @@ impl OkureShell {
                               cx: &mut Context<Self>| {
             let active = self.sidebar_visible && self.active_sidebar == section;
             div()
-                .w(px(30.))
-                .h(px(30.))
+                .w(rems(2.0))
+                .h(rems(2.0))
                 .h_flex()
                 .items_center()
                 .justify_center()
@@ -5611,7 +5737,7 @@ impl OkureShell {
         };
 
         v_flex()
-            .w(px(42.))
+            .w(rems(2.75))
             .flex_none()
             .h_full()
             .py_2()
@@ -5680,7 +5806,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_3()
                     .justify_between()
                     .items_center()
@@ -5699,7 +5825,7 @@ impl OkureShell {
                             .items_center()
                             .child(
                                 Button::new("files-new-file")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(LucideIcon::FilePlus)
                                     .tooltip("New File")
@@ -5714,7 +5840,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("files-new-folder")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(LucideIcon::FolderPlus)
                                     .tooltip("New Folder")
@@ -5729,7 +5855,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("files-open-dir")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::FolderOpen)
                                     .tooltip("Open Directory... (Ctrl+K Ctrl+O)")
@@ -5739,7 +5865,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("files-refresh")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::RefreshCw)
                                     .tooltip("Refresh Tree & Git Status")
@@ -5795,7 +5921,7 @@ impl OkureShell {
                         )
                         .child(
                             Button::new("files-prompt-cancel")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .icon(IconName::Close)
                                 .tooltip("Cancel (Esc)")
@@ -6116,7 +6242,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_3()
                     .justify_between()
                     .items_center()
@@ -6153,8 +6279,7 @@ impl OkureShell {
                             .items_center()
                             .child(
                                 Button::new("search-replace-toggle")
-                                    .xsmall()
-                                    .compact()
+                                    .small()
                                     .ghost()
                                     .icon(if self.search_replace_open {
                                         IconName::ChevronDown
@@ -6175,7 +6300,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("search-run-btn")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .loading(self.search_running)
                                     .icon(IconName::Search)
@@ -6197,7 +6322,7 @@ impl OkureShell {
                                     .items_center()
                                     .child({
                                         let btn = Button::new("search-regex-toggle")
-                                            .xsmall()
+                                            .small()
                                             .compact()
                                             .label(".*")
                                             .tooltip("Use Regular Expression");
@@ -6218,7 +6343,7 @@ impl OkureShell {
                                     })
                                     .child({
                                         let btn = Button::new("search-word-toggle")
-                                            .xsmall()
+                                            .small()
                                             .compact()
                                             .label("Ab")
                                             .tooltip("Match Whole Word");
@@ -6239,7 +6364,7 @@ impl OkureShell {
                                     })
                                     .child({
                                         let btn = Button::new("search-case-toggle")
-                                            .xsmall()
+                                            .small()
                                             .compact()
                                             .label("Aa")
                                             .tooltip("Toggle Case Sensitive");
@@ -6262,7 +6387,7 @@ impl OkureShell {
                             )
                             .child({
                                 let btn = Button::new("search-filters-toggle")
-                                    .xsmall()
+                                    .small()
                                     .compact()
                                     .label("Globs")
                                     .tooltip("Include / Exclude file globs");
@@ -6451,7 +6576,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_3()
                     .justify_between()
                     .items_center()
@@ -6498,7 +6623,7 @@ impl OkureShell {
                     )
                     .child(
                         Button::new("git-refresh")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::RefreshCw)
                             .tooltip("Refresh Git Status")
@@ -6534,8 +6659,7 @@ impl OkureShell {
                                 .items_center()
                                 .child(
                                     Button::new("git-branch-toggle")
-                                        .xsmall()
-                                        .compact()
+                                        .small()
                                         .ghost()
                                         .icon(LucideIcon::GitBranch)
                                         .label(if self.git_snapshot.branch.is_empty() {
@@ -6551,8 +6675,7 @@ impl OkureShell {
                                 )
                                 .child(
                                     Button::new("git-new-branch-toggle")
-                                        .xsmall()
-                                        .compact()
+                                        .small()
                                         .ghost()
                                         .icon(IconName::Plus)
                                         .tooltip("Create New Branch")
@@ -6576,8 +6699,7 @@ impl OkureShell {
                                 .items_center()
                                 .child(
                                     Button::new("git-fetch-btn")
-                                        .xsmall()
-                                        .compact()
+                                        .small()
                                         .ghost()
                                         .icon(IconName::RefreshCw)
                                         .disabled(self.git_remote_running)
@@ -6588,8 +6710,7 @@ impl OkureShell {
                                 )
                                 .child(
                                     Button::new("git-pull-btn")
-                                        .xsmall()
-                                        .compact()
+                                        .small()
                                         .ghost()
                                         .icon(LucideIcon::Download)
                                         .disabled(self.git_remote_running)
@@ -6600,8 +6721,7 @@ impl OkureShell {
                                 )
                                 .child(
                                     Button::new("git-push-btn")
-                                        .xsmall()
-                                        .compact()
+                                        .small()
                                         .ghost()
                                         .icon(LucideIcon::Upload)
                                         .disabled(self.git_remote_running)
@@ -7208,7 +7328,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_3()
                     .justify_between()
                     .items_center()
@@ -7223,7 +7343,7 @@ impl OkureShell {
                     )
                     .child(
                         Button::new("compute-scan-kernels")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::RefreshCw)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -7675,7 +7795,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_3()
                     .items_center()
                     .border_b_1()
@@ -7835,7 +7955,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_3()
                     .items_center()
                     .border_b_1()
@@ -8108,7 +8228,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(30.))
+                    .h(rems(2.125))
                     .px_2()
                     .bg(theme.background)
                     .border_b_1()
@@ -8238,12 +8358,12 @@ impl OkureShell {
                                     .child(
                                         div()
                                             .id(("ide-tab-close", pane_ix * 1024 + idx))
-                                            .w(px(15.))
-                                            .h(px(15.))
+                                            .w(rems(1.25))
+                                            .h(rems(1.25))
                                             .h_flex()
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(2.))
+                                            .rounded(px(4.))
                                             .hover(|s| s.bg(theme.accent))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
@@ -8253,7 +8373,7 @@ impl OkureShell {
                                             }))
                                             .child(
                                                 Icon::new(IconName::Close)
-                                                    .size(px(10.))
+                                                    .size(rems(0.75))
                                                     .text_color(theme.muted_foreground),
                                             ),
                                     )
@@ -8266,7 +8386,7 @@ impl OkureShell {
                             .items_center()
                             .child(
                                 Button::new(("tab-strip-new-nb", pane_ix))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Plus)
                                     .tooltip("New Notebook (Ctrl+N)")
@@ -8280,7 +8400,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new(("tab-strip-split", pane_ix))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::PanelRight)
                                     .tooltip("Toggle Split Pane (Ctrl+\\)")
@@ -9556,7 +9676,7 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(rems(2.0))
                     .px_2()
                     .justify_between()
                     .items_center()
@@ -9860,8 +9980,7 @@ impl OkureShell {
                                                 })
                                                 .child(
                                                     Button::new("term-ctrl-c")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .label("Ctrl+C")
                                                         .tooltip("Send interrupt (\\x03) to shell")
@@ -9872,8 +9991,7 @@ impl OkureShell {
                                                 .when(self.terminal_script_running, |row| {
                                                     row.child(
                                                         Button::new("term-stop")
-                                                            .xsmall()
-                                                            .compact()
+                                                            .small()
                                                             .ghost()
                                                             .icon(IconName::Square)
                                                             .label("Stop")
@@ -9887,8 +10005,7 @@ impl OkureShell {
                                                 })
                                                 .child(
                                                     Button::new("term-clear")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(IconName::Delete)
                                                         .tooltip("Clear Active Terminal")
@@ -10147,7 +10264,7 @@ impl OkureShell {
                                 .child(
                                     h_flex()
                                         .w_full()
-                                        .h(px(26.))
+                                        .h(rems(2.0))
                                         .px_2()
                                         .gap_1()
                                         .justify_between()
@@ -10161,8 +10278,7 @@ impl OkureShell {
                                                 .items_center()
                                                 .child(
                                                     Button::new("dbg-launch")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(LucideIcon::Bug)
                                                         .label("Debug File")
@@ -10175,8 +10291,7 @@ impl OkureShell {
                                                 )
                                                 .child(
                                                     Button::new("dbg-continue")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(IconName::Play)
                                                         .disabled(!is_stopped)
@@ -10195,8 +10310,7 @@ impl OkureShell {
                                                 )
                                                 .child(
                                                     Button::new("dbg-pause")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(LucideIcon::Pause)
                                                         .disabled(
@@ -10219,8 +10333,7 @@ impl OkureShell {
                                                 )
                                                 .child(
                                                     Button::new("dbg-step-over")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(LucideIcon::StepForward)
                                                         .disabled(!is_stopped)
@@ -10239,8 +10352,7 @@ impl OkureShell {
                                                 )
                                                 .child(
                                                     Button::new("dbg-step-into")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(LucideIcon::SkipForward)
                                                         .disabled(!is_stopped)
@@ -10259,8 +10371,7 @@ impl OkureShell {
                                                 )
                                                 .child(
                                                     Button::new("dbg-step-out")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(LucideIcon::Undo2)
                                                         .disabled(!is_stopped)
@@ -10279,8 +10390,7 @@ impl OkureShell {
                                                 )
                                                 .child(
                                                     Button::new("dbg-stop")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(IconName::Square)
                                                         .disabled(!is_active)
@@ -10463,8 +10573,7 @@ impl OkureShell {
                                                                 )
                                                                 .child(
                                                                     Button::new(("dbg-bp-rm", idx))
-                                                                        .xsmall()
-                                                                        .compact()
+                                                                        .small()
                                                                         .ghost()
                                                                         .icon(IconName::Close)
                                                                         .tooltip(
@@ -11462,8 +11571,7 @@ fn title_toggle_btn(
         .when(active, |d| d.bg(theme.accent))
         .child(
             Button::new(id)
-                .xsmall()
-                .compact()
+                .small()
                 .ghost()
                 .icon(icon)
                 .tooltip(tooltip)

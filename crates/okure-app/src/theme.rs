@@ -6,6 +6,28 @@ use okure_kernels::AnsiColor;
 pub const OCHRE_DARK_NAME: &str = "Ochre Dark";
 pub const OCHRE_LIGHT_NAME: &str = "Ochre Light";
 
+pub const DEFAULT_UI_ZOOM_PCT: u16 = 100;
+pub const MIN_UI_ZOOM_PCT: u16 = 80;
+pub const MAX_UI_ZOOM_PCT: u16 = 160;
+pub const UI_ZOOM_STEP_PCT: u16 = 10;
+
+/// Clamps a UI zoom percentage into the supported range (`80..=160`).
+pub fn clamp_ui_zoom_pct(pct: u16) -> u16 {
+    pct.clamp(MIN_UI_ZOOM_PCT, MAX_UI_ZOOM_PCT)
+}
+
+/// Steps a UI zoom percentage by `delta_steps` increments of [`UI_ZOOM_STEP_PCT`].
+pub fn step_ui_zoom_pct(current: u16, delta_steps: i16) -> u16 {
+    let next = i32::from(clamp_ui_zoom_pct(current))
+        + i32::from(delta_steps) * i32::from(UI_ZOOM_STEP_PCT);
+    clamp_ui_zoom_pct(next.clamp(i32::from(MIN_UI_ZOOM_PCT), i32::from(MAX_UI_ZOOM_PCT)) as u16)
+}
+
+/// Converts a UI zoom percentage into a scale factor (e.g. `110` -> `1.1`).
+pub fn ui_zoom_factor(pct: u16) -> f32 {
+    f32::from(clamp_ui_zoom_pct(pct)) / 100.0
+}
+
 /// Built-in Okure Ochre Dark & Ochre Light themes compatible with `gpui_component::theme::ThemeSet`.
 ///
 /// Designed around neutral Zed / JetBrains DataSpell graphite and studio light surfaces with
@@ -395,8 +417,8 @@ fn apply_native_desktop_overrides(ui_px: f32, mono_px: f32, cx: &mut App) {
         if let Some(ref mf) = mono_font {
             theme.mono_font_family = mf.clone();
         }
-        theme.font_size = px(ui_px.clamp(11.0, 18.0));
-        theme.mono_font_size = px(mono_px.clamp(11.0, 20.0));
+        theme.font_size = px(ui_px.clamp(10.0, 26.0));
+        theme.mono_font_size = px(mono_px.clamp(10.0, 28.0));
         theme.radius = px(5.0);
         theme.radius_lg = px(7.0);
         theme.shadow = false;
@@ -430,6 +452,22 @@ pub fn init_ochre_themes(settings: &AppSettings, cx: &mut App) {
 
     Theme::change(to_gpui_theme_mode(settings.theme), None, cx);
     apply_native_desktop_overrides(settings.ui_font_size, settings.editor_font_size, cx);
+}
+
+/// Applies global UI zoom across GPUI's `rem` size and theme UI/editor font sizes.
+pub fn apply_ui_zoom(
+    zoom_pct: u16,
+    base_ui_px: f32,
+    base_mono_px: f32,
+    window: &mut gpui_kit::Window,
+    cx: &mut App,
+) {
+    let factor = ui_zoom_factor(zoom_pct);
+    window.set_rem_size(px(16.0 * factor));
+    Theme::update(cx, |theme| {
+        theme.font_size = px((base_ui_px * factor).clamp(10.0, 26.0));
+        theme.mono_font_size = px((base_mono_px * factor).clamp(10.0, 28.0));
+    });
 }
 
 /// Switches between Ochre Dark and Ochre Light immediately while preserving native desktop density & fonts.
@@ -624,6 +662,25 @@ mod tests {
             Some(SharedString::from("JetBrains Mono"))
         );
         assert_eq!(pick_installed_font(PREFERRED_UI_FONTS, &installed), None);
+    }
+
+    #[test]
+    fn ui_zoom_helpers_clamp_and_step_within_bounds() {
+        assert_eq!(clamp_ui_zoom_pct(50), MIN_UI_ZOOM_PCT);
+        assert_eq!(clamp_ui_zoom_pct(100), 100);
+        assert_eq!(clamp_ui_zoom_pct(250), MAX_UI_ZOOM_PCT);
+
+        assert_eq!(step_ui_zoom_pct(100, 1), 110);
+        assert_eq!(step_ui_zoom_pct(100, -1), 90);
+        assert_eq!(step_ui_zoom_pct(160, 1), MAX_UI_ZOOM_PCT);
+        assert_eq!(step_ui_zoom_pct(80, -1), MIN_UI_ZOOM_PCT);
+        assert_eq!(step_ui_zoom_pct(100, 100), MAX_UI_ZOOM_PCT);
+        assert_eq!(step_ui_zoom_pct(100, -100), MIN_UI_ZOOM_PCT);
+
+        assert!((ui_zoom_factor(100) - 1.0).abs() < f32::EPSILON);
+        assert!((ui_zoom_factor(120) - 1.2).abs() < 1e-6);
+        assert!((ui_zoom_factor(50) - 0.8).abs() < 1e-6);
+        assert!((ui_zoom_factor(200) - 1.6).abs() < 1e-6);
     }
 
     #[test]
