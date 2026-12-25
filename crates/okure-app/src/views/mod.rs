@@ -3,6 +3,7 @@ pub mod dataframe;
 pub mod editor;
 pub mod model_hub;
 pub mod notebook;
+pub mod rich_markdown;
 pub mod settings;
 pub mod smooth_scroll;
 pub mod welcome;

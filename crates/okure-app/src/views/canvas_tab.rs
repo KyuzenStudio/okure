@@ -124,26 +124,6 @@ impl CanvasTabView {
         self.canvas.read(cx).is_running()
     }
 
-    pub fn export_target(&self, cx: &gpui_kit::App) -> CodegenTarget {
-        self.canvas.read(cx).export_target()
-    }
-
-    pub fn set_export_target(&mut self, target: CodegenTarget, cx: &mut Context<Self>) {
-        self.canvas
-            .update(cx, |cv, cx| cv.set_export_target(target, cx));
-        cx.notify();
-    }
-
-    pub fn cycle_export_target(&mut self, cx: &mut Context<Self>) {
-        let next = match self.export_target(cx) {
-            CodegenTarget::PythonLocal => CodegenTarget::PythonKaggleOvernight,
-            CodegenTarget::PythonKaggleOvernight => CodegenTarget::PythonColab,
-            CodegenTarget::PythonColab => CodegenTarget::RustEvcxr,
-            CodegenTarget::RustEvcxr => CodegenTarget::PythonLocal,
-        };
-        self.set_export_target(next, cx);
-    }
-
     pub fn trigger_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_running(cx) {
             return;
@@ -173,22 +153,6 @@ impl CanvasTabView {
             }
             Err(err) => {
                 let msg = format!("Codegen error: {err}");
-                self.status_hint = Some(msg.clone());
-                cx.emit(CanvasTabEvent::StatusMessage(msg));
-                cx.notify();
-            }
-        }
-    }
-
-    pub fn trigger_kaggle_overnight(&mut self, cx: &mut Context<Self>) {
-        let graph = self.canvas.read(cx).graph();
-        match export_to_notebook(&graph, CodegenTarget::PythonKaggleOvernight) {
-            Ok(notebook) => {
-                let title = graph.name.clone();
-                cx.emit(CanvasTabEvent::RunKaggleOvernight { title, notebook });
-            }
-            Err(err) => {
-                let msg = format!("Kaggle export failed: {err}");
                 self.status_hint = Some(msg.clone());
                 cx.emit(CanvasTabEvent::StatusMessage(msg));
                 cx.notify();

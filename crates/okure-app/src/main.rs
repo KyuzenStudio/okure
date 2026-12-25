@@ -2,6 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod ide_dap;
+mod ide_session;
+mod ide_terminal;
+mod ide_tools;
+mod ide_workspace;
+mod lsp_client;
 mod runtime;
 mod shell;
 mod state;
@@ -9,15 +15,20 @@ mod theme;
 mod views;
 
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{AppContext, KeyBinding, WindowOptions, px, size};
 use tracing_subscriber::EnvFilter;
 
 use crate::shell::{
-    CloseActiveTabAction, ClosePaletteAction, DiscoverKernelsAction, ExportCanvasAction,
+    CloseActiveTabAction, ClosePaletteAction, CodeActionsAction, DebugActiveFileAction,
+    DiscoverKernelsAction, ExportCanvasAction, FindReferencesAction, FocusGitAction,
+    FocusProblemsAction, FocusSearchAction, FocusSearchReplaceAction, FormatDocumentAction,
     NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction, NewNotebookAction, OkureShell,
     OpenDirectoryAction, OpenFileAction, OpenSettingsAction, OpenWelcomeAction, QuitAction,
-    RefreshWorkspaceAction, SaveActiveTabAction, ToggleBottomDrawer, ToggleCommandPalette,
-    ToggleInspectorAction, ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
+    RefreshWorkspaceAction, RenameSymbolAction, RunActiveFileAction, SaveActiveTabAction,
+    ToggleBottomDrawer, ToggleBreakpointAction, ToggleCommandPalette, ToggleInspectorAction,
+    ToggleOutlineAction, ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction,
+    ToggleThemeAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 
 fn main() {
@@ -25,18 +36,40 @@ fn main() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, Some("OkureShell")),
                 KeyBinding::new("cmd-shift-p", ToggleCommandPalette, Some("OkureShell")),
+                KeyBinding::new("ctrl-p", ToggleQuickOpenAction, Some("OkureShell")),
+                KeyBinding::new("cmd-p", ToggleQuickOpenAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-f", FocusSearchAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-f", FocusSearchAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-h", FocusSearchReplaceAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-h", FocusSearchReplaceAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-g", FocusGitAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-g", FocusGitAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-o", ToggleOutlineAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-o", ToggleOutlineAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-.", CodeActionsAction, Some("OkureShell")),
+                KeyBinding::new("cmd-.", CodeActionsAction, Some("OkureShell")),
+                KeyBinding::new("f2", RenameSymbolAction, Some("OkureShell")),
+                KeyBinding::new("shift-f12", FindReferencesAction, Some("OkureShell")),
+                KeyBinding::new("shift-alt-f", FormatDocumentAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-m", FocusProblemsAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-m", FocusProblemsAction, Some("OkureShell")),
+                KeyBinding::new("f9", ToggleBreakpointAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-f5", DebugActiveFileAction, Some("OkureShell")),
+                KeyBinding::new("cmd-f5", DebugActiveFileAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-alt-r", RunActiveFileAction, Some("OkureShell")),
+                KeyBinding::new("cmd-alt-r", RunActiveFileAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("OkureShell")),
                 KeyBinding::new("ctrl-b", ToggleSidebarAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-\\", ToggleSplitPaneAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-i", ToggleInspectorAction, Some("OkureShell")),
-                KeyBinding::new("ctrl-shift-h", OpenWelcomeAction, Some("OkureShell")),
-                KeyBinding::new("cmd-shift-h", OpenWelcomeAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-alt-h", OpenWelcomeAction, Some("OkureShell")),
+                KeyBinding::new("cmd-alt-h", OpenWelcomeAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-n", NewNotebookAction, Some("OkureShell")),
                 KeyBinding::new("cmd-n", NewNotebookAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-c", NewCanvasAction, Some("OkureShell")),
@@ -48,16 +81,29 @@ fn main() {
                 KeyBinding::new("ctrl-k o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("cmd-k cmd-o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("cmd-k o", OpenDirectoryAction, Some("OkureShell")),
-                KeyBinding::new("ctrl-shift-o", OpenDirectoryAction, Some("OkureShell")),
-                KeyBinding::new("cmd-shift-o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-e", ExportCanvasAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-s", SaveActiveTabAction, Some("OkureShell")),
                 KeyBinding::new("cmd-s", SaveActiveTabAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-w", CloseActiveTabAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-,", OpenSettingsAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-t", ToggleThemeAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-+", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("cmd-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("cmd-+", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-=", ZoomInAction, Some("OkureShell")),
+                KeyBinding::new("ctrl--", ZoomOutAction, Some("OkureShell")),
+                KeyBinding::new("cmd--", ZoomOutAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-0", ZoomResetAction, Some("OkureShell")),
+                KeyBinding::new("cmd-0", ZoomResetAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-k", DiscoverKernelsAction, Some("OkureShell")),
                 KeyBinding::new("f5", RefreshWorkspaceAction, Some("OkureShell")),
+                KeyBinding::new(
+                    "ctrl-space",
+                    ShowCompletions,
+                    Some("Input && mode == editor"),
+                ),
                 KeyBinding::new("ctrl-q", QuitAction, Some("OkureShell")),
                 KeyBinding::new("escape", ClosePaletteAction, Some("OkureShell")),
             ]);
@@ -229,5 +275,27 @@ mod tests {
                 "src/views/mod.rs"
             ]
         );
+    }
+
+    #[test]
+    fn zoom_keybindings_parse_cleanly() {
+        let bindings = [
+            "ctrl-=",
+            "ctrl-+",
+            "ctrl-shift-=",
+            "cmd-=",
+            "cmd-+",
+            "cmd-shift-=",
+            "ctrl--",
+            "cmd--",
+            "ctrl-0",
+            "cmd-0",
+        ];
+        for spec in bindings {
+            assert!(
+                gpui_kit::Keystroke::parse(spec).is_ok(),
+                "expected keystroke `{spec}` to parse"
+            );
+        }
     }
 }

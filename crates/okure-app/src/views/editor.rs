@@ -1,19 +1,34 @@
+use std::collections::BTreeSet;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::input::{
+    Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt, ShowDocumentHandler,
+};
+use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, ScrollEvent,
-    SharedString, Styled, Subscription, Window, div, point, prelude::FluentBuilder, px,
+    App, AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, ScrollEvent,
+    SharedString, Styled, Subscription, Task, Window, div, point, prelude::FluentBuilder, px, rems,
 };
 use okure_core::notebook::ScriptLanguage;
 
+use crate::ide_tools::is_runnable_script;
+use crate::lsp_client::{
+    DiagnosticProblem, LspLanguage, LspManager, convert_lsp_diagnostics, lsp_language_for_path,
+    lsp_uri_to_path, okure_completion_highlighter,
+};
 use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
 };
+
+const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 
 /// Events emitted by [`EditorView`] to `OkureShell`.
 #[derive(Debug, Clone)]
@@ -24,6 +39,22 @@ pub enum EditorViewEvent {
         path: Option<PathBuf>,
         content: String,
         language: ScriptLanguage,
+    },
+    RunFileRequested(PathBuf),
+    DebugFileRequested(PathBuf),
+    OpenLocationRequested {
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    },
+    DiagnosticsUpdated {
+        path: PathBuf,
+        problems: Vec<DiagnosticProblem>,
+    },
+    BreakpointToggled {
+        path: PathBuf,
+        line: usize,
+        enabled: bool,
     },
     StatusMessage(String),
 }
@@ -49,19 +80,125 @@ pub fn highlighter_language_for_path(path: Option<&Path>) -> &'static str {
     }
 }
 
-/// Multi-language source code editor view with save & `# %%` notebook promotion.
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn lsp_position_to_line_col(pos: lsp_types::Position) -> (usize, usize) {
+    (
+        (pos.line as usize).saturating_add(1),
+        (pos.character as usize).saturating_add(1),
+    )
+}
+
+fn count_diagnostics(diags: &[lsp_types::Diagnostic]) -> (usize, usize) {
+    let mut errors = 0_usize;
+    let mut warnings = 0_usize;
+    for diag in diags {
+        match diag.severity {
+            Some(lsp_types::DiagnosticSeverity::ERROR) => errors = errors.saturating_add(1),
+            Some(lsp_types::DiagnosticSeverity::WARNING) => warnings = warnings.saturating_add(1),
+            _ => {}
+        }
+    }
+    (errors, warnings)
+}
+
+fn build_diagnostic_problems(
+    path: &Path,
+    diags: &[lsp_types::Diagnostic],
+) -> Vec<DiagnosticProblem> {
+    diags
+        .iter()
+        .map(|diag| {
+            let (line, col) = lsp_position_to_line_col(diag.range.start);
+            DiagnosticProblem {
+                path: path.to_path_buf(),
+                line,
+                col,
+                severity: diag
+                    .severity
+                    .unwrap_or(lsp_types::DiagnosticSeverity::INFORMATION),
+                message: diag.message.clone(),
+                source: diag.source.clone(),
+            }
+        })
+        .collect()
+}
+
+fn is_debuggable_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("rs"))
+}
+
+fn line_byte_range(rope: &Rope, line_one_based: usize) -> Option<Range<usize>> {
+    let row = line_one_based.checked_sub(1)?;
+    if row >= rope.lines_len() {
+        return None;
+    }
+    let start = rope.line_start_offset(row);
+    let end = rope.line_end_offset(row).max(start);
+    Some(start..end)
+}
+
+fn sort_lsp_edits_reverse(edits: &[lsp_types::TextEdit]) -> Vec<lsp_types::TextEdit> {
+    let mut sorted = edits.to_vec();
+    sorted.sort_by(|a, b| {
+        (
+            b.range.end.line,
+            b.range.end.character,
+            b.range.start.line,
+            b.range.start.character,
+        )
+            .cmp(&(
+                a.range.end.line,
+                a.range.end.character,
+                a.range.start.line,
+                a.range.start.character,
+            ))
+    });
+    sorted
+}
+
+/// Multi-language source code editor view with save, LSP integration & `# %%` notebook promotion.
 pub struct EditorView {
     file_path: Option<PathBuf>,
     language_name: &'static str,
     script_language: Option<ScriptLanguage>,
     editor_state: gpui_kit::Entity<EditorState>,
+    gutter_decorations: GutterDecorationCollection,
+    debug_line_decorations: RangeDecorationCollection,
     smooth_scroll: SmoothScrollAnimator,
+    lsp_manager: Option<Arc<LspManager>>,
+    lsp_language: Option<LspLanguage>,
+    error_count: usize,
+    warn_count: usize,
+    breakpoints: BTreeSet<usize>,
+    debug_line: Option<usize>,
     dirty: bool,
+    auto_save: bool,
     status_hint: Option<String>,
     _sub: Subscription,
+    _diag_task: Option<Task<()>>,
+    _auto_save_task: Option<Task<()>>,
 }
 
 impl EventEmitter<EditorViewEvent> for EditorView {}
+
+impl Drop for EditorView {
+    fn drop(&mut self) {
+        if let (Some(lsp), Some(path)) = (&self.lsp_manager, &self.file_path) {
+            lsp.did_close(path);
+        }
+    }
+}
 
 impl EditorView {
     /// Creates an [`EditorView`] pre-loaded with `content` and optional backing `file_path`.
@@ -81,14 +218,38 @@ impl EditorView {
         let editor_state = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(language_name)
+                .soft_wrap(false)
+                .gutter_decorations_width(px(4.))
                 .default_value(content)
         });
+        let (gutter_decorations, debug_line_decorations) = editor_state.update(cx, |state, cx| {
+            (
+                state.create_gutter_decorations_collection(Vec::new(), cx),
+                state.create_range_decorations_collection(Vec::new(), cx),
+            )
+        });
 
-        let sub = cx.subscribe_in(&editor_state, window, |this, _, event, _window, cx| {
-            if matches!(event, InputEvent::Change) && !this.dirty {
-                this.dirty = true;
-                cx.emit(EditorViewEvent::DirtyChanged(true));
-                cx.notify();
+        let sub = cx.subscribe_in(&editor_state, window, |this, state, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let (Some(lsp), Some(path)) = (&this.lsp_manager, &this.file_path) {
+                    let text = state.read(cx).value().to_string();
+                    lsp.did_change(path, text);
+                }
+                if !this.dirty {
+                    this.dirty = true;
+                    cx.emit(EditorViewEvent::DirtyChanged(true));
+                    cx.notify();
+                }
+                if this.auto_save && this.file_path.is_some() {
+                    this._auto_save_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                        cx.background_executor().timer(AUTO_SAVE_DEBOUNCE).await;
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.auto_save && view.dirty {
+                                view.save(cx);
+                            }
+                        });
+                    }));
+                }
             }
         });
 
@@ -97,11 +258,299 @@ impl EditorView {
             language_name,
             script_language,
             editor_state,
+            gutter_decorations,
+            debug_line_decorations,
             smooth_scroll: SmoothScrollAnimator::new(),
+            lsp_manager: None,
+            lsp_language: None,
+            error_count: 0,
+            warn_count: 0,
+            breakpoints: BTreeSet::new(),
+            debug_line: None,
             dirty: false,
+            auto_save: false,
             status_hint: None,
             _sub: sub,
+            _diag_task: None,
+            _auto_save_task: None,
         }
+    }
+
+    /// Returns the backing filesystem path for this editor buffer, if any.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.file_path.as_deref()
+    }
+
+    /// Returns whether the editor buffer has unsaved changes.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Enables or disables debounced auto-save (~800 ms after edits).
+    pub fn set_auto_save(&mut self, enabled: bool) {
+        self.auto_save = enabled;
+        if !enabled {
+            self._auto_save_task = None;
+        }
+    }
+
+    /// Returns the 1-based `(line, col)` cursor position in the active editor buffer.
+    pub fn cursor_line_col(&self, cx: &App) -> (usize, usize) {
+        lsp_position_to_line_col(self.editor_state.read(cx).cursor_position())
+    }
+
+    /// Returns the sorted list of 1-based breakpoint lines set in this buffer.
+    pub fn breakpoints(&self) -> Vec<usize> {
+        self.breakpoints.iter().copied().collect()
+    }
+
+    /// Toggles a breakpoint at the current cursor line and emits [`EditorViewEvent::BreakpointToggled`]
+    /// when a backing file path exists.
+    pub fn toggle_breakpoint_at_cursor(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(PathBuf, usize, bool)> {
+        let line = self.cursor_line_col(cx).0;
+        let enabled = if self.breakpoints.remove(&line) {
+            false
+        } else {
+            self.breakpoints.insert(line);
+            true
+        };
+        self.sync_debug_decorations(cx);
+        let result = self.file_path.clone().map(|path| (path, line, enabled));
+        if let Some((ref path, line, enabled)) = result {
+            cx.emit(EditorViewEvent::BreakpointToggled {
+                path: path.clone(),
+                line,
+                enabled,
+            });
+        }
+        cx.notify();
+        result
+    }
+
+    /// Removes a 1-based breakpoint line, refreshes decorations, and notifies listeners.
+    pub fn remove_breakpoint(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.breakpoints.remove(&line) {
+            self.sync_debug_decorations(cx);
+            if let Some(path) = self.file_path.clone() {
+                cx.emit(EditorViewEvent::BreakpointToggled {
+                    path,
+                    line,
+                    enabled: false,
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    /// Updates the active debug execution line (1-based), highlights it, and jumps the cursor there.
+    pub fn set_debug_line(
+        &mut self,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.debug_line = line;
+        self.sync_debug_decorations(cx);
+        if let Some(target_line) = line {
+            self.jump_to_line_col(target_line, 1, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn sync_debug_decorations(&self, cx: &mut Context<Self>) {
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+        let (gutter_marks, range_marks) = {
+            let rope = self.editor_state.read(cx).text();
+            let mut gutter_marks =
+                Vec::with_capacity(self.breakpoints.len() + usize::from(self.debug_line.is_some()));
+            for &line in &self.breakpoints {
+                if let Some(range) = line_byte_range(rope, line) {
+                    gutter_marks.push(GutterDecoration::new(range).with_color(danger));
+                }
+            }
+            let mut range_marks = Vec::new();
+            if let Some(line) = self.debug_line
+                && let Some(range) = line_byte_range(rope, line)
+            {
+                gutter_marks.push(GutterDecoration::new(range.clone()).with_color(warning));
+                if !range.is_empty() {
+                    range_marks.push(
+                        RangeDecoration::new(range)
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(warning.opacity(0.22)),
+                    );
+                }
+            }
+            (gutter_marks, range_marks)
+        };
+        self.gutter_decorations.set(gutter_marks, cx);
+        self.debug_line_decorations.set(range_marks, cx);
+    }
+
+    /// Applies LSP [`lsp_types::TextEdit`] values to the active editor buffer.
+    pub fn apply_text_edits(
+        &mut self,
+        edits: &[lsp_types::TextEdit],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let ordered = sort_lsp_edits_reverse(edits);
+        self.editor_state.update(cx, |state, cx| {
+            state.apply_lsp_edits(&ordered, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Reloads the buffer from disk if it has no unsaved edits and disk contents differ.
+    pub fn reload_if_clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            return;
+        }
+        let Some(ref path) = self.file_path else {
+            return;
+        };
+        let Ok(disk_content) = fs::read_to_string(path) else {
+            return;
+        };
+        if self.editor_state.read(cx).value().as_ref() == disk_content.as_str() {
+            return;
+        }
+        if let Some(lsp) = &self.lsp_manager {
+            lsp.did_change(path, disk_content.clone());
+        }
+        self.editor_state.update(cx, |state, cx| {
+            state.set_value(disk_content, window, cx);
+        });
+        self.dirty = false;
+        self.sync_debug_decorations(cx);
+        self.status_hint = Some("Reloaded".to_string());
+        cx.notify();
+    }
+
+    /// Attaches an [`LspManager`] for completions, hover, go-to-definition, lifecycle sync,
+    /// and live diagnostics when the backing file uses a supported LSP language.
+    pub fn attach_lsp(
+        &mut self,
+        lsp: Arc<LspManager>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.file_path.clone() else {
+            return;
+        };
+        let Some(lang) = lsp_language_for_path(&path) else {
+            return;
+        };
+
+        if let Some(prev) = self.lsp_manager.replace(Arc::clone(&lsp)) {
+            prev.did_close(&path);
+        }
+        self.lsp_language = Some(lang);
+        self.error_count = 0;
+        self.warn_count = 0;
+
+        let provider = lsp.provider_for_file(path.clone());
+        let weak = cx.weak_entity();
+        let current_path = path.clone();
+        let show_document: ShowDocumentHandler = Rc::new(move |params, window, cx| {
+            let Some(target_path) = lsp_uri_to_path(&params.uri) else {
+                return false;
+            };
+            let (line, col) = params
+                .selection
+                .map(|range| lsp_position_to_line_col(range.start))
+                .unwrap_or((1, 1));
+            let is_same_file = paths_match(&target_path, &current_path);
+            let weak = weak.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if is_same_file {
+                        this.jump_to_line_col(line, col, window, cx);
+                    } else {
+                        cx.emit(EditorViewEvent::OpenLocationRequested {
+                            path: target_path,
+                            line,
+                            col,
+                        });
+                    }
+                });
+            });
+            true
+        });
+
+        self.editor_state.update(cx, |state, cx| {
+            let lsp_cfg = state.lsp_mut();
+            lsp_cfg.completion_provider = Some(provider.clone());
+            lsp_cfg.hover_provider = Some(provider.clone());
+            lsp_cfg.definition_provider = Some(provider);
+            lsp_cfg.show_document = Some(show_document);
+            lsp_cfg.set_completion_highlighter(okure_completion_highlighter());
+            lsp_cfg.completion_menu.max_width = px(440.);
+            state.refresh(cx);
+        });
+
+        let text = self.editor_state.read(cx).value().to_string();
+        lsp.did_open(&path, text);
+
+        let rx = lsp.subscribe_diagnostics();
+        let diag_path = path;
+        self._diag_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok((event_path, diags)) = rx.recv().await {
+                if !paths_match(&event_path, &diag_path) {
+                    continue;
+                }
+                let (error_count, warn_count) = count_diagnostics(&diags);
+                let converted = convert_lsp_diagnostics(&diags);
+                let problems = build_diagnostic_problems(&diag_path, &diags);
+                let updated = this.update(cx, |view, cx| {
+                    view.error_count = error_count;
+                    view.warn_count = warn_count;
+                    view.editor_state.update(cx, |state, cx| {
+                        if let Some(set) = state.diagnostics_mut() {
+                            set.clear();
+                            set.extend(converted);
+                        }
+                        cx.notify();
+                    });
+                    cx.emit(EditorViewEvent::DiagnosticsUpdated {
+                        path: diag_path.clone(),
+                        problems,
+                    });
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Moves the cursor to a 1-based `(line, col)` position, scrolls it into view, and focuses the editor.
+    pub fn jump_to_line_col(
+        &mut self,
+        line: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_zero = line.max(1).saturating_sub(1);
+        let col_zero = col.max(1).saturating_sub(1);
+        let pos = lsp_types::Position::new(
+            u32::try_from(line_zero).unwrap_or(u32::MAX),
+            u32::try_from(col_zero).unwrap_or(u32::MAX),
+        );
+        self.editor_state.update(cx, |state, cx| {
+            state.set_cursor_position(pos, window, cx);
+        });
+        cx.notify();
     }
 
     /// Saves the current buffer to disk if a backing path exists.
@@ -118,7 +567,11 @@ impl EditorView {
         match fs::write(path, content) {
             Ok(()) => {
                 self.dirty = false;
+                self._auto_save_task = None;
                 self.status_hint = Some("Saved".to_string());
+                if let Some(lsp) = &self.lsp_manager {
+                    lsp.did_save(path);
+                }
                 cx.emit(EditorViewEvent::DirtyChanged(false));
                 cx.emit(EditorViewEvent::Saved(path.clone()));
                 cx.notify();
@@ -138,10 +591,14 @@ impl EditorView {
         };
         match fs::read_to_string(path) {
             Ok(content) => {
+                if let Some(lsp) = &self.lsp_manager {
+                    lsp.did_change(path, content.clone());
+                }
                 self.editor_state.update(cx, |state, cx| {
                     state.set_value(content, window, cx);
                 });
                 self.dirty = false;
+                self.sync_debug_decorations(cx);
                 self.status_hint = Some("Reloaded".to_string());
                 cx.emit(EditorViewEvent::DirtyChanged(false));
                 cx.notify();
@@ -186,7 +643,7 @@ impl EditorView {
         };
 
         self.smooth_scroll.push_delta(dx, dy, Instant::now());
-        self.schedule_smooth_scroll(window, cx);
+        self.tick_smooth_scroll(window, cx);
         cx.stop_propagation();
     }
 
@@ -242,21 +699,45 @@ impl Render for EditorView {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Untitled buffer".to_string())
             .into();
+        let runnable_path = self
+            .file_path
+            .as_ref()
+            .filter(|p| is_runnable_script(p))
+            .cloned();
+        let debuggable_path = self
+            .file_path
+            .as_ref()
+            .filter(|p| is_debuggable_script(p))
+            .cloned();
+        let breakpoint_count = self.breakpoints.len();
+        let debug_line = self.debug_line;
+        let lang_label: SharedString = match self
+            .lsp_manager
+            .as_ref()
+            .zip(self.lsp_language)
+            .and_then(|(lsp, lang)| lsp.server_status_label(lang))
+        {
+            Some(server) => {
+                format!("{} · {server}", self.language_name.to_ascii_lowercase()).into()
+            }
+            None => self.language_name.to_ascii_lowercase().into(),
+        };
 
         v_flex()
             .size_full()
             .bg(theme.background)
             .child(
+                // Quiet editorial breadcrumb & contextual action strip
                 h_flex()
                     .w_full()
-                    .h(px(26.))
-                    .px_3()
+                    .h(rems(2.125))
+                    .px_4()
                     .gap_2()
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.tab_bar)
+                    .border_color(theme.border.opacity(0.5))
+                    .bg(theme.background)
                     .child(
                         h_flex()
                             .gap_2()
@@ -264,23 +745,11 @@ impl Render for EditorView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.language_name.to_ascii_lowercase()),
-                            )
-                            .child(
-                                div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
                                     .child(path_label),
                             )
-                            .when(self.dirty, |row| {
-                                row.child(
-                                    div().text_xs().text_color(theme.primary).child("modified"),
-                                )
-                            })
                             .when_some(self.status_hint.clone(), |row, hint| {
                                 row.child(
                                     div()
@@ -294,12 +763,93 @@ impl Render for EditorView {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .when(
+                                self.error_count > 0
+                                    || self.warn_count > 0
+                                    || breakpoint_count > 0
+                                    || debug_line.is_some(),
+                                |row| {
+                                    row.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .px_1()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .when(breakpoint_count > 0, |b| {
+                                                b.child(
+                                                    div()
+                                                        .text_color(theme.danger)
+                                                        .child(format!("BP:{breakpoint_count}")),
+                                                )
+                                            })
+                                            .when_some(debug_line, |b, line| {
+                                                b.child(
+                                                    div()
+                                                        .text_color(theme.warning)
+                                                        .child(format!("D:{line}")),
+                                                )
+                                            })
+                                            .when(self.error_count > 0, |b| {
+                                                b.child(
+                                                    div()
+                                                        .text_color(theme.danger)
+                                                        .child(format!("E:{}", self.error_count)),
+                                                )
+                                            })
+                                            .when(self.warn_count > 0, |b| {
+                                                b.child(
+                                                    div()
+                                                        .text_color(theme.warning)
+                                                        .child(format!("W:{}", self.warn_count)),
+                                                )
+                                            }),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .px_1()
+                                    .child(lang_label),
+                            )
+                            .when_some(debuggable_path, |row, path| {
+                                row.child(
+                                    Button::new("editor-debug-script")
+                                        .small()
+                                        .ghost()
+                                        .icon(LucideIcon::Bug)
+                                        .tooltip("Debug Script (Ctrl+F5)")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(EditorViewEvent::DebugFileRequested(
+                                                path.clone(),
+                                            ));
+                                        })),
+                                )
+                            })
+                            .when_some(runnable_path, |row, path| {
+                                row.child(
+                                    Button::new("editor-run-script")
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::Play)
+                                        .tooltip("Run Script (Ctrl+Alt+R)")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(EditorViewEvent::RunFileRequested(
+                                                path.clone(),
+                                            ));
+                                        })),
+                                )
+                            })
                             .when(self.script_language.is_some(), |row| {
                                 row.child(
                                     Button::new("editor-open-notebook")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
-                                        .label("Open # %% Notebook")
+                                        .label("Notebook")
+                                        .tooltip("Open # %% Script as Interactive Notebook")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_as_notebook(cx);
                                         })),
@@ -308,23 +858,27 @@ impl Render for EditorView {
                             .when(self.file_path.is_some(), |row| {
                                 row.child(
                                     Button::new("editor-reload")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
-                                        .label("Reload")
+                                        .icon(IconName::RotateCw)
+                                        .tooltip("Reload from Disk")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reload_from_disk(window, cx);
                                         })),
                                 )
                             })
-                            .child(
-                                Button::new("editor-save")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save(cx);
-                                    })),
-                            ),
+                            .when(self.dirty, |row| {
+                                row.child(
+                                    Button::new("editor-save")
+                                        .small()
+                                        .ghost()
+                                        .label("Save")
+                                        .tooltip("Save File (Ctrl+S)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save(cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -335,12 +889,122 @@ impl Render for EditorView {
                     .child(SmoothScrollCapture::new(
                         div()
                             .size_full()
-                            .p_2()
+                            .px_4()
+                            .py_2()
                             .child(Editor::new(&self.editor_state).h_full().bordered(false)),
                         cx.listener(|this, event: &ScrollEvent, window, cx| {
                             this.handle_smooth_scroll(event, window, cx);
                         }),
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lsp_types::{DiagnosticSeverity, Position, Range};
+
+    use super::*;
+
+    #[test]
+    fn lsp_position_converts_to_one_based_line_col() {
+        assert_eq!(lsp_position_to_line_col(Position::new(0, 0)), (1, 1));
+        assert_eq!(lsp_position_to_line_col(Position::new(4, 9)), (5, 10));
+    }
+
+    #[test]
+    fn count_diagnostics_counts_errors_and_warnings() {
+        let make = |severity| lsp_types::Diagnostic {
+            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+            severity,
+            message: "msg".to_string(),
+            ..Default::default()
+        };
+        let diags = vec![
+            make(Some(DiagnosticSeverity::ERROR)),
+            make(Some(DiagnosticSeverity::WARNING)),
+            make(Some(DiagnosticSeverity::ERROR)),
+            make(Some(DiagnosticSeverity::INFORMATION)),
+            make(Some(DiagnosticSeverity::HINT)),
+            make(None),
+        ];
+        assert_eq!(count_diagnostics(&diags), (2, 1));
+    }
+
+    #[test]
+    fn paths_match_handles_equal_and_distinct_paths() {
+        assert!(paths_match(Path::new("/tmp/a.py"), Path::new("/tmp/a.py")));
+        assert!(!paths_match(Path::new("/tmp/a.py"), Path::new("/tmp/b.py")));
+    }
+
+    #[test]
+    fn build_diagnostic_problems_converts_one_based_coords_and_defaults_severity() {
+        let diags = vec![
+            lsp_types::Diagnostic {
+                range: Range::new(Position::new(2, 4), Position::new(2, 8)),
+                severity: Some(DiagnosticSeverity::ERROR),
+                source: Some("pyright".to_string()),
+                message: "undefined name".to_string(),
+                ..Default::default()
+            },
+            lsp_types::Diagnostic {
+                range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+                severity: None,
+                source: None,
+                message: "info item".to_string(),
+                ..Default::default()
+            },
+        ];
+        let path = Path::new("/tmp/script.py");
+        let problems = build_diagnostic_problems(path, &diags);
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0].path, path);
+        assert_eq!(problems[0].line, 3);
+        assert_eq!(problems[0].col, 5);
+        assert_eq!(problems[0].severity, DiagnosticSeverity::ERROR);
+        assert_eq!(problems[0].source.as_deref(), Some("pyright"));
+        assert_eq!(problems[0].message, "undefined name");
+        assert_eq!(problems[1].line, 1);
+        assert_eq!(problems[1].col, 1);
+        assert_eq!(problems[1].severity, DiagnosticSeverity::INFORMATION);
+        assert!(problems[1].source.is_none());
+    }
+
+    #[test]
+    fn is_debuggable_script_matches_py_and_rs_case_insensitively() {
+        assert!(is_debuggable_script(Path::new("main.py")));
+        assert!(is_debuggable_script(Path::new("MAIN.PY")));
+        assert!(is_debuggable_script(Path::new("lib.rs")));
+        assert!(is_debuggable_script(Path::new("mod.RS")));
+        assert!(!is_debuggable_script(Path::new("query.sql")));
+        assert!(!is_debuggable_script(Path::new("notes.md")));
+        assert!(!is_debuggable_script(Path::new("noext")));
+    }
+
+    #[test]
+    fn line_byte_range_computes_expected_offsets_and_bounds() {
+        let rope = Rope::from("abc\ndefg\n\nhi");
+        assert_eq!(line_byte_range(&rope, 0), None);
+        assert_eq!(line_byte_range(&rope, 1), Some(0..3));
+        assert_eq!(line_byte_range(&rope, 2), Some(4..8));
+        assert_eq!(line_byte_range(&rope, 3), Some(9..9));
+        assert_eq!(line_byte_range(&rope, 4), Some(10..12));
+        assert_eq!(line_byte_range(&rope, 5), None);
+    }
+
+    #[test]
+    fn sort_lsp_edits_reverse_orders_descending_by_range() {
+        let make = |sl, sc, el, ec, text: &str| lsp_types::TextEdit {
+            range: Range::new(Position::new(sl, sc), Position::new(el, ec)),
+            new_text: text.to_string(),
+        };
+        let edits = vec![
+            make(0, 0, 0, 3, "first"),
+            make(2, 1, 2, 5, "third"),
+            make(1, 0, 1, 2, "second"),
+        ];
+        let ordered = sort_lsp_edits_reverse(&edits);
+        let labels: Vec<&str> = ordered.iter().map(|e| e.new_text.as_str()).collect();
+        assert_eq!(labels, vec!["third", "second", "first"]);
     }
 }

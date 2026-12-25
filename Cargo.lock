@@ -5732,19 +5732,25 @@ dependencies = [
 name = "okure-app"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-channel",
+ "globset",
  "gpui-kit",
+ "lsp-types",
+ "notify",
  "okure-canvas",
  "okure-canvas-ui",
  "okure-compute",
  "okure-core",
  "okure-data",
  "okure-kernels",
+ "regex",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
