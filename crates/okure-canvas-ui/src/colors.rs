@@ -27,51 +27,52 @@ pub struct CanvasPalette {
 }
 
 impl CanvasPalette {
-    /// Builds the ArtCraft Studio neutral obsidian / light surface palette for dark or light mode.
+    /// Builds the warm editorial Ochre obsidian / paper palette for dark or light mode.
     pub const fn for_theme(is_dark: bool) -> Self {
         if is_dark {
             Self {
                 is_dark: true,
-                // Fluent / Spectrum matte deep canvas (#141416)
-                canvas_bg: hsla(0.67, 0.04, 0.08, 1.0),
-                grid_minor: hsla(0.67, 0.04, 0.25, 0.45),
-                grid_major: hsla(0.67, 0.05, 0.38, 0.65),
-                // Elevated Spectrum node surface (#252529) & header (#2D2D33)
-                node_bg: hsla(0.67, 0.06, 0.155, 0.98),
-                node_header_bg: hsla(0.67, 0.06, 0.19, 1.0),
-                node_border: hsla(0.67, 0.06, 0.24, 1.0),
-                // Fluent / Spectrum active blue selection border (#2680EB)
-                node_selected_border: hsla(0.59, 0.84, 0.56, 1.0),
-                node_shadow: hsla(0.0, 0.0, 0.0, 0.44),
-                text_primary: hsla(0.67, 0.08, 0.94, 1.0),
-                text_secondary: hsla(0.67, 0.06, 0.64, 1.0),
-                port_ring_bg: hsla(0.67, 0.04, 0.08, 1.0),
-                wire_invalid: hsla(0.99, 0.76, 0.60, 1.0),
-                wire_valid_halo: hsla(0.59, 0.78, 0.56, 0.30),
-                badge_critical_bg: hsla(0.99, 0.48, 0.21, 0.92),
-                badge_warning_bg: hsla(0.10, 0.52, 0.21, 0.92),
-                badge_ok_bg: hsla(0.40, 0.38, 0.19, 0.92),
+                // Warm editorial obsidian canvas (#161412)
+                canvas_bg: hsla(0.08, 0.10, 0.08, 1.0),
+                grid_minor: hsla(0.09, 0.08, 0.22, 0.42),
+                grid_major: hsla(0.09, 0.09, 0.34, 0.58),
+                // Elevated warm card surface (#211E1A) & header (#292520)
+                node_bg: hsla(0.09, 0.11, 0.115, 0.98),
+                node_header_bg: hsla(0.09, 0.11, 0.145, 1.0),
+                node_border: hsla(0.09, 0.10, 0.21, 1.0),
+                // Warm ochre gold selection border (#D98A2B)
+                node_selected_border: hsla(0.09, 0.72, 0.54, 1.0),
+                node_shadow: hsla(0.08, 0.20, 0.03, 0.46),
+                text_primary: hsla(0.11, 0.20, 0.92, 1.0),
+                text_secondary: hsla(0.09, 0.08, 0.62, 1.0),
+                port_ring_bg: hsla(0.08, 0.10, 0.08, 1.0),
+                wire_invalid: hsla(0.00, 0.66, 0.62, 1.0),
+                wire_valid_halo: hsla(0.09, 0.72, 0.54, 0.28),
+                badge_critical_bg: hsla(0.00, 0.44, 0.20, 0.92),
+                badge_warning_bg: hsla(0.09, 0.52, 0.20, 0.92),
+                badge_ok_bg: hsla(0.39, 0.34, 0.18, 0.92),
             }
         } else {
             Self {
                 is_dark: false,
-                // Crisp Fluent studio light (#F3F3F5)
-                canvas_bg: hsla(0.67, 0.08, 0.955, 1.0),
-                grid_minor: hsla(0.67, 0.06, 0.78, 0.55),
-                grid_major: hsla(0.67, 0.06, 0.64, 0.72),
-                node_bg: hsla(0.0, 0.0, 1.0, 0.99),
-                node_header_bg: hsla(0.67, 0.08, 0.965, 1.0),
-                node_border: hsla(0.67, 0.07, 0.85, 1.0),
-                node_selected_border: hsla(0.58, 0.90, 0.42, 1.0),
-                node_shadow: hsla(0.67, 0.10, 0.12, 0.09),
-                text_primary: hsla(0.67, 0.08, 0.11, 1.0),
-                text_secondary: hsla(0.67, 0.07, 0.42, 1.0),
-                port_ring_bg: hsla(0.0, 0.0, 1.0, 1.0),
-                wire_invalid: hsla(0.99, 0.76, 0.44, 1.0),
-                wire_valid_halo: hsla(0.58, 0.78, 0.46, 0.24),
-                badge_critical_bg: hsla(0.99, 0.72, 0.94, 0.96),
-                badge_warning_bg: hsla(0.10, 0.75, 0.92, 0.96),
-                badge_ok_bg: hsla(0.40, 0.55, 0.91, 0.96),
+                // Warm editorial studio paper (#F4F0E8)
+                canvas_bg: hsla(0.11, 0.28, 0.94, 1.0),
+                grid_minor: hsla(0.10, 0.18, 0.76, 0.50),
+                grid_major: hsla(0.10, 0.16, 0.62, 0.68),
+                node_bg: hsla(0.11, 0.36, 0.975, 0.99),
+                node_header_bg: hsla(0.11, 0.28, 0.945, 1.0),
+                node_border: hsla(0.10, 0.20, 0.84, 1.0),
+                // Burnt ochre selection border (#B86114)
+                node_selected_border: hsla(0.08, 0.80, 0.40, 1.0),
+                node_shadow: hsla(0.09, 0.16, 0.14, 0.08),
+                text_primary: hsla(0.10, 0.14, 0.11, 1.0),
+                text_secondary: hsla(0.09, 0.10, 0.42, 1.0),
+                port_ring_bg: hsla(0.11, 0.36, 0.975, 1.0),
+                wire_invalid: hsla(0.00, 0.56, 0.44, 1.0),
+                wire_valid_halo: hsla(0.08, 0.76, 0.44, 0.24),
+                badge_critical_bg: hsla(0.00, 0.58, 0.93, 0.96),
+                badge_warning_bg: hsla(0.09, 0.68, 0.91, 0.96),
+                badge_ok_bg: hsla(0.41, 0.42, 0.90, 0.96),
             }
         }
     }

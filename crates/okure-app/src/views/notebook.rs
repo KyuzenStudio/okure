@@ -860,6 +860,26 @@ impl Render for NotebookView {
             .iter()
             .any(|c| !c.outputs.is_empty() || c.execution_count.is_some());
 
+        let doc_title: SharedString = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled Research Note".to_string())
+            .into();
+        let doc_meta: SharedString = format!(
+            "{} · {} {} · {}",
+            self.script_language.kernel_language().label(),
+            self.cells.len(),
+            if self.cells.len() == 1 {
+                "cell"
+            } else {
+                "cells"
+            },
+            kernel_label
+        )
+        .into();
+
         let mut cell_cards: Vec<AnyElement> = Vec::with_capacity(self.cells.len());
         for idx in 0..self.cells.len() {
             cell_cards.push(
@@ -875,7 +895,7 @@ impl Render for NotebookView {
             .size_full()
             .bg(theme.background)
             .child(
-                // Minimalist VS Code-style notebook toolbar
+                // Whisper-quiet editorial notebook toolbar
                 h_flex()
                     .w_full()
                     .h(px(30.))
@@ -884,7 +904,7 @@ impl Render for NotebookView {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(theme.border.opacity(0.65))
+                    .border_color(theme.border.opacity(0.45))
                     .bg(theme.background)
                     .child(
                         h_flex()
@@ -1059,56 +1079,87 @@ impl Render for NotebookView {
                                     .flex_none()
                                     .h_auto()
                                     .min_h_full()
-                                    .px_5()
-                                    .py_3()
-                                    .gap(px(10.))
+                                    .items_center()
                                     .on_scroll(cx.listener(
                                         |this, event: &ScrollEvent, window, cx| {
                                             this.handle_notebook_smooth_scroll(event, window, cx);
                                         },
                                     ))
-                                    .children(cell_cards)
                                     .child(
-                                        // VS Code-style quiet bottom cell-insert strip
-                                        h_flex()
+                                        // Centered Research Paper reading column
+                                        v_flex()
                                             .w_full()
-                                            .flex_none()
-                                            .pl(px(48.))
-                                            .pt_1()
-                                            .pb_6()
-                                            .gap_2()
-                                            .items_center()
+                                            .max_w(px(880.))
+                                            .mx_auto()
+                                            .px_6()
+                                            .py_5()
+                                            .gap(px(14.))
                                             .child(
-                                                Button::new("nb-bottom-add-code")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Plus)
-                                                    .label("Code")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.add_cell_at_end(
-                                                                CellKind::Code,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                // Editorial document title & metadata rule
+                                                v_flex()
+                                                    .w_full()
+                                                    .pl(px(48.))
+                                                    .pb_3()
+                                                    .gap(px(4.))
+                                                    .border_b_1()
+                                                    .border_color(theme.border.opacity(0.45))
+                                                    .child(
+                                                        div()
+                                                            .text_lg()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.foreground)
+                                                            .child(doc_title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(doc_meta),
+                                                    ),
                                             )
+                                            .children(cell_cards)
                                             .child(
-                                                Button::new("nb-bottom-add-md")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Plus)
-                                                    .label("Markdown")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.add_cell_at_end(
-                                                                CellKind::Markdown,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                // Quiet bottom cell-insert strip
+                                                h_flex()
+                                                    .w_full()
+                                                    .flex_none()
+                                                    .pl(px(48.))
+                                                    .pt_1()
+                                                    .pb_8()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        Button::new("nb-bottom-add-code")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Plus)
+                                                            .label("Code")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_cell_at_end(
+                                                                        CellKind::Code,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("nb-bottom-add-md")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Plus)
+                                                            .label("Markdown")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_cell_at_end(
+                                                                        CellKind::Markdown,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
                                             ),
                                     ),
                             ),
@@ -1603,19 +1654,20 @@ impl NotebookView {
                 }
             })
             .when(!is_markdown_preview && has_outputs, |card| {
-                // VS Code-aligned full-height output area directly below the code box
+                // Embedded research exhibit output block with subtle left rule
                 card.child(
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .pl(px(48.))
-                        .pr_1()
-                        .pt(px(6.))
-                        .pb(px(2.))
-                        .gap_1()
-                        .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
-                            render_cell_output(out, idx, out_ix, theme, palette)
-                        })),
+                    div().w_full().flex_none().pl(px(48.)).pr_1().pt(px(8.)).pb(px(2.)).child(
+                        v_flex()
+                            .w_full()
+                            .pl_3()
+                            .py_1()
+                            .gap_1()
+                            .border_l_2()
+                            .border_color(theme.border.opacity(0.65))
+                            .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
+                                render_cell_output(out, idx, out_ix, theme, palette)
+                            })),
+                    ),
                 )
             })
     }

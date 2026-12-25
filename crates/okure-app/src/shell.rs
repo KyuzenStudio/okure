@@ -778,6 +778,7 @@ pub struct OkureShell {
     settings: AppSettings,
     workspace_root: PathBuf,
     workspace_scan: WorkspaceScan,
+    recent_workspaces: Vec<okure_core::settings::WorkspaceRecord>,
     expanded_dirs: BTreeSet<PathBuf>,
     explorer_prompt: Option<ExplorerPrompt>,
     explorer_prompt_input: Entity<InputState>,
@@ -921,9 +922,11 @@ impl OkureShell {
             .as_ref()
             .map(|s| s.workspace_root.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        if let Some(ref st) = store {
-            let _ = st.record_workspace(&workspace_root);
-        }
+        let recent_workspaces = if let Some(ref st) = store {
+            st.record_workspace(&workspace_root).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let terminal_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type shell command or REPL input (Enter)...")
@@ -1160,7 +1163,8 @@ impl OkureShell {
                     s.auto_save,
                 )
             } else {
-                (true, true, false, false, false)
+                // Hidden-until-summoned editorial defaults so research content owns the screen.
+                (false, false, false, false, false)
             };
 
         let mut shell = Self {
@@ -1170,6 +1174,7 @@ impl OkureShell {
             settings,
             workspace_root,
             workspace_scan,
+            recent_workspaces,
             expanded_dirs: BTreeSet::new(),
             explorer_prompt: None,
             explorer_prompt_input,
@@ -1202,7 +1207,7 @@ impl OkureShell {
             search_replace_running: false,
             search_results: Vec::new(),
             search_generation: 0,
-            active_sidebar: SidebarSection::Nodes,
+            active_sidebar: SidebarSection::Files,
             sidebar_visible,
             inspector_visible,
             focus_mode: false,
@@ -1312,7 +1317,8 @@ impl OkureShell {
             }
         }
         if !restored_any_tab {
-            shell.open_new_canvas(classical_ml_starter(), None, PaneTarget::Left, window, cx);
+            // Show the calm Okure Editorial Launchpad on a fresh window.
+            shell.status_message = "Ready".to_string();
         }
 
         shell.start_file_watcher(window, cx);
@@ -1568,8 +1574,10 @@ impl OkureShell {
             tab.cwd = new_root.clone();
         }
         self.lsp_manager.set_workspace_root(new_root.clone());
-        if let Some(ref st) = self.store {
-            let _ = st.record_workspace(&new_root);
+        if let Some(ref st) = self.store
+            && let Ok(list) = st.record_workspace(&new_root)
+        {
+            self.recent_workspaces = list;
         }
         self.git_map.clear();
         let canvas_tabs: Vec<Entity<CanvasTabView>> = self
@@ -5280,7 +5288,7 @@ impl Render for OkureShell {
             .relative()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_title_bar(&ws_name, &theme, cx))
+            .child(self.render_title_bar(&ws_name, &theme, &palette, cx))
             .child(
                 // Main workbench area (vertical split when bottom drawer open)
                 div().flex_1().min_h_0().w_full().child(
@@ -5323,6 +5331,7 @@ impl OkureShell {
         &self,
         ws_name: &str,
         theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tab_label = match self.active_tab() {
@@ -5330,120 +5339,151 @@ impl OkureShell {
             None => "Studio".into(),
         };
 
-        TitleBar::new().h(px(34.)).bg(theme.title_bar).child(
-            h_flex()
-                .w_full()
-                .h_full()
-                .px_2()
-                .items_center()
-                .justify_between()
-                .child(div().h_flex().items_center().child(self.menu_bar.clone()))
-                .child(
-                    // VS Code-style clickable Command Center pill
-                    h_flex()
-                        .id("hdr-command-center")
-                        .h(px(22.))
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(theme.sidebar)
-                        .border_1()
-                        .border_color(theme.border)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.accent.opacity(0.6)))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_command_palette(window, cx);
-                        }))
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size(px(11.))
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .child(ws_name.to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .child("/"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(tab_label),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(2.))
-                        .items_center()
-                        .child(title_toggle_btn(
-                            "hdr-toggle-sidebar",
-                            IconName::PanelLeft,
-                            self.sidebar_visible,
-                            "Toggle Left Sidebar (Ctrl+B)",
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.sidebar_visible = !this.sidebar_visible;
-                                this.focus_mode = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(title_toggle_btn(
-                            "hdr-toggle-drawer",
-                            IconName::PanelBottom,
-                            self.drawer_open,
-                            "Toggle Bottom Panel (Ctrl+`)",
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.drawer_open = !this.drawer_open;
-                                this.focus_mode = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(title_toggle_btn(
-                            "hdr-toggle-inspector",
-                            IconName::Inspector,
-                            self.inspector_visible,
-                            "Toggle Right Inspector (Ctrl+Shift+I)",
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.inspector_visible = !this.inspector_visible;
-                                this.focus_mode = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
-                        .child(
-                            Button::new("hdr-focus-mode")
-                                .xsmall()
-                                .label(if self.focus_mode {
-                                    "Exit Focus"
-                                } else {
-                                    "Focus"
-                                })
-                                .map(|b| {
-                                    if self.focus_mode {
-                                        b.primary()
+        TitleBar::new()
+            .h(px(36.))
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border.opacity(0.55))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_full()
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.ochre_accent)
+                                            .child("(^v^)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Okure"),
+                                    ),
+                            )
+                            .child(div().w(px(1.)).h(px(12.)).bg(theme.border.opacity(0.75)))
+                            .child(self.menu_bar.clone()),
+                    )
+                    .child(
+                        // Calm clickable editorial Command Center pill
+                        h_flex()
+                            .id("hdr-command-center")
+                            .h(px(23.))
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.))
+                            .bg(palette.surface_card)
+                            .border_1()
+                            .border_color(theme.border.opacity(0.75))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.ochre_soft_bg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_command_palette(window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(11.))
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(ws_name.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(tab_label),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .child(title_toggle_btn(
+                                "hdr-toggle-sidebar",
+                                IconName::PanelLeft,
+                                self.sidebar_visible,
+                                "Toggle Left Sidebar (Ctrl+B)",
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sidebar_visible = !this.sidebar_visible;
+                                    this.focus_mode = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(title_toggle_btn(
+                                "hdr-toggle-drawer",
+                                IconName::PanelBottom,
+                                self.drawer_open,
+                                "Toggle Bottom Panel (Ctrl+`)",
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.drawer_open = !this.drawer_open;
+                                    this.focus_mode = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(title_toggle_btn(
+                                "hdr-toggle-inspector",
+                                IconName::Inspector,
+                                self.inspector_visible,
+                                "Toggle Right Inspector (Ctrl+Shift+I)",
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.inspector_visible = !this.inspector_visible;
+                                    this.focus_mode = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
+                            .child(
+                                Button::new("hdr-focus-mode")
+                                    .xsmall()
+                                    .label(if self.focus_mode {
+                                        "Exit Reading"
                                     } else {
-                                        b.ghost()
-                                    }
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_focus_mode(cx);
-                                })),
-                        ),
-                ),
-        )
+                                        "Reading"
+                                    })
+                                    .map(|b| {
+                                        if self.focus_mode {
+                                            b.primary()
+                                        } else {
+                                            b.ghost()
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_focus_mode(cx);
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn render_workbench(
@@ -5487,16 +5527,28 @@ impl OkureShell {
         palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items = [
+        let lab_items = [
             (
                 SidebarSection::Nodes,
                 Icon::new(IconName::LayoutDashboard),
-                "Nodes",
+                "Pipeline Studio",
             ),
+            (
+                SidebarSection::Models,
+                Icon::new(IconName::Bot),
+                "Model Inspector",
+            ),
+            (
+                SidebarSection::ComputeAndJobs,
+                Icon::new(IconName::Cpu),
+                "Kernels & Cloud",
+            ),
+        ];
+        let ide_items = [
             (
                 SidebarSection::Files,
                 Icon::new(IconName::FolderOpen),
-                "Files",
+                "Project Files",
             ),
             (
                 SidebarSection::Search,
@@ -5508,71 +5560,75 @@ impl OkureShell {
                 Icon::new(LucideIcon::GitBranch),
                 "Source Control (Ctrl+Shift+G)",
             ),
-            (SidebarSection::Models, Icon::new(IconName::Bot), "Models"),
-            (
-                SidebarSection::ComputeAndJobs,
-                Icon::new(IconName::Cpu),
-                "Compute",
-            ),
         ];
 
+        let render_act_btn = |(section, icon, label): (SidebarSection, Icon, &'static str),
+                              cx: &mut Context<Self>| {
+            let active = self.sidebar_visible && self.active_sidebar == section;
+            div()
+                .w(px(30.))
+                .h(px(30.))
+                .h_flex()
+                .items_center()
+                .justify_center()
+                .relative()
+                .rounded(px(6.))
+                .when(active, |el| {
+                    el.bg(palette.ochre_soft_bg).child(
+                        div()
+                            .absolute()
+                            .left(px(-6.))
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .w(px(2.5))
+                            .rounded(px(1.5))
+                            .bg(palette.ochre_accent),
+                    )
+                })
+                .child(
+                    Button::new(("act", section as usize))
+                        .small()
+                        .ghost()
+                        .icon(icon)
+                        .tooltip(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active_sidebar == section && this.sidebar_visible {
+                                this.sidebar_visible = false;
+                            } else {
+                                this.active_sidebar = section;
+                                this.sidebar_visible = true;
+                                if section == SidebarSection::Git {
+                                    this.refresh_git_status(window, cx);
+                                } else if section == SidebarSection::Search {
+                                    let focus = this.search_input.read(cx).focus_handle(cx).clone();
+                                    focus.focus(window, cx);
+                                }
+                            }
+                            this.focus_mode = false;
+                            cx.notify();
+                        })),
+                )
+        };
+
         v_flex()
-            .w(px(44.))
+            .w(px(42.))
             .flex_none()
             .h_full()
             .py_2()
             .gap(px(4.))
             .items_center()
             .border_r_1()
-            .border_color(theme.sidebar_border)
+            .border_color(theme.sidebar_border.opacity(0.65))
             .bg(theme.sidebar)
-            .children(items.into_iter().map(|(section, icon, label)| {
-                let active = self.sidebar_visible && self.active_sidebar == section;
+            .children(lab_items.into_iter().map(|item| render_act_btn(item, cx)))
+            .child(
                 div()
-                    .w(px(32.))
-                    .h(px(32.))
-                    .h_flex()
-                    .items_center()
-                    .justify_center()
-                    .relative()
-                    .rounded(px(6.))
-                    .when(active, |el| {
-                        el.bg(theme.sidebar_accent).child(
-                            div()
-                                .absolute()
-                                .left(px(-6.))
-                                .top(px(6.))
-                                .bottom(px(6.))
-                                .w(px(2.5))
-                                .rounded(px(1.5))
-                                .bg(palette.ochre_accent),
-                        )
-                    })
-                    .child(
-                        Button::new(("act", section as usize))
-                            .small()
-                            .ghost()
-                            .icon(icon)
-                            .tooltip(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.active_sidebar == section && this.sidebar_visible {
-                                    this.sidebar_visible = false;
-                                } else {
-                                    this.active_sidebar = section;
-                                    this.sidebar_visible = true;
-                                    if section == SidebarSection::Git {
-                                        this.refresh_git_status(window, cx);
-                                    } else if section == SidebarSection::Search {
-                                        let focus =
-                                            this.search_input.read(cx).focus_handle(cx).clone();
-                                        focus.focus(window, cx);
-                                    }
-                                }
-                                this.focus_mode = false;
-                                cx.notify();
-                            })),
-                    )
-            }))
+                    .w(px(18.))
+                    .h(px(1.))
+                    .my_1()
+                    .bg(theme.border.opacity(0.7)),
+            )
+            .children(ide_items.into_iter().map(|item| render_act_btn(item, cx)))
             .child(div().flex_1())
             .child(
                 Button::new("act-settings")
@@ -8052,16 +8108,18 @@ impl OkureShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(28.))
-                    .bg(theme.tab_bar)
+                    .h(px(30.))
+                    .px_2()
+                    .bg(theme.background)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.border.opacity(0.55))
                     .items_center()
                     .child(
                         h_flex()
                             .flex_1()
                             .h_full()
                             .min_w_0()
+                            .gap(px(2.))
                             .items_center()
                             .overflow_hidden()
                             .children(tabs.iter().enumerate().map(|(idx, tab)| {
@@ -8086,33 +8144,28 @@ impl OkureShell {
                                     .id(("ide-tab", pane_ix * 1024 + idx))
                                     .relative()
                                     .h_full()
-                                    .px(px(9.))
+                                    .px(px(10.))
                                     .gap(px(6.))
                                     .items_center()
                                     .flex_shrink_0()
-                                    .border_r_1()
-                                    .border_color(theme.border)
-                                    .bg(if is_active {
-                                        theme.background
-                                    } else {
-                                        theme.transparent
-                                    })
+                                    .bg(theme.transparent)
                                     .cursor_pointer()
                                     .when(!is_active, |row| {
-                                        row.hover(|s| s.bg(theme.accent.opacity(0.45)))
+                                        row.hover(|s| s.bg(theme.accent.opacity(0.4)))
                                     })
                                     .when(is_active, |row| {
                                         row.child(
                                             div()
                                                 .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(1.5))
+                                                .bottom_0()
+                                                .left(px(8.))
+                                                .right(px(8.))
+                                                .h(px(2.))
+                                                .rounded(px(1.))
                                                 .bg(if pane_focused {
                                                     palette.ochre_accent
                                                 } else {
-                                                    theme.muted_foreground.opacity(0.45)
+                                                    theme.muted_foreground.opacity(0.4)
                                                 }),
                                         )
                                     })
@@ -8240,25 +8293,8 @@ impl OkureShell {
             )
             .child(div().flex_1().min_h_0().w_full().map(|area| {
                 let Some(tab) = active_tab else {
-                    return area.child(
-                        v_flex()
-                            .size_full()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child("Empty Pane"),
-                            )
-                            .child(
-                                div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Open a file from the left sidebar or press Ctrl+Shift+P",
-                                ),
-                            ),
-                    );
+                    return area
+                        .child(self.render_editorial_launchpad(pane_ix, theme, palette, cx));
                 };
                 match &tab.kind {
                     TabKind::Notebook(e) => area.child(e.clone()),
@@ -8269,6 +8305,248 @@ impl OkureShell {
                     TabKind::Settings(e) => area.child(e.clone()),
                 }
             }))
+    }
+
+    fn render_editorial_launchpad(
+        &self,
+        pane_ix: usize,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let launch_card = |id: (&'static str, usize),
+                           icon: IconName,
+                           title: &'static str,
+                           desc: &'static str,
+                           shortcut: &'static str| {
+            v_flex()
+                .id(id)
+                .flex_1()
+                .min_w(px(220.))
+                .p_4()
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(palette.surface_card)
+                .border_1()
+                .border_color(theme.border.opacity(0.65))
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.ochre_soft_bg))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            Icon::new(icon)
+                                .size(px(16.))
+                                .text_color(palette.ochre_accent),
+                        )
+                        .when(!shortcut.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(shortcut),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(desc),
+                )
+        };
+
+        let recent: Vec<_> = self.recent_workspaces.iter().take(4).cloned().collect();
+
+        div()
+            .size_full()
+            .bg(theme.background)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(540.))
+                    .mx_auto()
+                    .px_6()
+                    .gap_6()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.ochre_accent)
+                                            .child("(^v^)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Okure"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Minimalist Polyglot Research Studio · Rust & OchreML"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(
+                                        launch_card(
+                                            ("launch-nb", pane_ix),
+                                            IconName::BookOpen,
+                                            "New Research Notebook",
+                                            "Interactive Python, R, Julia, or Rust notes",
+                                            "Ctrl+N",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.run_palette_command(
+                                                    PaletteCommandId::NewNotebook,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        launch_card(
+                                            ("launch-canvas", pane_ix),
+                                            IconName::LayoutDashboard,
+                                            "New Visual Pipeline",
+                                            "Pure-Rust OchreML DAG with notebook export",
+                                            "",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.run_palette_command(
+                                                    PaletteCommandId::NewCanvasClassicalMl,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(
+                                        launch_card(
+                                            ("launch-dir", pane_ix),
+                                            IconName::FolderOpen,
+                                            "Open Directory",
+                                            "Switch active research workspace",
+                                            "Ctrl+K Ctrl+O",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_folder_dialog(window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        launch_card(
+                                            ("launch-quick", pane_ix),
+                                            IconName::Search,
+                                            "Quick Open File",
+                                            "Jump to any file in your workspace",
+                                            "Ctrl+P",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.toggle_quick_open(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .when(!recent.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(theme.border.opacity(0.45))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .pb_1()
+                                        .child("Recent Workspaces"),
+                                )
+                                .children(recent.into_iter().enumerate().map(|(r_ix, rec)| {
+                                    let target_path = rec.path.clone();
+                                    let display_path = shorten_home_path(&rec.path);
+                                    h_flex()
+                                        .id(("launch-recent", pane_ix * 32 + r_ix))
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.ochre_soft_bg))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch_workspace(target_path.clone(), window, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child(rec.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(10.5))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(display_path),
+                                        )
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Ctrl+Shift+P Command Palette · Ctrl+B Sidebar · Ctrl+` Terminal",
+                            ),
+                    ),
+            )
     }
 
     fn render_right_inspector(

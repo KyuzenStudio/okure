@@ -724,16 +724,16 @@ impl Render for EditorView {
             .size_full()
             .bg(theme.background)
             .child(
-                // Quiet VS Code-style breadcrumb & contextual action strip
+                // Quiet editorial breadcrumb & contextual action strip
                 h_flex()
                     .w_full()
-                    .h(px(26.))
-                    .px_3()
+                    .h(px(28.))
+                    .px_4()
                     .gap_2()
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(theme.border.opacity(0.65))
+                    .border_color(theme.border.opacity(0.5))
                     .bg(theme.background)
                     .child(
                         h_flex()
@@ -886,7 +886,8 @@ impl Render for EditorView {
                     .child(SmoothScrollCapture::new(
                         div()
                             .size_full()
-                            .p_2()
+                            .px_4()
+                            .py_2()
                             .child(Editor::new(&self.editor_state).h_full().bordered(false)),
                         cx.listener(|this, event: &ScrollEvent, window, cx| {
                             this.handle_smooth_scroll(event, window, cx);
