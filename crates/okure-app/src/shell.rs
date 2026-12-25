@@ -391,9 +391,7 @@ fn filter_log_entries(logs: &VecDeque<LogEntry>, filter: LogFilter) -> Vec<&LogE
 
 #[derive(Debug, Clone, Copy)]
 enum StatusBarEvent {
-    Terminal,
     Logs,
-    Inspector,
     Theme,
 }
 
@@ -428,8 +426,8 @@ impl Render for StatusBarView {
         let palette = OkurePalette::from_theme(theme);
         let telem_text = if let Some(ref s) = self.telemetry {
             format!(
-                "CPU {:.0}%  RAM {:.0}/{:.0} MB  RSS {:.0} MB",
-                s.cpu_usage_pct, s.ram_used_mb, s.ram_total_mb, s.process_rss_mb
+                "CPU {:.0}%  RAM {:.0}/{:.0} MB",
+                s.cpu_usage_pct, s.ram_used_mb, s.ram_total_mb
             )
         } else {
             "Telemetry...".to_string()
@@ -467,28 +465,8 @@ impl Render for StatusBarView {
                     .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(self.status_message.clone()),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(telem_text),
-                    )
-                    .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
-                    .child(
-                        div()
                             .id("sb-logs-btn")
-                            .px(px(6.))
+                            .px(px(5.))
                             .h(px(17.))
                             .gap_1()
                             .h_flex()
@@ -529,43 +507,22 @@ impl Render for StatusBarView {
                     .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
                     .child(
                         div()
-                            .id("sb-term-btn")
-                            .px(px(5.))
-                            .h(px(17.))
-                            .h_flex()
-                            .items_center()
-                            .rounded(px(2.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.accent))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(StatusBarEvent::Terminal);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child("Terminal"),
-                            ),
-                    )
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(self.status_message.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .child(
                         div()
-                            .id("sb-insp-btn")
-                            .px(px(5.))
-                            .h(px(17.))
-                            .h_flex()
-                            .items_center()
-                            .rounded(px(2.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.accent))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(StatusBarEvent::Inspector);
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child("Inspector"),
-                            ),
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(11.))
+                            .text_color(theme.muted_foreground)
+                            .child(telem_text),
                     )
                     .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
                     .child(
@@ -585,11 +542,7 @@ impl Render for StatusBarView {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(if palette.is_dark {
-                                        "Ochre Dark"
-                                    } else {
-                                        "Ochre Light"
-                                    }),
+                                    .child(if palette.is_dark { "Dark" } else { "Light" }),
                             ),
                     ),
             )
@@ -758,20 +711,10 @@ impl OkureShell {
                 &status_bar,
                 window,
                 |this, _, event, _window, cx| match event {
-                    StatusBarEvent::Terminal => {
-                        this.drawer_open =
-                            !this.drawer_open || this.drawer_tab != BottomDrawerTab::Terminal;
-                        this.drawer_tab = BottomDrawerTab::Terminal;
-                        cx.notify();
-                    }
                     StatusBarEvent::Logs => {
                         this.drawer_open =
                             !this.drawer_open || this.drawer_tab != BottomDrawerTab::Logs;
                         this.drawer_tab = BottomDrawerTab::Logs;
-                        cx.notify();
-                    }
-                    StatusBarEvent::Inspector => {
-                        this.inspector_visible = !this.inspector_visible;
                         cx.notify();
                     }
                     StatusBarEvent::Theme => {
@@ -816,7 +759,7 @@ impl OkureShell {
             colab_state: ColabConnectionState::Disconnected,
             colab_status: "Not connected".to_string(),
             ssh_tunnels,
-            drawer_open: true,
+            drawer_open: false,
             drawer_tab: BottomDrawerTab::Logs,
             terminal_input,
             terminal_lines: vec![TerminalLine {
@@ -898,22 +841,7 @@ impl OkureShell {
         } else {
             self.sidebar_visible = true;
             self.inspector_visible = true;
-            self.drawer_open = true;
         }
-        cx.notify();
-    }
-
-    fn set_studio_preset(&mut self, cx: &mut Context<Self>) {
-        self.focus_mode = false;
-        self.sidebar_visible = true;
-        self.inspector_visible = true;
-        self.drawer_open = true;
-        cx.notify();
-    }
-
-    fn set_split_preset(&mut self, cx: &mut Context<Self>) {
-        self.focus_mode = false;
-        self.split_visible = !self.split_visible;
         cx.notify();
     }
 
@@ -2600,8 +2528,7 @@ impl Render for OkureShell {
             .relative()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_title_bar(&ws_name, &theme, &palette, cx))
-            .child(self.render_command_ribbon(&theme, &palette, cx))
+            .child(self.render_title_bar(&ws_name, &theme, cx))
             .child(
                 // Main workbench area (vertical split when bottom drawer open)
                 div().flex_1().min_h_0().w_full().child(
@@ -2629,7 +2556,6 @@ impl OkureShell {
         &self,
         ws_name: &str,
         theme: &gpui_kit::component::theme::Theme,
-        palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tab_label = match self.active_tab() {
@@ -2646,7 +2572,9 @@ impl OkureShell {
                 .justify_between()
                 .child(div().h_flex().items_center().child(self.menu_bar.clone()))
                 .child(
+                    // VS Code-style clickable Command Center pill
                     h_flex()
+                        .id("hdr-command-center")
                         .h(px(22.))
                         .px_3()
                         .gap_2()
@@ -2655,12 +2583,23 @@ impl OkureShell {
                         .bg(theme.sidebar)
                         .border_1()
                         .border_color(theme.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.accent.opacity(0.6)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_command_palette(window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(11.))
+                                .text_color(theme.muted_foreground),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.ochre_accent)
-                                .child("Okure Studio"),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(ws_name.to_string()),
                         )
                         .child(
                             div()
@@ -2673,33 +2612,13 @@ impl OkureShell {
                                 .text_size(px(11.))
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(format!("{ws_name} / {tab_label}")),
+                                .child(tab_label),
                         ),
                 )
                 .child(
                     h_flex()
-                        .gap(px(3.))
+                        .gap(px(2.))
                         .items_center()
-                        .child(
-                            Button::new("hdr-focus-mode")
-                                .xsmall()
-                                .label(if self.focus_mode {
-                                    "Exit Focus"
-                                } else {
-                                    "Focus"
-                                })
-                                .map(|b| {
-                                    if self.focus_mode {
-                                        b.primary()
-                                    } else {
-                                        b.ghost()
-                                    }
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_focus_mode(cx);
-                                })),
-                        )
-                        .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
                         .child(title_toggle_btn(
                             "hdr-toggle-sidebar",
                             IconName::PanelLeft,
@@ -2713,21 +2632,10 @@ impl OkureShell {
                             }),
                         ))
                         .child(title_toggle_btn(
-                            "hdr-toggle-split",
-                            IconName::PanelRight,
-                            self.split_visible,
-                            "Toggle Split Pane (Ctrl+\\)",
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.split_visible = !this.split_visible;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(title_toggle_btn(
                             "hdr-toggle-drawer",
                             IconName::PanelBottom,
                             self.drawer_open,
-                            "Toggle Bottom Console (Ctrl+`)",
+                            "Toggle Bottom Panel (Ctrl+`)",
                             theme,
                             cx.listener(|this, _, _, cx| {
                                 this.drawer_open = !this.drawer_open;
@@ -2746,217 +2654,29 @@ impl OkureShell {
                                 this.focus_mode = false;
                                 cx.notify();
                             }),
-                        )),
+                        ))
+                        .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
+                        .child(
+                            Button::new("hdr-focus-mode")
+                                .xsmall()
+                                .label(if self.focus_mode {
+                                    "Exit Focus"
+                                } else {
+                                    "Focus"
+                                })
+                                .map(|b| {
+                                    if self.focus_mode {
+                                        b.primary()
+                                    } else {
+                                        b.ghost()
+                                    }
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_focus_mode(cx);
+                                })),
+                        ),
                 ),
         )
-    }
-
-    fn render_command_ribbon(
-        &self,
-        theme: &gpui_kit::component::theme::Theme,
-        palette: &OkurePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active_canvas = match self.active_tab().map(|t| &t.kind) {
-            Some(TabKind::Canvas(cv)) => Some(cv.clone()),
-            _ => None,
-        };
-        let is_running = active_canvas
-            .as_ref()
-            .is_some_and(|cv| cv.read(cx).is_running(cx));
-        let studio_active =
-            !self.focus_mode && self.sidebar_visible && self.inspector_visible && self.drawer_open;
-
-        h_flex()
-            .w_full()
-            .h(px(38.))
-            .flex_none()
-            .px_3()
-            .gap(px(6.))
-            .items_center()
-            .justify_between()
-            .bg(theme.tab_bar)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .gap(px(4.))
-                    .items_center()
-                    .child(
-                        Button::new("rib-new-pipeline")
-                            .xsmall()
-                            .outline()
-                            .icon(IconName::LayoutDashboard)
-                            .label("New Pipeline")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_canvas(
-                                    classical_ml_starter(),
-                                    None,
-                                    PaneTarget::Left,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("rib-new-nb")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::BookOpen)
-                            .label("New Notebook")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.run_palette_command(PaletteCommandId::NewNotebook, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rib-open")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::FileText)
-                            .label("Open File...")
-                            .tooltip("Open File (.csv, .parquet, .ipynb, .ochre, .dit)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_file_dialog(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rib-save")
-                            .xsmall()
-                            .ghost()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_active_tab(cx);
-                            })),
-                    )
-                    .when_some(active_canvas.clone(), |row, cv| {
-                        let cv_run = cv.clone();
-                        let cv_exp = cv.clone();
-                        let cv_kag = cv.clone();
-                        let cv_fit = cv.clone();
-                        let cv_zout = cv.clone();
-                        let cv_zin = cv.clone();
-
-                        let run_btn = Button::new("rib-run")
-                            .xsmall()
-                            .icon(if is_running {
-                                IconName::Square
-                            } else {
-                                IconName::Play
-                            })
-                            .label(if is_running { "Stop" } else { "Run Pipeline" });
-                        let run_btn = if is_running {
-                            run_btn.danger()
-                        } else {
-                            run_btn.primary()
-                        };
-
-                        row.child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
-                            .child(run_btn.on_click(cx.listener(move |_, _, window, cx| {
-                                cv_run.update(cx, |tab, cx| {
-                                    if tab.is_running(cx) {
-                                        tab.trigger_stop(cx);
-                                    } else {
-                                        tab.trigger_run(window, cx);
-                                    }
-                                });
-                            })))
-                            .child(
-                                Button::new("rib-export")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Export .ipynb")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cv_exp
-                                            .update(cx, |tab, cx| tab.trigger_export_notebook(cx));
-                                    })),
-                            )
-                            .child(
-                                Button::new("rib-kaggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Cpu)
-                                    .label("Kaggle")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cv_kag
-                                            .update(cx, |tab, cx| tab.trigger_kaggle_overnight(cx));
-                                    })),
-                            )
-                            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
-                            .child(
-                                Button::new("rib-fit")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Fit")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cv_fit.update(cx, |tab, cx| tab.fit_view(cx));
-                                    })),
-                            )
-                            .child(
-                                Button::new("rib-zout")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("-")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cv_zout.update(cx, |tab, cx| tab.zoom_step(0.85, cx));
-                                    })),
-                            )
-                            .child(Button::new("rib-zin").xsmall().ghost().label("+").on_click(
-                                cx.listener(move |_, _, _, cx| {
-                                    cv_zin.update(cx, |tab, cx| tab.zoom_step(1.18, cx));
-                                }),
-                            ))
-                    }),
-            )
-            .child(
-                h_flex()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .items_center()
-                    .rounded(px(5.))
-                    .bg(palette.surface_card)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .px(px(6.))
-                            .text_size(px(10.5))
-                            .text_color(theme.muted_foreground)
-                            .child("Workspace:"),
-                    )
-                    .child({
-                        let b = Button::new("preset-studio").xsmall().label("Studio");
-                        let b = if studio_active {
-                            b.primary()
-                        } else {
-                            b.ghost()
-                        };
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            this.set_studio_preset(cx);
-                        }))
-                    })
-                    .child({
-                        let b = Button::new("preset-split").xsmall().label("Split");
-                        let b = if self.split_visible {
-                            b.primary()
-                        } else {
-                            b.ghost()
-                        };
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            this.set_split_preset(cx);
-                        }))
-                    })
-                    .child({
-                        let b = Button::new("preset-focus").xsmall().label("Focus");
-                        let b = if self.focus_mode {
-                            b.primary()
-                        } else {
-                            b.ghost()
-                        };
-                        b.on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_focus_mode(cx);
-                        }))
-                    }),
-            )
     }
 
     fn render_workbench(
@@ -3008,7 +2728,7 @@ impl OkureShell {
         ];
 
         v_flex()
-            .w(px(58.))
+            .w(px(44.))
             .flex_none()
             .h_full()
             .py_2()
@@ -3019,81 +2739,54 @@ impl OkureShell {
             .bg(theme.sidebar)
             .children(items.into_iter().map(|(section, icon, label)| {
                 let active = self.sidebar_visible && self.active_sidebar == section;
-                v_flex()
-                    .id(("act", section as usize))
-                    .w(px(50.))
-                    .py(px(6.))
-                    .gap(px(3.))
+                div()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .h_flex()
                     .items_center()
                     .justify_center()
                     .relative()
-                    .rounded(px(5.))
-                    .cursor_pointer()
+                    .rounded(px(6.))
                     .when(active, |el| {
                         el.bg(theme.sidebar_accent).child(
                             div()
                                 .absolute()
-                                .left_0()
-                                .top(px(7.))
-                                .bottom(px(7.))
+                                .left(px(-6.))
+                                .top(px(6.))
+                                .bottom(px(6.))
                                 .w(px(2.5))
                                 .rounded(px(1.5))
                                 .bg(palette.ochre_accent),
                         )
                     })
-                    .hover(|s| s.bg(theme.sidebar_accent.opacity(0.75)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.active_sidebar == section && this.sidebar_visible {
-                            this.sidebar_visible = false;
-                        } else {
-                            this.active_sidebar = section;
-                            this.sidebar_visible = true;
-                        }
-                        this.focus_mode = false;
-                        cx.notify();
-                    }))
-                    .child(Icon::new(icon).size(px(15.)).text_color(if active {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    }))
                     .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(if active {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(label),
+                        Button::new(("act", section as usize))
+                            .small()
+                            .ghost()
+                            .icon(icon)
+                            .tooltip(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.active_sidebar == section && this.sidebar_visible {
+                                    this.sidebar_visible = false;
+                                } else {
+                                    this.active_sidebar = section;
+                                    this.sidebar_visible = true;
+                                }
+                                this.focus_mode = false;
+                                cx.notify();
+                            })),
                     )
             }))
             .child(div().flex_1())
             .child(
-                v_flex()
-                    .id("act-settings")
-                    .w(px(50.))
-                    .py(px(6.))
-                    .gap(px(3.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.sidebar_accent.opacity(0.75)))
+                Button::new("act-settings")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Settings2)
+                    .tooltip("Settings (Ctrl+,)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings_tab(window, cx);
-                    }))
-                    .child(
-                        Icon::new(IconName::Settings2)
-                            .size(px(15.))
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(theme.muted_foreground)
-                            .child("Settings"),
-                    ),
+                    })),
             )
     }
 
@@ -4452,49 +4145,29 @@ impl OkureShell {
                             .gap(px(2.))
                             .items_center()
                             .child(
-                                div()
-                                    .id(("tab-strip-new-nb", pane_ix))
-                                    .w(px(22.))
-                                    .h(px(20.))
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(2.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.accent))
+                                Button::new(("tab-strip-new-nb", pane_ix))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .tooltip("New Notebook (Ctrl+N)")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_palette_command(
                                             PaletteCommandId::NewNotebook,
                                             window,
                                             cx,
                                         );
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::Plus)
-                                            .size(px(12.))
-                                            .text_color(theme.muted_foreground),
-                                    ),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id(("tab-strip-split", pane_ix))
-                                    .w(px(22.))
-                                    .h(px(20.))
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(2.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.accent))
+                                Button::new(("tab-strip-split", pane_ix))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::PanelRight)
+                                    .tooltip("Toggle Split Pane (Ctrl+\\)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.split_visible = !this.split_visible;
                                         cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::PanelRight)
-                                            .size(px(12.))
-                                            .text_color(theme.muted_foreground),
-                                    ),
+                                    })),
                             ),
                     ),
             )

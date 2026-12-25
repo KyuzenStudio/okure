@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, ScrollEvent,
     SharedString, Styled, Subscription, Window, div, point, prelude::FluentBuilder, px,
@@ -247,6 +247,7 @@ impl Render for EditorView {
             .size_full()
             .bg(theme.background)
             .child(
+                // Quiet VS Code-style breadcrumb & contextual action strip
                 h_flex()
                     .w_full()
                     .h(px(26.))
@@ -255,8 +256,8 @@ impl Render for EditorView {
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.tab_bar)
+                    .border_color(theme.border.opacity(0.65))
+                    .bg(theme.background)
                     .child(
                         h_flex()
                             .gap_2()
@@ -264,23 +265,11 @@ impl Render for EditorView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.language_name.to_ascii_lowercase()),
-                            )
-                            .child(
-                                div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
                                     .child(path_label),
                             )
-                            .when(self.dirty, |row| {
-                                row.child(
-                                    div().text_xs().text_color(theme.primary).child("modified"),
-                                )
-                            })
                             .when_some(self.status_hint.clone(), |row, hint| {
                                 row.child(
                                     div()
@@ -294,12 +283,21 @@ impl Render for EditorView {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .px_1()
+                                    .child(self.language_name.to_ascii_lowercase()),
+                            )
                             .when(self.script_language.is_some(), |row| {
                                 row.child(
                                     Button::new("editor-open-notebook")
                                         .xsmall()
                                         .ghost()
-                                        .label("Open # %% Notebook")
+                                        .label("Notebook")
+                                        .tooltip("Open # %% Script as Interactive Notebook")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_as_notebook(cx);
                                         })),
@@ -310,21 +308,25 @@ impl Render for EditorView {
                                     Button::new("editor-reload")
                                         .xsmall()
                                         .ghost()
-                                        .label("Reload")
+                                        .icon(IconName::RotateCw)
+                                        .tooltip("Reload from Disk")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reload_from_disk(window, cx);
                                         })),
                                 )
                             })
-                            .child(
-                                Button::new("editor-save")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save(cx);
-                                    })),
-                            ),
+                            .when(self.dirty, |row| {
+                                row.child(
+                                    Button::new("editor-save")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Save")
+                                        .tooltip("Save File (Ctrl+S)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save(cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(
