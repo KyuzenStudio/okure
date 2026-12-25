@@ -27,7 +27,10 @@ use okure_kernels::{
 };
 use serde_json::Value;
 
-use crate::lsp_client::{LspManager, NotebookVirtualDoc, convert_lsp_diagnostics, lsp_uri_to_path};
+use crate::lsp_client::{
+    LspManager, NotebookVirtualDoc, convert_lsp_diagnostics, lsp_uri_to_path,
+    okure_completion_highlighter,
+};
 use crate::runtime::spawn_tokio_channel;
 use crate::state::KernelEntry;
 use crate::theme::{OkurePalette, ansi_color_to_hsla};
@@ -286,6 +289,8 @@ impl NotebookView {
             lsp_cfg.hover_provider = Some(provider.clone());
             lsp_cfg.definition_provider = Some(provider);
             lsp_cfg.show_document = Some(show_document);
+            lsp_cfg.set_completion_highlighter(okure_completion_highlighter());
+            lsp_cfg.completion_menu.max_width = px(440.);
             state.refresh(cx);
         });
     }

@@ -22,7 +22,7 @@ use okure_core::notebook::ScriptLanguage;
 use crate::ide_tools::is_runnable_script;
 use crate::lsp_client::{
     DiagnosticProblem, LspLanguage, LspManager, convert_lsp_diagnostics, lsp_language_for_path,
-    lsp_uri_to_path,
+    lsp_uri_to_path, okure_completion_highlighter,
 };
 use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
@@ -492,6 +492,8 @@ impl EditorView {
             lsp_cfg.hover_provider = Some(provider.clone());
             lsp_cfg.definition_provider = Some(provider);
             lsp_cfg.show_document = Some(show_document);
+            lsp_cfg.set_completion_highlighter(okure_completion_highlighter());
+            lsp_cfg.completion_menu.max_width = px(440.);
             state.refresh(cx);
         });
 

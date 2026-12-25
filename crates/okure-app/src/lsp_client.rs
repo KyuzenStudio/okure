@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use gpui_kit::base::input::Diagnostic as EditorDiagnostic;
+use gpui_kit::base::input::{
+    CompletionHighlighter, Diagnostic as EditorDiagnostic, highlight_characters, highlight_contains,
+};
 use gpui_kit::component::input::{
     CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt,
 };
@@ -2199,6 +2201,32 @@ fn strip_lsp_snippet_placeholders(raw: &str) -> String {
     out
 }
 
+/// Highlights only the actual matched characters of the active member query inside a
+/// completion label, instead of blindly painting `0..query.len()` bytes (e.g. `nn.b` -> `b`
+/// highlights `B` in `BatchNorm2d` and `b` in `AdamW8bit`, not `Batc` / `Adam`).
+pub fn highlight_completion_match(
+    query: &str,
+    item: &CompletionItem,
+) -> Vec<std::ops::Range<usize>> {
+    let member_query = query
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    if member_query.is_empty() {
+        return Vec::new();
+    }
+    let contiguous = highlight_contains(member_query, item);
+    if !contiguous.is_empty() {
+        return contiguous;
+    }
+    highlight_characters(member_query, item)
+}
+
+/// Returns Okure's shared completion label highlighter for editor and notebook LSP configs.
+pub fn okure_completion_highlighter() -> Rc<CompletionHighlighter> {
+    Rc::new(highlight_completion_match)
+}
+
 /// Ensures every LSP completion item has an explicit `text_edit` scoped to `replace_range`
 /// so `gpui-base` does not fall back to replacing the latched `trigger_start_offset` prefix
 /// (e.g. turning `nn.lin` into `Linear` instead of `nn.Linear`).
@@ -4026,5 +4054,36 @@ mod tests {
             }
             _ => panic!("expected explicit TextEdit preserved"),
         }
+    }
+
+    #[test]
+    fn highlight_completion_match_highlights_actual_member_chars_not_prefix_len() {
+        let item = |label: &str| CompletionItem {
+            label: label.to_string(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            highlight_completion_match("nn.b", &item("BatchNorm2d")),
+            vec![0..1]
+        );
+        assert_eq!(
+            highlight_completion_match("nn.b", &item("AdamW8bit")),
+            vec![6..7]
+        );
+        assert_eq!(
+            highlight_completion_match("nn.b", &item("Embedding")),
+            vec![2..3]
+        );
+        assert_eq!(
+            highlight_completion_match("nn.b", &item("ResidualBlock")),
+            vec![8..9]
+        );
+        assert!(highlight_completion_match("nn.b", &item("Linear")).is_empty());
+        assert!(highlight_completion_match("nn.", &item("BatchNorm2d")).is_empty());
+        assert_eq!(
+            highlight_completion_match("nn.bn", &item("BatchNorm2d")),
+            vec![0..1, 5..6]
+        );
     }
 }
