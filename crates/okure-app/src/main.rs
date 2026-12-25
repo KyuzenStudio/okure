@@ -24,11 +24,11 @@ use crate::shell::{
     DiscoverKernelsAction, ExportCanvasAction, FindReferencesAction, FocusGitAction,
     FocusProblemsAction, FocusSearchAction, FocusSearchReplaceAction, FormatDocumentAction,
     NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction, NewNotebookAction, OkureShell,
-    OpenDirectoryAction, OpenFileAction, OpenSettingsAction, QuitAction, RefreshWorkspaceAction,
-    RenameSymbolAction, RunActiveFileAction, SaveActiveTabAction, ToggleBottomDrawer,
-    ToggleBreakpointAction, ToggleCommandPalette, ToggleInspectorAction, ToggleOutlineAction,
-    ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
-    ZoomInAction, ZoomOutAction, ZoomResetAction,
+    OpenDirectoryAction, OpenFileAction, OpenSettingsAction, OpenWelcomeAction, QuitAction,
+    RefreshWorkspaceAction, RenameSymbolAction, RunActiveFileAction, SaveActiveTabAction,
+    ToggleBottomDrawer, ToggleBreakpointAction, ToggleCommandPalette, ToggleInspectorAction,
+    ToggleOutlineAction, ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction,
+    ToggleThemeAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 
 fn main() {
@@ -68,6 +68,8 @@ fn main() {
                 KeyBinding::new("ctrl-b", ToggleSidebarAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-\\", ToggleSplitPaneAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-i", ToggleInspectorAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-alt-h", OpenWelcomeAction, Some("OkureShell")),
+                KeyBinding::new("cmd-alt-h", OpenWelcomeAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-n", NewNotebookAction, Some("OkureShell")),
                 KeyBinding::new("cmd-n", NewNotebookAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-c", NewCanvasAction, Some("OkureShell")),
@@ -145,6 +147,19 @@ mod tests {
 
         let theme = filter_palette_commands("ochre light", &commands);
         assert!(theme.iter().any(|c| c.id == PaletteCommandId::SwitchTheme));
+
+        let welcome = filter_palette_commands("welcome", &commands);
+        assert!(
+            welcome
+                .iter()
+                .any(|c| c.id == PaletteCommandId::OpenWelcome)
+        );
+
+        let demo = filter_palette_commands("5-second", &commands);
+        assert!(
+            demo.iter()
+                .any(|c| c.id == PaletteCommandId::NewCanvasQuickDemo)
+        );
     }
 
     #[test]

@@ -42,7 +42,8 @@ use crate::theme::{
 use crate::views::{
     CanvasTabEvent, CanvasTabView, DataFrameView, DataFrameViewEvent, EditorView, EditorViewEvent,
     FileTabRoute, ModelHubView, ModelHubViewEvent, NotebookView, NotebookViewEvent, SettingsView,
-    SettingsViewEvent, TabItem, TabKind, route_file_extension,
+    SettingsViewEvent, TabItem, TabKind, WelcomeQuickFile, WelcomeStarterKind, WelcomeView,
+    WelcomeViewEvent, route_file_extension,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -63,7 +64,7 @@ use lsp_types::DiagnosticSeverity;
 use okure_canvas::{
     CanvasGraph, CodegenTarget, NodeCatalog, NodeId, NodePreview, NodeStatus, NodeTemplate,
     WarningSeverity, classical_ml_starter, clustering_starter, qlora_finetune_starter,
-    rl_cartpole_starter,
+    quick_demo_starter, rl_cartpole_starter,
 };
 use okure_compute::{
     Accelerator, BatchJobRecord, BatchJobSpec, ChainResumeSpec, ColabProvider, SshTunnelManager,
@@ -98,6 +99,7 @@ actions!(
         ToggleSidebarAction,
         ToggleInspectorAction,
         ToggleSplitPaneAction,
+        OpenWelcomeAction,
         NewNotebookAction,
         NewCanvasAction,
         NewCanvasQloraAction,
@@ -142,6 +144,7 @@ fn build_app_menus() -> Vec<OwnedMenu> {
             .owned(),
         Menu::new("View")
             .items([
+                MenuItem::action("Welcome Home", OpenWelcomeAction),
                 MenuItem::action("Command Palette...", ToggleCommandPalette),
                 MenuItem::action("Quick Open File...", ToggleQuickOpenAction),
                 MenuItem::action("Search in Workspace", FocusSearchAction),
@@ -261,6 +264,7 @@ pub enum PaneTarget {
 /// Command Palette action descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommandId {
+    OpenWelcome,
     OpenWorkspaceFolder,
     QuickOpenFile,
     SearchWorkspace,
@@ -277,6 +281,7 @@ pub enum PaletteCommandId {
     RunActiveFile,
     ToggleAutoSave,
     NewNotebook,
+    NewCanvasQuickDemo,
     NewCanvasClassicalMl,
     NewCanvasQlora,
     NewCanvasRl,
@@ -303,6 +308,12 @@ pub struct PaletteCommand {
 
 pub fn builtin_palette_commands() -> Vec<PaletteCommand> {
     vec![
+        PaletteCommand {
+            id: PaletteCommandId::OpenWelcome,
+            title: "Open Welcome Home",
+            subtitle: "Show Okure start page with quick workflows, templates, and recent folders",
+            shortcut: "",
+        },
         PaletteCommand {
             id: PaletteCommandId::OpenWorkspaceFolder,
             title: "Open Directory / Switch Workspace",
@@ -398,6 +409,12 @@ pub fn builtin_palette_commands() -> Vec<PaletteCommand> {
             title: "New Polyglot Notebook (.ipynb)",
             subtitle: "Create a fresh Python/R/Julia/Rust notebook tab",
             shortcut: "Ctrl+N",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::NewCanvasQuickDemo,
+            title: "Run 5-Second Visual ML Demo",
+            subtitle: "Open & run a simple 4-node Ridge Regression pipeline natively on ochreml",
+            shortcut: "",
         },
         PaletteCommand {
             id: PaletteCommandId::NewCanvasClassicalMl,
@@ -1357,7 +1374,7 @@ impl OkureShell {
             _subscriptions: subscriptions,
         };
 
-        // Restore session open tabs if available; otherwise open the default Classical ML starter.
+        // Restore session open tabs if available; otherwise show the calm Okure Editorial Launchpad.
         let mut restored_any_tab = false;
         if let Some(sess) = restored_session {
             for path in sess.left_tabs {
@@ -1666,6 +1683,7 @@ impl OkureShell {
             cv.update(cx, |v, _| v.set_workspace_root(new_root.clone()));
         }
         self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+        self.refresh_welcome_tabs(cx);
         self.status_message = format!("Workspace: {}", self.workspace_root.display());
         self.push_log(format!(
             "Switched workspace to {}",
@@ -2730,6 +2748,9 @@ impl OkureShell {
                     cx.notify();
                 });
                 self._subscriptions.push(sub);
+                if self.active_sidebar == SidebarSection::Nodes {
+                    self.active_sidebar = SidebarSection::Files;
+                }
                 self.insert_tab(
                     target,
                     TabItem::new(title, Some(path), TabKind::DataFrame(view)),
@@ -2835,6 +2856,9 @@ impl OkureShell {
                             cx.notify();
                         });
                     self._subscriptions.push(sub);
+                    if self.active_sidebar == SidebarSection::Nodes {
+                        self.active_sidebar = SidebarSection::Files;
+                    }
                     self.insert_tab(
                         target,
                         TabItem::new(title, Some(path), TabKind::Editor(view)),
@@ -2961,6 +2985,9 @@ impl OkureShell {
             cx.notify();
         });
         self._subscriptions.push(sub);
+        if self.active_sidebar == SidebarSection::Nodes {
+            self.active_sidebar = SidebarSection::Files;
+        }
         self.insert_tab(
             target,
             TabItem::new(title, path, TabKind::Notebook(view)),
@@ -2987,6 +3014,136 @@ impl OkureShell {
         .detach();
     }
 
+    fn collect_welcome_quick_files(&self) -> Vec<WelcomeQuickFile> {
+        self.workspace_scan
+            .nodes
+            .iter()
+            .filter(|node| !node.is_dir)
+            .filter_map(|node| {
+                let badge = match node.extension.as_deref() {
+                    Some("ipynb") => "Notebook",
+                    Some("csv" | "tsv" | "parquet") => "Data",
+                    Some("ochre") => "Pipeline",
+                    Some("dit" | "gguf" | "safetensors") => "Model",
+                    _ => return None,
+                };
+                Some(WelcomeQuickFile {
+                    path: node.path.clone(),
+                    label: node.relative_path.clone(),
+                    badge,
+                })
+            })
+            .take(5)
+            .collect()
+    }
+
+    fn refresh_welcome_tabs(&self, cx: &mut Context<Self>) {
+        let recent = self
+            .store
+            .as_ref()
+            .and_then(|s| s.load_workspaces().ok())
+            .unwrap_or_default();
+        let quick_files = self.collect_welcome_quick_files();
+        let root = self.workspace_root.clone();
+        for tab in self.left_tabs.iter().chain(self.right_tabs.iter()) {
+            if let TabKind::Welcome(wv) = &tab.kind {
+                wv.update(cx, |view, cx| {
+                    view.update_workspace_context(
+                        root.clone(),
+                        recent.clone(),
+                        quick_files.clone(),
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    fn open_welcome_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self
+            .left_tabs
+            .iter()
+            .position(|t| matches!(t.kind, TabKind::Welcome(_)))
+        {
+            self.left_active = ix;
+            self.focused_pane = PaneTarget::Left;
+            self.refresh_welcome_tabs(cx);
+            cx.notify();
+            return;
+        }
+        let recent = self
+            .store
+            .as_ref()
+            .and_then(|s| s.load_workspaces().ok())
+            .unwrap_or_default();
+        let quick_files = self.collect_welcome_quick_files();
+        let root = self.workspace_root.clone();
+        let view = cx.new(|_| WelcomeView::new(root, recent, quick_files));
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+            match event {
+                WelcomeViewEvent::RunQuickDemo => {
+                    this.open_quick_demo_and_run(window, cx);
+                }
+                WelcomeViewEvent::OpenStarter(kind) => {
+                    let graph = match kind {
+                        WelcomeStarterKind::QuickDemo => quick_demo_starter(),
+                        WelcomeStarterKind::ClassicalMl => classical_ml_starter(),
+                        WelcomeStarterKind::Clustering => clustering_starter(),
+                        WelcomeStarterKind::Qlora => qlora_finetune_starter(),
+                        WelcomeStarterKind::RlCartPole => rl_cartpole_starter(),
+                    };
+                    let _ = this.open_new_canvas(graph, None, PaneTarget::Left, window, cx);
+                }
+                WelcomeViewEvent::NewNotebook => {
+                    this.run_palette_command(PaletteCommandId::NewNotebook, window, cx);
+                }
+                WelcomeViewEvent::OpenFile => {
+                    this.open_file_dialog(window, cx);
+                }
+                WelcomeViewEvent::OpenFolder => {
+                    this.run_palette_command(PaletteCommandId::OpenWorkspaceFolder, window, cx);
+                }
+                WelcomeViewEvent::OpenModels => {
+                    this.active_sidebar = SidebarSection::Models;
+                    this.sidebar_visible = true;
+                    if let Some(first_model) = this.workspace_scan.model_files.first().cloned() {
+                        this.open_file(first_model, PaneTarget::Left, window, cx);
+                    } else {
+                        this.open_file_dialog(window, cx);
+                    }
+                }
+                WelcomeViewEvent::OpenWorkspace(path) => {
+                    this.active_sidebar = SidebarSection::Files;
+                    this.sidebar_visible = true;
+                    this.switch_workspace(path.clone(), window, cx);
+                }
+                WelcomeViewEvent::OpenWorkspaceFile(path) => {
+                    this.open_file(path.clone(), PaneTarget::Left, window, cx);
+                }
+                WelcomeViewEvent::OpenSettings => {
+                    this.open_settings_tab(window, cx);
+                }
+            }
+            cx.notify();
+        });
+        self._subscriptions.push(sub);
+        self.insert_tab(
+            PaneTarget::Left,
+            TabItem::new("Welcome", None, TabKind::Welcome(view)),
+            cx,
+        );
+    }
+
+    fn open_quick_demo_and_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let canvas_tab =
+            self.open_new_canvas(quick_demo_starter(), None, PaneTarget::Left, window, cx);
+        canvas_tab.update(cx, |tab, cx| {
+            tab.trigger_run(window, cx);
+        });
+        self.status_message = "Running 5-second quick demo natively on ochreml...".to_string();
+        cx.notify();
+    }
+
     fn open_new_canvas(
         &mut self,
         graph: CanvasGraph,
@@ -2994,7 +3151,7 @@ impl OkureShell {
         target: PaneTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Entity<CanvasTabView> {
         let title = path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -3121,7 +3278,15 @@ impl OkureShell {
             cx.notify();
         });
         self._subscriptions.push(sub);
-        self.insert_tab(target, TabItem::new(title, path, TabKind::Canvas(view)), cx);
+        self.active_sidebar = SidebarSection::Nodes;
+        self.sidebar_visible = true;
+        self.inspector_visible = true;
+        self.insert_tab(
+            target,
+            TabItem::new(title, path, TabKind::Canvas(view.clone())),
+            cx,
+        );
+        view
     }
 
     fn open_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3426,6 +3591,7 @@ impl OkureShell {
     fn set_entity_dirty(&mut self, entity_id: gpui_kit::EntityId, dirty: bool) {
         for tab in self.left_tabs.iter_mut().chain(self.right_tabs.iter_mut()) {
             let matches = match &tab.kind {
+                TabKind::Welcome(e) => e.entity_id() == entity_id,
                 TabKind::Notebook(e) => e.entity_id() == entity_id,
                 TabKind::Editor(e) => e.entity_id() == entity_id,
                 TabKind::Canvas(e) => e.entity_id() == entity_id,
@@ -3933,6 +4099,9 @@ impl OkureShell {
         cx: &mut Context<Self>,
     ) {
         match id {
+            PaletteCommandId::OpenWelcome => {
+                self.open_welcome_tab(window, cx);
+            }
             PaletteCommandId::OpenWorkspaceFolder => {
                 self.active_sidebar = SidebarSection::Files;
                 self.sidebar_visible = true;
@@ -4008,14 +4177,30 @@ impl OkureShell {
                     cx,
                 );
             }
+            PaletteCommandId::NewCanvasQuickDemo => {
+                self.open_quick_demo_and_run(window, cx);
+            }
             PaletteCommandId::NewCanvasClassicalMl => {
-                self.open_new_canvas(classical_ml_starter(), None, PaneTarget::Left, window, cx);
+                let _ = self.open_new_canvas(
+                    classical_ml_starter(),
+                    None,
+                    PaneTarget::Left,
+                    window,
+                    cx,
+                );
             }
             PaletteCommandId::NewCanvasQlora => {
-                self.open_new_canvas(qlora_finetune_starter(), None, PaneTarget::Left, window, cx);
+                let _ = self.open_new_canvas(
+                    qlora_finetune_starter(),
+                    None,
+                    PaneTarget::Left,
+                    window,
+                    cx,
+                );
             }
             PaletteCommandId::NewCanvasRl => {
-                self.open_new_canvas(rl_cartpole_starter(), None, PaneTarget::Left, window, cx);
+                let _ =
+                    self.open_new_canvas(rl_cartpole_starter(), None, PaneTarget::Left, window, cx);
             }
             PaletteCommandId::SwitchTheme => {
                 self.toggle_theme(cx);
@@ -5220,6 +5405,9 @@ impl Render for OkureShell {
                 this.split_visible = !this.split_visible;
                 this.persist_session();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenWelcomeAction, window, cx| {
+                this.open_welcome_tab(window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewNotebookAction, window, cx| {
                 this.run_palette_command(PaletteCommandId::NewNotebook, window, cx);
@@ -8024,68 +8212,87 @@ impl OkureShell {
             .child(
                 v_flex()
                     .w_full()
+                    .px_2()
                     .py_1()
+                    .gap(px(2.))
                     .border_b_1()
                     .border_color(theme.sidebar_border)
-                    .child(
-                        Button::new("tpl-classical")
-                            .xsmall()
-                            .ghost()
-                            .label("Classical ML (Ridge)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_canvas(
-                                    classical_ml_starter(),
-                                    None,
-                                    PaneTarget::Left,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("tpl-clustering")
-                            .xsmall()
-                            .ghost()
-                            .label("Clustering (KMeans)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_canvas(
-                                    clustering_starter(),
-                                    None,
-                                    PaneTarget::Left,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("tpl-qlora")
-                            .xsmall()
-                            .ghost()
-                            .label("QLoRA Fine-Tune")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_canvas(
-                                    qlora_finetune_starter(),
-                                    None,
-                                    PaneTarget::Left,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("tpl-rl")
-                            .xsmall()
-                            .ghost()
-                            .label("RL CartPole PPO")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_canvas(
-                                    rl_cartpole_starter(),
-                                    None,
-                                    PaneTarget::Left,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                    .children(
+                        [
+                            (
+                                "tpl-quick-demo",
+                                "Quick Demo (4 Nodes)",
+                                "Sample data -> Ridge -> score",
+                                WelcomeStarterKind::QuickDemo,
+                            ),
+                            (
+                                "tpl-classical",
+                                "Classical ML (Ridge)",
+                                "Full tabular regression + .dit save",
+                                WelcomeStarterKind::ClassicalMl,
+                            ),
+                            (
+                                "tpl-clustering",
+                                "Clustering (KMeans)",
+                                "Group unlabeled rows into clusters",
+                                WelcomeStarterKind::Clustering,
+                            ),
+                            (
+                                "tpl-qlora",
+                                "QLoRA Fine-Tune",
+                                "NF4 LLM adapter fine-tuning",
+                                WelcomeStarterKind::Qlora,
+                            ),
+                            (
+                                "tpl-rl",
+                                "RL CartPole PPO",
+                                "Train RL agent + reward curve",
+                                WelcomeStarterKind::RlCartPole,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(id, title, subtitle, kind)| {
+                            v_flex()
+                                .id(id)
+                                .w_full()
+                                .px_2()
+                                .py(px(5.))
+                                .gap(px(1.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.sidebar_accent))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let graph = match kind {
+                                        WelcomeStarterKind::QuickDemo => quick_demo_starter(),
+                                        WelcomeStarterKind::ClassicalMl => classical_ml_starter(),
+                                        WelcomeStarterKind::Clustering => clustering_starter(),
+                                        WelcomeStarterKind::Qlora => qlora_finetune_starter(),
+                                        WelcomeStarterKind::RlCartPole => rl_cartpole_starter(),
+                                    };
+                                    let _ = this.open_new_canvas(
+                                        graph,
+                                        None,
+                                        PaneTarget::Left,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                        }),
                     ),
             )
             .child(
@@ -8298,6 +8505,7 @@ impl OkureShell {
                             .children(tabs.iter().enumerate().map(|(idx, tab)| {
                                 let is_active = idx == active_idx;
                                 let tab_icon = match &tab.kind {
+                                    TabKind::Welcome(_) => IconName::Globe,
                                     TabKind::Notebook(_) => IconName::BookOpen,
                                     TabKind::Editor(_) => IconName::FileText,
                                     TabKind::Canvas(_) => IconName::LayoutDashboard,
@@ -8470,6 +8678,7 @@ impl OkureShell {
                         .child(self.render_editorial_launchpad(pane_ix, theme, palette, cx));
                 };
                 match &tab.kind {
+                    TabKind::Welcome(e) => area.child(e.clone()),
                     TabKind::Notebook(e) => area.child(e.clone()),
                     TabKind::Editor(e) => area.child(e.clone()),
                     TabKind::Canvas(e) => area.child(e.clone()),
@@ -8739,6 +8948,16 @@ impl OkureShell {
                 Some(TabKind::Canvas(cv_tab)) => {
                     let canvas_base_dir = cv_tab.read(cx).base_dir();
                     let canvas = cv_tab.read(cx).canvas().read(cx);
+                    let (graph_name, graph_desc, node_count, edge_count) =
+                        canvas.with_graph(|g| {
+                            (
+                                g.name.clone(),
+                                g.description.clone(),
+                                g.nodes.len(),
+                                g.edges.len(),
+                            )
+                        });
+                    let is_running = canvas.is_running();
                     let preflight = canvas.preflight().clone();
                     let selected_id = canvas.selected_node();
                     let selected_node =
@@ -8749,17 +8968,19 @@ impl OkureShell {
                         .unwrap_or(NodeStatus::Idle);
                     let node_msg = selected_id.and_then(|id| canvas.node_message(id));
                     let editing_key = self.inspector_param_key.read(cx).value().trim().to_string();
+                    let active_cv_for_run = cv_tab.clone();
+                    let active_cv_for_exp = cv_tab.clone();
                     let active_cv_for_reset = cv_tab.clone();
                     let active_cv_for_del = cv_tab.clone();
 
                     let preflight_block = v_flex()
                         .w_full()
                         .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .h(px(28.))
                                 .px_3()
-                                .items_center()
+                                .py(px(6.))
+                                .gap(px(1.))
                                 .border_b_1()
                                 .border_color(theme.sidebar_border)
                                 .child(
@@ -8767,7 +8988,13 @@ impl OkureShell {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.muted_foreground)
-                                        .child("PRE-FLIGHT SUMMARY"),
+                                        .child("PRE-FLIGHT ESTIMATES"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child("Estimated RAM, VRAM & parameters before running"),
                                 ),
                         )
                         .child(
@@ -8882,28 +9109,126 @@ impl OkureShell {
 
                     panel
                         .when(selected_node.is_none(), |p| {
+                            let cv_run = active_cv_for_run.clone();
+                            let cv_exp = active_cv_for_exp.clone();
+                            let desc_text = if !graph_desc.trim().is_empty() {
+                                graph_desc.clone()
+                            } else {
+                                "Visual ML pipeline executed natively on pure-Rust ochreml."
+                                    .to_string()
+                            };
                             p.child(
                                 v_flex()
                                     .w_full()
                                     .px_3()
                                     .py_3()
-                                    .gap_1()
+                                    .gap_2()
                                     .border_b_1()
                                     .border_color(theme.sidebar_border)
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child("PIPELINE OVERVIEW"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child("PROPERTIES"),
+                                            .child(graph_name.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
+                                            .child(desc_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "{node_count} nodes · {edge_count} connections"
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .pt_1()
+                                            .gap_2()
                                             .child(
-                                                "Select any node on the canvas to configure parameters, choose CSV/Parquet files, or open exported .dit artifacts.",
+                                                Button::new("insp-run-pipeline")
+                                                    .xsmall()
+                                                    .primary()
+                                                    .icon(if is_running {
+                                                        IconName::Square
+                                                    } else {
+                                                        IconName::Play
+                                                    })
+                                                    .label(if is_running {
+                                                        "Stop"
+                                                    } else {
+                                                        "Run Pipeline"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |_, _, window, cx| {
+                                                            cv_run.update(cx, |tab, cx| {
+                                                                if tab.is_running(cx) {
+                                                                    tab.trigger_stop(cx);
+                                                                } else {
+                                                                    tab.trigger_run(window, cx);
+                                                                }
+                                                            });
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("insp-export-pipeline")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .icon(IconName::BookOpen)
+                                                    .label("Export .ipynb")
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cv_exp.update(cx, |tab, cx| {
+                                                            tab.trigger_export_notebook(cx);
+                                                        });
+                                                    })),
                                             ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap(px(4.))
+                                    .border_b_1()
+                                    .border_color(theme.sidebar_border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child("HOW TO EDIT"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("• Click any node to edit params or pick a CSV/Parquet file."),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("• Drag from a right dot to a left dot to connect nodes."),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("• Right-click empty canvas or use the Nodes sidebar to add nodes."),
                                     ),
                             )
                         })
