@@ -218,6 +218,7 @@ impl EditorView {
         let editor_state = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(language_name)
+                .soft_wrap(false)
                 .gutter_decorations_width(px(4.))
                 .default_value(content)
         });
@@ -640,7 +641,7 @@ impl EditorView {
         };
 
         self.smooth_scroll.push_delta(dx, dy, Instant::now());
-        self.schedule_smooth_scroll(window, cx);
+        self.tick_smooth_scroll(window, cx);
         cx.stop_propagation();
     }
 

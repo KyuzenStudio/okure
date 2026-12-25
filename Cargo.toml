@@ -91,6 +91,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Keep workspace crates fast to rebuild with line-level backtraces while compiling dependencies
 # at opt-level 2 without multi-gigabyte DWARF debuginfo so dev builds link fast and run at 120 FPS.
 [profile.dev]
+opt-level = 1
 debug = "line-tables-only"
 
 [profile.dev.package."*"]

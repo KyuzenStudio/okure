@@ -7,11 +7,11 @@ use gpui_kit::{
 };
 
 /// Exponential decay time constant (seconds) for smooth mouse-wheel scrolling.
-/// ~65 ms feels crisp and responsive while eliminating discrete wheel jumps.
-const SMOOTH_TAU_SECS: f64 = 0.065;
+/// ~32 ms feels crisp and responsive while eliminating discrete wheel jumps.
+const SMOOTH_TAU_SECS: f64 = 0.032;
 
 /// Snap threshold (pixels) below which the remaining scroll finishes immediately.
-const STOP_EPSILON_PX: f64 = 0.35;
+const STOP_EPSILON_PX: f64 = 1.0;
 
 /// Clamped frame delta bounds (seconds) so tab switches never cause huge jumps.
 const MIN_DT_SECS: f64 = 0.001;
@@ -77,7 +77,16 @@ impl SmoothScrollAnimator {
         });
         self.last_tick = Some(now);
 
-        let alpha = 1.0 - (-dt / SMOOTH_TAU_SECS).exp();
+        let alpha = if dt >= 0.04 {
+            1.0
+        } else {
+            let base = 1.0 - (-dt / SMOOTH_TAU_SECS).exp();
+            if dt > 0.025 {
+                (base * 2.0).min(1.0)
+            } else {
+                base
+            }
+        };
         let step_x = advance_axis(&mut self.remaining_x, alpha);
         let step_y = advance_axis(&mut self.remaining_y, alpha);
 

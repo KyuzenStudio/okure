@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, ShowDocumentHandler};
+use gpui_kit::component::input::{
+    Editor, EditorState, Escape, InputEvent, RopeExt, ShowDocumentHandler,
+};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
@@ -95,6 +97,8 @@ pub struct NotebookView {
     active_run_started: Option<Instant>,
     dirty: bool,
     status_message: Option<String>,
+    copied_cell: Option<(CellKind, String)>,
+    pending_chord: Option<(char, Instant)>,
     scroll_handle: ScrollHandle,
     smooth_scroll: SmoothScrollAnimator,
     lsp_manager: Option<Arc<LspManager>>,
@@ -168,6 +172,8 @@ impl NotebookView {
             active_run_started: None,
             dirty: false,
             status_message: None,
+            copied_cell: None,
+            pending_chord: None,
             scroll_handle: ScrollHandle::new(),
             smooth_scroll: SmoothScrollAnimator::new(),
             lsp_manager: None,
@@ -698,6 +704,160 @@ impl NotebookView {
         }
     }
 
+    fn enter_edit_mode(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.cells.get_mut(idx) else {
+            return;
+        };
+        self.selected_cell = idx;
+        self.pending_chord = None;
+        if cell.kind == CellKind::Markdown {
+            cell.markdown_editing = true;
+        }
+        let fh = cell.editor.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    fn enter_command_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_chord = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn run_cell_in_place(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.cells.len() {
+            return;
+        }
+        match self.cells[idx].kind {
+            CellKind::Code => {
+                if !self.exec_queue.contains(&idx) && self.active_cell_idx != Some(idx) {
+                    self.cells[idx].queued = true;
+                    self.exec_queue.push_back(idx);
+                }
+                self.pump_execution_queue(window, cx);
+            }
+            CellKind::Markdown => {
+                self.cells[idx].markdown_editing = false;
+                self.focus_handle.focus(window, cx);
+            }
+            CellKind::Raw => {}
+        }
+        cx.notify();
+    }
+
+    fn run_cell_and_insert_below(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.cells.len() {
+            return;
+        }
+        match self.cells[idx].kind {
+            CellKind::Code => {
+                if !self.exec_queue.contains(&idx) && self.active_cell_idx != Some(idx) {
+                    self.cells[idx].queued = true;
+                    self.exec_queue.push_back(idx);
+                }
+                self.pump_execution_queue(window, cx);
+            }
+            CellKind::Markdown => {
+                self.cells[idx].markdown_editing = false;
+            }
+            CellKind::Raw => {}
+        }
+        self.insert_cell_at(idx + 1, CellKind::Code, window, cx);
+    }
+
+    fn set_cell_kind(
+        &mut self,
+        idx: usize,
+        kind: CellKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.cells.len() || self.cells[idx].kind == kind {
+            return;
+        }
+        let id = self.cells[idx].id.clone();
+        let source = self.cells[idx].editor.read(cx).value().to_string();
+        let metadata = self.cells[idx].metadata.clone();
+        let mut cell = Cell {
+            id,
+            kind,
+            source,
+            execution_count: None,
+            outputs: Vec::new(),
+            metadata,
+        };
+        if kind == CellKind::Markdown {
+            cell.execution_count = None;
+        }
+        let mut entry = Self::build_cell_entry(cell, self.script_language, window, cx);
+        entry.markdown_editing = false;
+        if kind == CellKind::Code {
+            self.attach_lsp_to_cell_editor(&entry.editor, entry.id.clone(), cx);
+        }
+        self.cells[idx] = entry;
+        self.sync_virtual_lsp_doc(cx);
+        self.dirty = true;
+        self.status_message = Some(match kind {
+            CellKind::Markdown => "Converted to Markdown".to_string(),
+            CellKind::Code => "Converted to Code".to_string(),
+            CellKind::Raw => "Converted to Raw".to_string(),
+        });
+        self.focus_handle.focus(window, cx);
+        cx.emit(NotebookViewEvent::DirtyChanged(true));
+        cx.notify();
+    }
+
+    fn copy_selected_cell(&mut self, cx: &mut Context<Self>) {
+        if let Some(cell) = self.cells.get(self.selected_cell) {
+            self.copied_cell = Some((cell.kind, cell.editor.read(cx).value().to_string()));
+            self.status_message = Some("Copied cell".to_string());
+            cx.notify();
+        }
+    }
+
+    fn cut_selected_cell(&mut self, cx: &mut Context<Self>) {
+        if let Some(cell) = self.cells.get(self.selected_cell) {
+            self.copied_cell = Some((cell.kind, cell.editor.read(cx).value().to_string()));
+            if self.cells.len() > 1 {
+                self.delete_cell(self.selected_cell, cx);
+            }
+            self.status_message = Some("Cut cell".to_string());
+            cx.notify();
+        }
+    }
+
+    fn paste_cell_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, source)) = self.copied_cell.clone() else {
+            return;
+        };
+        let insert_idx = (self.selected_cell + 1).min(self.cells.len());
+        let cell = match kind {
+            CellKind::Code => Cell::code(source),
+            CellKind::Markdown => Cell::markdown(source),
+            CellKind::Raw => Cell::raw(source),
+        };
+        let mut entry = Self::build_cell_entry(cell, self.script_language, window, cx);
+        entry.markdown_editing = false;
+        if kind == CellKind::Code {
+            self.attach_lsp_to_cell_editor(&entry.editor, entry.id.clone(), cx);
+        }
+        self.cells.insert(insert_idx, entry);
+        self.selected_cell = insert_idx;
+        if kind == CellKind::Code {
+            self.sync_virtual_lsp_doc(cx);
+        }
+        self.dirty = true;
+        self.status_message = Some("Pasted cell".to_string());
+        self.focus_handle.focus(window, cx);
+        cx.emit(NotebookViewEvent::DirtyChanged(true));
+        cx.notify();
+    }
+
     fn run_cell_and_advance(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.cells.len() {
             return;
@@ -747,29 +907,135 @@ impl NotebookView {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+        let focused_idx = self.focused_editor_cell_idx(window, cx);
+        let active_idx = focused_idx.unwrap_or(self.selected_cell);
 
+        // Shortcuts available in both Edit and Command modes.
         if key == "enter" && mods.shift && !mods.control && !mods.platform && !mods.alt {
-            let idx = self
-                .focused_editor_cell_idx(window, cx)
-                .unwrap_or(self.selected_cell);
+            self.pending_chord = None;
             cx.stop_propagation();
-            self.run_cell_and_advance(idx, window, cx);
+            self.run_cell_and_advance(active_idx, window, cx);
+            return;
+        }
+        if key == "enter" && (mods.control || mods.platform) && !mods.shift && !mods.alt {
+            self.pending_chord = None;
+            cx.stop_propagation();
+            self.run_cell_in_place(active_idx, window, cx);
+            return;
+        }
+        if key == "enter" && mods.alt && !mods.control && !mods.platform && !mods.shift {
+            self.pending_chord = None;
+            cx.stop_propagation();
+            self.run_cell_and_insert_below(active_idx, window, cx);
+            return;
+        }
+        if key == "up" && mods.alt && !mods.control && !mods.platform && !mods.shift {
+            self.pending_chord = None;
+            cx.stop_propagation();
+            self.move_cell(active_idx, -1, cx);
+            return;
+        }
+        if key == "down" && mods.alt && !mods.control && !mods.platform && !mods.shift {
+            self.pending_chord = None;
+            cx.stop_propagation();
+            self.move_cell(active_idx, 1, cx);
             return;
         }
 
-        if key == "enter"
-            && !mods.shift
-            && !mods.control
-            && !mods.platform
-            && !mods.alt
-            && self.focused_editor_cell_idx(window, cx).is_none()
-            && self
-                .cells
-                .get(self.selected_cell)
-                .is_some_and(|c| c.kind == CellKind::Markdown && !c.markdown_editing)
-        {
-            cx.stop_propagation();
-            self.enter_markdown_edit(self.selected_cell, window, cx);
+        // Command-mode-only Jupyter / VS Code notebook shortcuts.
+        if focused_idx.is_some() || mods.control || mods.platform || mods.alt {
+            return;
+        }
+
+        let now = Instant::now();
+        match key {
+            "enter" if !mods.shift => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.enter_edit_mode(self.selected_cell, window, cx);
+            }
+            "up" | "k" => {
+                self.pending_chord = None;
+                self.selected_cell = self.selected_cell.saturating_sub(1);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "down" | "j" => {
+                self.pending_chord = None;
+                self.selected_cell =
+                    (self.selected_cell + 1).min(self.cells.len().saturating_sub(1));
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "a" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.insert_cell_at(self.selected_cell, CellKind::Code, window, cx);
+                self.focus_handle.focus(window, cx);
+            }
+            "b" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.insert_cell_at(self.selected_cell + 1, CellKind::Code, window, cx);
+                self.focus_handle.focus(window, cx);
+            }
+            "m" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.set_cell_kind(self.selected_cell, CellKind::Markdown, window, cx);
+            }
+            "y" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.set_cell_kind(self.selected_cell, CellKind::Code, window, cx);
+            }
+            "d" => {
+                cx.stop_propagation();
+                if check_double_tap_chord(&mut self.pending_chord, 'd', now) {
+                    self.delete_cell(self.selected_cell, cx);
+                } else {
+                    self.status_message = Some("Press D again to delete cell".to_string());
+                    cx.notify();
+                }
+            }
+            "c" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.copy_selected_cell(cx);
+            }
+            "x" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.cut_selected_cell(cx);
+            }
+            "v" => {
+                self.pending_chord = None;
+                cx.stop_propagation();
+                self.paste_cell_below(window, cx);
+            }
+            "i" => {
+                cx.stop_propagation();
+                if check_double_tap_chord(&mut self.pending_chord, 'i', now) {
+                    self.interrupt_kernel(cx);
+                } else {
+                    self.status_message = Some("Press I again to interrupt kernel".to_string());
+                    cx.notify();
+                }
+            }
+            "0" => {
+                cx.stop_propagation();
+                if check_double_tap_chord(&mut self.pending_chord, '0', now) {
+                    self.restart_kernel(cx);
+                } else {
+                    self.status_message = Some("Press 0 again to restart kernel".to_string());
+                    cx.notify();
+                }
+            }
+            _ => {
+                if self.pending_chord.take().is_some() {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -1133,9 +1399,10 @@ impl NotebookView {
 }
 
 impl Render for NotebookView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let palette = OkurePalette::from_theme(&theme);
+        let is_edit_mode = self.focused_editor_cell_idx(window, cx).is_some();
 
         let kernel_active = self
             .selected_kernel_idx
@@ -1186,6 +1453,11 @@ impl Render for NotebookView {
             .id("notebook-view-root")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.focused_editor_cell_idx(window, cx).is_some() {
+                    this.enter_command_mode(window, cx);
+                }
+            }))
             .size_full()
             .bg(theme.background)
             .child(
@@ -1210,7 +1482,7 @@ impl Render for NotebookView {
                                     .ghost()
                                     .icon(IconName::Plus)
                                     .label("Code")
-                                    .tooltip("Insert Code Cell Below")
+                                    .tooltip("Insert Code Cell Below (B)")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_cell(CellKind::Code, window, cx);
                                     })),
@@ -1264,7 +1536,7 @@ impl Render for NotebookView {
                                         .small()
                                         .ghost()
                                         .icon(IconName::Square)
-                                        .tooltip("Interrupt Kernel")
+                                        .tooltip("Interrupt Kernel (I, I)")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.interrupt_kernel(cx);
                                         })),
@@ -1275,7 +1547,7 @@ impl Render for NotebookView {
                                     .small()
                                     .ghost()
                                     .icon(IconName::RotateCw)
-                                    .tooltip("Restart Kernel")
+                                    .tooltip("Restart Kernel (0, 0)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.restart_kernel(cx);
                                     })),
@@ -1296,6 +1568,25 @@ impl Render for NotebookView {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(if is_edit_mode {
+                                        palette.ochre_soft_bg
+                                    } else {
+                                        theme.secondary
+                                    })
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(10.))
+                                    .text_color(if is_edit_mode {
+                                        palette.ochre_accent
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(if is_edit_mode { "EDIT" } else { "CMD" }),
+                            )
                             .when_some(self.status_message.clone(), |row, msg| {
                                 row.child(
                                     div()
@@ -1484,7 +1775,7 @@ impl NotebookView {
         }
 
         self.smooth_scroll.push_delta(0.0, dy, Instant::now());
-        self.schedule_notebook_smooth_scroll(window, cx);
+        self.tick_notebook_smooth_scroll(window, cx);
         cx.stop_propagation();
     }
 
@@ -1608,7 +1899,7 @@ impl NotebookView {
                             .small()
                             .ghost()
                             .icon(IconName::ChevronUp)
-                            .tooltip("Move Cell Up")
+                            .tooltip("Move Cell Up (Alt+Up)")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.move_cell(idx, -1, cx);
                             })),
@@ -1620,7 +1911,7 @@ impl NotebookView {
                             .small()
                             .ghost()
                             .icon(IconName::ChevronDown)
-                            .tooltip("Move Cell Down")
+                            .tooltip("Move Cell Down (Alt+Down)")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.move_cell(idx, 1, cx);
                             })),
@@ -1644,7 +1935,7 @@ impl NotebookView {
                             .small()
                             .ghost()
                             .icon(IconName::Delete)
-                            .tooltip("Delete Cell")
+                            .tooltip("Delete Cell (D, D)")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.delete_cell(idx, cx);
                             })),
@@ -1789,9 +2080,9 @@ impl NotebookView {
                                                                 IconName::Play
                                                             })
                                                             .tooltip(if cell.running {
-                                                                "Interrupt Kernel"
+                                                                "Interrupt Kernel (I, I)"
                                                             } else {
-                                                                "Run Cell (Shift+Enter)"
+                                                                "Run Cell (Ctrl+Enter / Shift+Enter)"
                                                             })
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -2009,8 +2300,21 @@ impl NotebookView {
     }
 }
 
+fn check_double_tap_chord(pending: &mut Option<(char, Instant)>, key: char, now: Instant) -> bool {
+    const CHORD_WINDOW: Duration = Duration::from_millis(600);
+    if let Some((prev, at)) = *pending
+        && prev == key
+        && now.saturating_duration_since(at) <= CHORD_WINDOW
+    {
+        *pending = None;
+        return true;
+    }
+    *pending = Some((key, now));
+    false
+}
+
 fn compute_cell_editor_height(state: &EditorState) -> f32 {
-    let raw_lines = state.value().split('\n').count();
+    let raw_lines = state.text().lines_len();
     let display_rows = state.display_map().display_row_count();
     let line_h = state
         .line_height()
@@ -2431,5 +2735,45 @@ mod tests {
         assert_eq!(lines[3].len(), 1);
         assert_eq!(lines[3][0].text, "line 3");
         assert_eq!(lines[3][0].style, plain);
+    }
+
+    #[test]
+    fn double_tap_chord_triggers_within_window_and_resets_on_timeout_or_other_key() {
+        let mut pending = None;
+        let t0 = Instant::now();
+
+        assert!(!check_double_tap_chord(&mut pending, 'd', t0));
+        assert!(check_double_tap_chord(
+            &mut pending,
+            'd',
+            t0 + Duration::from_millis(250)
+        ));
+        assert!(pending.is_none());
+
+        // Timeout > 600ms requires a fresh double tap
+        assert!(!check_double_tap_chord(&mut pending, 'i', t0));
+        assert!(!check_double_tap_chord(
+            &mut pending,
+            'i',
+            t0 + Duration::from_millis(800)
+        ));
+        assert!(check_double_tap_chord(
+            &mut pending,
+            'i',
+            t0 + Duration::from_millis(1000)
+        ));
+
+        // Different key resets the chord
+        assert!(!check_double_tap_chord(&mut pending, '0', t0));
+        assert!(!check_double_tap_chord(
+            &mut pending,
+            'd',
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(check_double_tap_chord(
+            &mut pending,
+            'd',
+            t0 + Duration::from_millis(200)
+        ));
     }
 }

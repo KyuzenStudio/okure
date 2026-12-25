@@ -1848,13 +1848,19 @@ impl HoverProvider for OkureLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
-        let text_str = text.to_string();
-        let fallback_path = self.path.clone();
-        let fallback_text = text_str.clone();
-        let Some(uri) = path_to_lsp_uri(&self.path) else {
-            return Task::ready(Ok(builtin_hover(&fallback_path, &fallback_text, offset)));
+        let Some((_, _, word_range)) = strict_word_on_rope(text, offset) else {
+            return Task::ready(Ok(None));
         };
-        self.manager.did_change(&self.path, text_str);
+        let fallback_path = self.path.clone();
+        let fallback_rope = text.clone();
+        let Some(uri) = path_to_lsp_uri(&self.path) else {
+            let fallback_text = fallback_rope.to_string();
+            let hover = builtin_hover(&fallback_path, &fallback_text, offset).map(|mut h| {
+                tighten_hover_range(&mut h, word_range);
+                h
+            });
+            return Task::ready(Ok(hover));
+        };
         let params = HoverParams {
             text_document_position_params: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -1863,13 +1869,23 @@ impl HoverProvider for OkureLspProvider {
             work_done_progress_params: Default::default(),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
-            return Task::ready(Ok(builtin_hover(&fallback_path, &fallback_text, offset)));
+            let fallback_text = fallback_rope.to_string();
+            let hover = builtin_hover(&fallback_path, &fallback_text, offset).map(|mut h| {
+                tighten_hover_range(&mut h, word_range);
+                h
+            });
+            return Task::ready(Ok(hover));
         };
         let Some(rx) = self
             .manager
             .request_channel(&self.path, "textDocument/hover", params_value)
         else {
-            return Task::ready(Ok(builtin_hover(&fallback_path, &fallback_text, offset)));
+            let fallback_text = fallback_rope.to_string();
+            let hover = builtin_hover(&fallback_path, &fallback_text, offset).map(|mut h| {
+                tighten_hover_range(&mut h, word_range);
+                h
+            });
+            return Task::ready(Ok(hover));
         };
 
         cx.background_spawn(async move {
@@ -1877,7 +1893,16 @@ impl HoverProvider for OkureLspProvider {
                 Ok(Ok(value)) if !value.is_null() => serde_json::from_value::<Hover>(value).ok(),
                 _ => None,
             };
-            Ok(server_hover.or_else(|| builtin_hover(&fallback_path, &fallback_text, offset)))
+            let hover = server_hover
+                .or_else(|| {
+                    let fallback_text = fallback_rope.to_string();
+                    builtin_hover(&fallback_path, &fallback_text, offset)
+                })
+                .map(|mut h| {
+                    tighten_hover_range(&mut h, word_range);
+                    h
+                });
+            Ok(hover)
         })
     }
 }
@@ -1890,17 +1915,19 @@ impl DefinitionProvider for OkureLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
-        let text_str = text.to_string();
+        if strict_word_on_rope(text, offset).is_none() {
+            return Task::ready(Ok(Vec::new()));
+        }
         let fallback_path = self.path.clone();
-        let fallback_text = text_str.clone();
+        let fallback_rope = text.clone();
         let Some(uri) = path_to_lsp_uri(&self.path) else {
+            let fallback_text = fallback_rope.to_string();
             return Task::ready(Ok(builtin_definitions(
                 &fallback_path,
                 &fallback_text,
                 offset,
             )));
         };
-        self.manager.did_change(&self.path, text_str);
         let params = GotoDefinitionParams {
             text_document_position_params: TextDocumentPositionParams {
                 text_document: TextDocumentIdentifier { uri },
@@ -1910,6 +1937,7 @@ impl DefinitionProvider for OkureLspProvider {
             partial_result_params: Default::default(),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
+            let fallback_text = fallback_rope.to_string();
             return Task::ready(Ok(builtin_definitions(
                 &fallback_path,
                 &fallback_text,
@@ -1920,6 +1948,7 @@ impl DefinitionProvider for OkureLspProvider {
             self.manager
                 .request_channel(&self.path, "textDocument/definition", params_value)
         else {
+            let fallback_text = fallback_rope.to_string();
             return Task::ready(Ok(builtin_definitions(
                 &fallback_path,
                 &fallback_text,
@@ -1939,6 +1968,7 @@ impl DefinitionProvider for OkureLspProvider {
             if !links.is_empty() {
                 return Ok(links);
             }
+            let fallback_text = fallback_rope.to_string();
             Ok(builtin_definitions(&fallback_path, &fallback_text, offset))
         })
     }
@@ -2266,17 +2296,20 @@ impl HoverProvider for NotebookCellLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
+        let Some((_, _, local_word_range)) = strict_word_on_rope(text, offset) else {
+            return Task::ready(Ok(None));
+        };
         let Some((virtual_path, full_source, virtual_pos, virtual_offset, cell_start_line)) =
             self.sync_and_snapshot(text, offset)
         else {
             return Task::ready(Ok(None));
         };
         let Some(uri) = path_to_lsp_uri(&virtual_path) else {
-            return Task::ready(Ok(builtin_hover(
-                &virtual_path,
-                &full_source,
-                virtual_offset,
-            )));
+            let hover = builtin_hover(&virtual_path, &full_source, virtual_offset).map(|mut h| {
+                tighten_hover_range(&mut h, local_word_range);
+                h
+            });
+            return Task::ready(Ok(hover));
         };
         let params = HoverParams {
             text_document_position_params: TextDocumentPositionParams {
@@ -2286,21 +2319,21 @@ impl HoverProvider for NotebookCellLspProvider {
             work_done_progress_params: Default::default(),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
-            return Task::ready(Ok(builtin_hover(
-                &virtual_path,
-                &full_source,
-                virtual_offset,
-            )));
+            let hover = builtin_hover(&virtual_path, &full_source, virtual_offset).map(|mut h| {
+                tighten_hover_range(&mut h, local_word_range);
+                h
+            });
+            return Task::ready(Ok(hover));
         };
         let Some(rx) =
             self.manager
                 .request_channel(&virtual_path, "textDocument/hover", params_value)
         else {
-            return Task::ready(Ok(builtin_hover(
-                &virtual_path,
-                &full_source,
-                virtual_offset,
-            )));
+            let hover = builtin_hover(&virtual_path, &full_source, virtual_offset).map(|mut h| {
+                tighten_hover_range(&mut h, local_word_range);
+                h
+            });
+            return Task::ready(Ok(hover));
         };
 
         cx.background_spawn(async move {
@@ -2313,7 +2346,13 @@ impl HoverProvider for NotebookCellLspProvider {
                 }
                 _ => None,
             };
-            Ok(server_hover.or_else(|| builtin_hover(&virtual_path, &full_source, virtual_offset)))
+            let hover = server_hover
+                .or_else(|| builtin_hover(&virtual_path, &full_source, virtual_offset))
+                .map(|mut h| {
+                    tighten_hover_range(&mut h, local_word_range);
+                    h
+                });
+            Ok(hover)
         })
     }
 }
@@ -2326,6 +2365,9 @@ impl DefinitionProvider for NotebookCellLspProvider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
+        if strict_word_on_rope(text, offset).is_none() {
+            return Task::ready(Ok(Vec::new()));
+        }
         let Some((virtual_path, full_source, virtual_pos, virtual_offset, _cell_start_line)) =
             self.sync_and_snapshot(text, offset)
         else {
@@ -2442,6 +2484,79 @@ fn identifier_prefix_bounds(text: &str, offset: usize) -> (usize, usize, &str) {
         }
     }
     (start, end, &text[start..end])
+}
+
+fn strict_word_at_offset(text: &str, offset: usize) -> Option<(usize, usize, &str)> {
+    if offset >= text.len() {
+        return None;
+    }
+    let center = clamp_char_boundary(text, offset);
+    let ch = text.get(center..)?.chars().next()?;
+    if !is_ident_char(ch) {
+        return None;
+    }
+    let mut start = center;
+    for (idx, prev) in text[..center].char_indices().rev() {
+        if is_ident_char(prev) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let after = center + ch.len_utf8();
+    let mut end = after;
+    for (rel, next) in text[after..].char_indices() {
+        if is_ident_char(next) {
+            end = after + rel + next.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((start, end, &text[start..end]))
+}
+
+fn strict_word_on_rope(text: &Rope, offset: usize) -> Option<(usize, usize, Range)> {
+    if offset >= text.len() {
+        return None;
+    }
+    let row = text.offset_to_position(offset).line as usize;
+    let line_start = text.line_start_offset(row);
+    let line_end = text.line_end_offset(row);
+    if line_end <= line_start {
+        return None;
+    }
+    let line_str = text.slice(line_start..line_end).to_string();
+    let local_offset = offset.checked_sub(line_start)?;
+    let (w_start, w_end, _) = strict_word_at_offset(&line_str, local_offset)?;
+    let abs_start = line_start.saturating_add(w_start);
+    let abs_end = line_start.saturating_add(w_end);
+    let range = Range::new(
+        text.offset_to_position(abs_start),
+        text.offset_to_position(abs_end),
+    );
+    Some((abs_start, abs_end, range))
+}
+
+fn byte_range_to_lsp_range(text: &str, start: usize, end: usize) -> Range {
+    Range::new(
+        byte_offset_to_lsp_position(text, start),
+        byte_offset_to_lsp_position(text, end),
+    )
+}
+
+fn tighten_hover_range(hover: &mut Hover, word_range: Range) {
+    let should_replace = match hover.range {
+        None => true,
+        Some(r) => {
+            r.start.line != r.end.line
+                || r.start.line != word_range.start.line
+                || r.start.character < word_range.start.character
+                || r.end.character > word_range.end.character
+        }
+    };
+    if should_replace {
+        hover.range = Some(word_range);
+    }
 }
 
 fn word_at_offset(text: &str, offset: usize) -> Option<&str> {
@@ -2789,7 +2904,8 @@ fn builtin_completions(
 }
 
 fn builtin_hover(path: &Path, text: &str, offset: usize) -> Option<Hover> {
-    let word = word_at_offset(text, offset)?;
+    let (w_start, w_end, word) = strict_word_at_offset(text, offset)?;
+    let word_range = byte_range_to_lsp_range(text, w_start, w_end);
     if matches!(lsp_language_for_path(path), Some(LspLanguage::Python))
         && let Some((_, doc)) = PYTHON_BUILTINS.iter().find(|(name, _)| *name == word)
     {
@@ -2798,7 +2914,7 @@ fn builtin_hover(path: &Path, text: &str, offset: usize) -> Option<Hover> {
                 kind: MarkupKind::Markdown,
                 value: format!("```python\n{doc}\n```"),
             }),
-            range: None,
+            range: Some(word_range),
         });
     }
 
@@ -2825,7 +2941,7 @@ fn builtin_hover(path: &Path, text: &str, offset: usize) -> Option<Hover> {
                 kind: MarkupKind::Markdown,
                 value: snippet,
             }),
-            range: None,
+            range: Some(word_range),
         });
     }
 
@@ -3676,5 +3792,66 @@ mod tests {
             extra[0].range,
             Range::new(Position::new(0, 0), Position::new(0, 2))
         );
+    }
+
+    #[test]
+    fn strict_word_at_offset_rejects_eol_whitespace_and_punctuation() {
+        let text = "print(foo)   \nbar";
+        assert_eq!(strict_word_at_offset(text, 0), Some((0, 5, "print")));
+        assert_eq!(strict_word_at_offset(text, 2), Some((0, 5, "print")));
+        // Immediately after `print` is `(` -> None
+        assert_eq!(strict_word_at_offset(text, 5), None);
+        assert_eq!(strict_word_at_offset(text, 6), Some((6, 9, "foo")));
+        // Closing paren, trailing spaces, newline, and EOF -> None
+        assert_eq!(strict_word_at_offset(text, 9), None);
+        assert_eq!(strict_word_at_offset(text, 10), None);
+        assert_eq!(strict_word_at_offset(text, 13), None);
+        assert_eq!(strict_word_at_offset(text, text.len()), None);
+        assert_eq!(strict_word_at_offset(text, 14), Some((14, 17, "bar")));
+    }
+
+    #[test]
+    fn builtin_hover_requires_strict_word_and_sets_exact_range() {
+        let path = Path::new("demo.py");
+        let text = "print(42)   \n";
+        let hover = builtin_hover(path, text, 1).expect("expected hover on print");
+        assert_eq!(
+            hover.range,
+            Some(Range::new(Position::new(0, 0), Position::new(0, 5)))
+        );
+        // Trailing whitespace and paren produce no hover
+        assert!(builtin_hover(path, text, 5).is_none());
+        assert!(builtin_hover(path, text, 10).is_none());
+        assert!(builtin_hover(path, text, text.len()).is_none());
+    }
+
+    #[test]
+    fn tighten_hover_range_clamps_wide_or_missing_server_ranges() {
+        let word_range = Range::new(Position::new(2, 4), Position::new(2, 9));
+        let mut hover = Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::PlainText,
+                value: "doc".to_string(),
+            }),
+            range: None,
+        };
+        tighten_hover_range(&mut hover, word_range);
+        assert_eq!(hover.range, Some(word_range));
+
+        // Full-line range from server gets tightened to word_range
+        hover.range = Some(Range::new(Position::new(2, 0), Position::new(2, 40)));
+        tighten_hover_range(&mut hover, word_range);
+        assert_eq!(hover.range, Some(word_range));
+
+        // Multi-line range gets tightened to word_range
+        hover.range = Some(Range::new(Position::new(1, 0), Position::new(3, 5)));
+        tighten_hover_range(&mut hover, word_range);
+        assert_eq!(hover.range, Some(word_range));
+
+        // Narrower sub-range inside the word is preserved
+        let inner = Range::new(Position::new(2, 5), Position::new(2, 8));
+        hover.range = Some(inner);
+        tighten_hover_range(&mut hover, word_range);
+        assert_eq!(hover.range, Some(inner));
     }
 }
