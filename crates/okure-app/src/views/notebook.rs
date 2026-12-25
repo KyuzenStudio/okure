@@ -72,6 +72,7 @@ pub struct NotebookView {
     metadata: okure_core::notebook::NotebookMetadata,
     cells: Vec<CellEntry>,
     selected_cell: usize,
+    hovered_cell: Option<usize>,
     available_kernels: Vec<KernelEntry>,
     selected_kernel_idx: Option<usize>,
     exec_queue: VecDeque<usize>,
@@ -127,6 +128,7 @@ impl NotebookView {
             metadata: doc.metadata,
             cells,
             selected_cell: 0,
+            hovered_cell: None,
             available_kernels,
             selected_kernel_idx,
             exec_queue: VecDeque::new(),
@@ -264,6 +266,22 @@ impl NotebookView {
     }
 
     fn add_cell(&mut self, kind: CellKind, window: &mut Window, cx: &mut Context<Self>) {
+        let insert_idx = (self.selected_cell + 1).min(self.cells.len());
+        self.insert_cell_at(insert_idx, kind, window, cx);
+    }
+
+    fn add_cell_at_end(&mut self, kind: CellKind, window: &mut Window, cx: &mut Context<Self>) {
+        let insert_idx = self.cells.len();
+        self.insert_cell_at(insert_idx, kind, window, cx);
+    }
+
+    fn insert_cell_at(
+        &mut self,
+        insert_idx: usize,
+        kind: CellKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cell = match kind {
             CellKind::Code => Cell::code(""),
             CellKind::Markdown => Cell::markdown("## Section"),
@@ -274,13 +292,46 @@ impl NotebookView {
             entry.markdown_editing = true;
         }
         let editor_focus = entry.editor.read(cx).focus_handle(cx);
-        let insert_idx = (self.selected_cell + 1).min(self.cells.len());
-        self.cells.insert(insert_idx, entry);
-        self.selected_cell = insert_idx;
+        let idx = insert_idx.min(self.cells.len());
+        self.cells.insert(idx, entry);
+        self.selected_cell = idx;
         self.dirty = true;
         editor_focus.focus(window, cx);
         cx.emit(NotebookViewEvent::DirtyChanged(true));
         cx.notify();
+    }
+
+    fn clear_cell_outputs(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(cell) = self.cells.get_mut(idx) {
+            if cell.outputs.is_empty() && cell.elapsed_ms.is_none() {
+                return;
+            }
+            cell.outputs.clear();
+            cell.elapsed_ms = None;
+            self.dirty = true;
+            cx.emit(NotebookViewEvent::DirtyChanged(true));
+            cx.notify();
+        }
+    }
+
+    fn clear_all_outputs(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for cell in &mut self.cells {
+            if !cell.outputs.is_empty()
+                || cell.elapsed_ms.is_some()
+                || cell.execution_count.is_some()
+            {
+                cell.outputs.clear();
+                cell.elapsed_ms = None;
+                cell.execution_count = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+            cx.emit(NotebookViewEvent::DirtyChanged(true));
+            cx.notify();
+        }
     }
 
     fn delete_cell(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -290,6 +341,9 @@ impl NotebookView {
         self.cells.remove(idx);
         if self.selected_cell >= self.cells.len() {
             self.selected_cell = self.cells.len() - 1;
+        }
+        if self.hovered_cell == Some(idx) {
+            self.hovered_cell = None;
         }
         self.dirty = true;
         cx.emit(NotebookViewEvent::DirtyChanged(true));
@@ -801,6 +855,11 @@ impl Render for NotebookView {
             .unwrap_or_else(|| "Select kernel".to_string())
             .into();
 
+        let has_any_outputs = self
+            .cells
+            .iter()
+            .any(|c| !c.outputs.is_empty() || c.execution_count.is_some());
+
         let mut cell_cards: Vec<AnyElement> = Vec::with_capacity(self.cells.len());
         for idx in 0..self.cells.len() {
             cell_cards.push(
@@ -816,29 +875,58 @@ impl Render for NotebookView {
             .size_full()
             .bg(theme.background)
             .child(
-                // Compact 28px DataSpell-style notebook toolbar
+                // Minimalist VS Code-style notebook toolbar
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(px(30.))
                     .px_3()
-                    .gap_1()
+                    .gap(px(2.))
                     .items_center()
                     .justify_between()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.tab_bar)
+                    .border_color(theme.border.opacity(0.65))
+                    .bg(theme.background)
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap(px(2.))
                             .items_center()
+                            .child(
+                                Button::new("nb-add-code")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .label("Code")
+                                    .tooltip("Insert Code Cell Below")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_cell(CellKind::Code, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("nb-add-md")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .label("Markdown")
+                                    .tooltip("Insert Markdown Cell Below")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_cell(CellKind::Markdown, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(12.))
+                                    .mx_1()
+                                    .bg(theme.border.opacity(0.75)),
+                            )
                             .child(
                                 h_flex()
                                     .id("nb-run-all")
-                                    .h(px(20.))
+                                    .h(px(22.))
                                     .px(px(6.))
                                     .gap(px(5.))
                                     .items_center()
-                                    .rounded(px(3.))
+                                    .rounded(px(4.))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.accent))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -846,7 +934,7 @@ impl Render for NotebookView {
                                     }))
                                     .child(
                                         Icon::new(IconName::Play)
-                                            .size(px(12.))
+                                            .size(px(11.))
                                             .text_color(palette.badge_ok_fg),
                                     )
                                     .child(
@@ -856,16 +944,18 @@ impl Render for NotebookView {
                                             .child("Run All"),
                                     ),
                             )
-                            .child(
-                                Button::new("nb-interrupt")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Square)
-                                    .tooltip("Interrupt Kernel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.interrupt_kernel(cx);
-                                    })),
-                            )
+                            .when(self.is_executing, |row| {
+                                row.child(
+                                    Button::new("nb-interrupt")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Square)
+                                        .tooltip("Interrupt Kernel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.interrupt_kernel(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("nb-restart")
                                     .xsmall()
@@ -876,26 +966,17 @@ impl Render for NotebookView {
                                         this.restart_kernel(cx);
                                     })),
                             )
-                            .child(div().w(px(1.)).h(px(12.)).mx_1().bg(theme.border))
-                            .child(
-                                Button::new("nb-add-code")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Plus)
-                                    .label("Code")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_cell(CellKind::Code, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("nb-add-md")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Markdown")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_cell(CellKind::Markdown, window, cx);
-                                    })),
-                            ),
+                            .when(has_any_outputs, |row| {
+                                row.child(
+                                    Button::new("nb-clear-all-outputs")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Clear All Outputs")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_all_outputs(cx);
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -910,7 +991,7 @@ impl Render for NotebookView {
                                         .truncate()
                                         .child(msg),
                                 )
-                                .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
+                                .child(div().w(px(1.)).h(px(12.)).bg(theme.border.opacity(0.75)))
                             })
                             .child(
                                 div()
@@ -928,22 +1009,22 @@ impl Render for NotebookView {
                                     .xsmall()
                                     .ghost()
                                     .label(kernel_label)
+                                    .tooltip("Switch Kernel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cycle_kernel(cx);
                                     })),
                             )
-                            .child(div().w(px(1.)).h(px(12.)).bg(theme.border))
                             .child(
                                 Button::new("nb-kaggle-overnight")
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Globe)
-                                    .label("Kaggle")
+                                    .tooltip("Run Overnight on Kaggle")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_overnight_kaggle(cx);
                                     })),
                             )
-                            .when(self.file_path.is_some(), |row| {
+                            .when(self.file_path.is_some() && self.dirty, |row| {
                                 row.child(
                                     Button::new("nb-save")
                                         .xsmall()
@@ -978,13 +1059,58 @@ impl Render for NotebookView {
                                     .flex_none()
                                     .h_auto()
                                     .min_h_full()
-                                    .py_1()
+                                    .px_5()
+                                    .py_3()
+                                    .gap(px(10.))
                                     .on_scroll(cx.listener(
                                         |this, event: &ScrollEvent, window, cx| {
                                             this.handle_notebook_smooth_scroll(event, window, cx);
                                         },
                                     ))
-                                    .children(cell_cards),
+                                    .children(cell_cards)
+                                    .child(
+                                        // VS Code-style quiet bottom cell-insert strip
+                                        h_flex()
+                                            .w_full()
+                                            .flex_none()
+                                            .pl(px(48.))
+                                            .pt_1()
+                                            .pb_6()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Button::new("nb-bottom-add-code")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Plus)
+                                                    .label("Code")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.add_cell_at_end(
+                                                                CellKind::Code,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("nb-bottom-add-md")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Plus)
+                                                    .label("Markdown")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.add_cell_at_end(
+                                                                CellKind::Markdown,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
                             ),
                     )
                     .vertical_scrollbar(&self.scroll_handle),
@@ -1060,13 +1186,15 @@ impl NotebookView {
     ) -> impl IntoElement {
         let cell = &self.cells[idx];
         let is_selected = self.selected_cell == idx;
+        let is_hovered = self.hovered_cell == Some(idx);
+        let show_actions = is_selected || is_hovered;
         let editor_height = compute_cell_editor_height(cell.editor.read(cx));
 
-        let exec_badge = match (cell.running, cell.queued, cell.execution_count) {
-            (true, _, _) => "[*]".to_string(),
-            (false, true, _) => "[Q]".to_string(),
-            (false, false, Some(n)) => format!("[{n}]"),
-            (false, false, None) => "[ ]".to_string(),
+        let exec_badge: Option<String> = match (cell.running, cell.queued, cell.execution_count) {
+            (true, _, _) => Some("[*]".to_string()),
+            (false, true, _) => Some("[Q]".to_string()),
+            (false, false, Some(n)) => Some(format!("[{n}]")),
+            (false, false, None) => None,
         };
 
         let kind_tag = match cell.kind {
@@ -1075,8 +1203,10 @@ impl NotebookView {
             CellKind::Raw => "Raw",
         };
 
-        let accent_bar_color = if cell.running || is_selected {
+        let focus_rail_color = if cell.running || is_selected {
             palette.ochre_accent
+        } else if is_hovered {
+            theme.border
         } else {
             theme.border.opacity(0.0)
         };
@@ -1086,19 +1216,118 @@ impl NotebookView {
         } else {
             None
         };
+        let is_markdown_preview = markdown_preview_text.is_some();
+        let has_outputs = !cell.outputs.is_empty();
+        let can_delete = self.cells.len() > 1;
+        let can_move_up = idx > 0;
+        let can_move_down = idx + 1 < self.cells.len();
 
-        h_flex()
+        let floating_toolbar = show_actions.then(|| {
+            h_flex()
+                .absolute()
+                .top(px(-10.))
+                .right(px(8.))
+                .h(px(22.))
+                .px(px(3.))
+                .gap(px(1.))
+                .items_center()
+                .rounded(px(5.))
+                .bg(theme.tab_bar)
+                .border_1()
+                .border_color(theme.border)
+                .when(cell.kind == CellKind::Markdown, |bar| {
+                    let is_editing = cell.markdown_editing;
+                    bar.child(
+                        Button::new(("cell-md-toggle", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(if is_editing {
+                                IconName::Check
+                            } else {
+                                IconName::Eye
+                            })
+                            .tooltip(if is_editing {
+                                "Render Markdown (Shift+Enter)"
+                            } else {
+                                "Edit Markdown (Double-click / Enter)"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.enqueue_cell(idx, window, cx);
+                            })),
+                    )
+                })
+                .when(can_move_up, |bar| {
+                    bar.child(
+                        Button::new(("cell-up", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ChevronUp)
+                            .tooltip("Move Cell Up")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_cell(idx, -1, cx);
+                            })),
+                    )
+                })
+                .when(can_move_down, |bar| {
+                    bar.child(
+                        Button::new(("cell-down", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ChevronDown)
+                            .tooltip("Move Cell Down")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_cell(idx, 1, cx);
+                            })),
+                    )
+                })
+                .when(has_outputs, |bar| {
+                    bar.child(
+                        Button::new(("cell-clear-out", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip("Clear Cell Output")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_cell_outputs(idx, cx);
+                            })),
+                    )
+                })
+                .when(can_delete, |bar| {
+                    bar.child(
+                        Button::new(("cell-del", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Delete)
+                            .tooltip("Delete Cell")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_cell(idx, cx);
+                            })),
+                    )
+                })
+        });
+
+        let status_footer_visible = cell.kind == CellKind::Code
+            && (show_actions || cell.running || cell.queued || cell.elapsed_ms.is_some());
+
+        v_flex()
             .id(("nb-cell", idx))
             .w_full()
             .flex_none()
             .relative()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(if is_selected {
-                palette.surface_card
-            } else {
-                theme.background
-            })
+            .py(px(2.))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let next = if *hovered {
+                    Some(idx)
+                } else if this.hovered_cell == Some(idx) {
+                    None
+                } else {
+                    return;
+                };
+                if this.hovered_cell != next {
+                    this.hovered_cell = next;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -1114,159 +1343,53 @@ impl NotebookView {
                 }),
             )
             .child(
-                // 2px DataSpell selection / execution left stripe
-                div().w(px(2.)).flex_none().h_full().bg(accent_bar_color),
+                // VS Code 3px vertical left focus rail
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(2.))
+                    .bottom(px(2.))
+                    .w(px(3.))
+                    .rounded(px(2.))
+                    .bg(focus_rail_color),
             )
-            .child(
-                // Left execution gutter (42px)
-                v_flex()
-                    .w(px(42.))
-                    .flex_none()
-                    .py_2()
-                    .gap_1()
-                    .items_center()
-                    .border_r_1()
-                    .border_color(theme.border.opacity(0.5))
-                    .child(
-                        Button::new(("cell-run", idx))
-                            .xsmall()
-                            .ghost()
-                            .icon(if cell.kind == CellKind::Code {
-                                IconName::Play
-                            } else {
-                                IconName::Eye
-                            })
-                            .tooltip(if cell.kind == CellKind::Code {
-                                "Run Cell (Shift+Enter)"
-                            } else if cell.markdown_editing {
-                                "Render Markdown (Shift+Enter)"
-                            } else {
-                                "Edit Markdown (Double-click / Enter)"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.enqueue_cell(idx, window, cx);
-                            })),
-                    )
-                    .child(
+            .map(|row| {
+                if let Some(md_text) = markdown_preview_text {
+                    let preview_content = if md_text.trim().is_empty() {
                         div()
-                            .font_family(theme.mono_font_family.clone())
                             .text_xs()
-                            .text_color(if cell.running {
-                                palette.ochre_accent
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(exec_badge),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        // Minimal cell metadata & action strip
-                        h_flex()
+                            .text_color(theme.muted_foreground)
+                            .child("Empty Markdown cell (double-click or press Enter to edit)")
+                            .into_any_element()
+                    } else {
+                        TextView::markdown(("nb-md-view", idx), md_text)
+                            .selectable(true)
+                            .into_any_element()
+                    };
+                    row.child(
+                        div()
                             .w_full()
-                            .h(px(22.))
-                            .px_3()
-                            .justify_between()
-                            .items_center()
+                            .pl(px(48.))
+                            .pr_2()
+                            .relative()
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(kind_tag),
-                                    )
-                                    .when_some(cell.elapsed_ms, |row, ms| {
-                                        row.child(
-                                            div()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .text_xs()
-                                                .text_color(palette.badge_ok_fg)
-                                                .child(format!("{ms}ms")),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap(px(2.))
-                                    .items_center()
-                                    .when(cell.kind == CellKind::Markdown, |row| {
-                                        let label = if cell.markdown_editing {
-                                            "Render"
-                                        } else {
-                                            "Edit"
-                                        };
-                                        row.child(
-                                            Button::new(("cell-md-toggle", idx))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(label)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.enqueue_cell(idx, window, cx);
-                                                })),
-                                        )
+                                div()
+                                    .id(("nb-md-preview", idx))
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        palette.ochre_accent.opacity(0.45)
+                                    } else {
+                                        theme.border.opacity(0.0)
                                     })
-                                    .child(
-                                        Button::new(("cell-up", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::ChevronUp)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.move_cell(idx, -1, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("cell-down", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::ChevronDown)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.move_cell(idx, 1, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(("cell-del", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Delete)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_cell(idx, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        // Cell source editor or rendered markdown preview
-                        div().w_full().px_2().pb_2().map(|box_el| {
-                            if let Some(md_text) = markdown_preview_text {
-                                let preview_content = if md_text.trim().is_empty() {
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(
-                                            "Empty Markdown cell (double-click or press Enter to edit)",
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    TextView::markdown(("nb-md-view", idx), md_text)
-                                        .selectable(true)
-                                        .into_any_element()
-                                };
-                                box_el.child(
-                                    div()
-                                        .id(("nb-md-preview", idx))
-                                        .w_full()
-                                        .px_2()
-                                        .py_1()
-                                        .cursor_text()
-                                        .on_mouse_down(
-                                            gpui_kit::MouseButton::Left,
-                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        cx.listener(
+                                            move |this, ev: &MouseDownEvent, window, cx| {
                                                 this.selected_cell = idx;
                                                 if ev.click_count >= 2 {
                                                     this.enter_markdown_edit(idx, window, cx);
@@ -1274,39 +1397,227 @@ impl NotebookView {
                                                     this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 }
-                                            }),
-                                        )
-                                        .child(preview_content),
-                                )
-                            } else {
-                                box_el.child(SmoothScrollCapture::new(
-                                    Editor::new(&cell.editor)
-                                        .h(px(editor_height))
-                                        .bordered(false),
-                                    cx.listener(|this, event: &ScrollEvent, window, cx| {
-                                        this.handle_notebook_smooth_scroll(event, window, cx);
-                                    }),
-                                ))
-                            }
-                        }),
+                                            },
+                                        ),
+                                    )
+                                    .child(preview_content),
+                            )
+                            .when_some(floating_toolbar, |container, bar| container.child(bar)),
                     )
-                    .when(!cell.outputs.is_empty(), |card| {
-                        card.child(
-                            v_flex()
-                                .w_full()
-                                .flex_none()
-                                .px_3()
-                                .py_2()
-                                .gap_1()
-                                .border_t_1()
-                                .border_color(theme.border.opacity(0.6))
-                                .bg(theme.background)
-                                .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
-                                    render_cell_output(out, idx, out_ix, theme, palette)
-                                })),
-                        )
-                    }),
-            )
+                } else {
+                    row.child(
+                        h_flex()
+                            .w_full()
+                            .pl(px(8.))
+                            .gap(px(6.))
+                            .items_start()
+                            .child(
+                                // Quiet VS Code left gutter: Play trigger + execution count
+                                v_flex()
+                                    .w(px(34.))
+                                    .flex_none()
+                                    .pt(px(4.))
+                                    .gap(px(4.))
+                                    .items_center()
+                                    .when(cell.kind == CellKind::Code, |gutter| {
+                                        gutter
+                                            .child(
+                                                div()
+                                                    .opacity(if show_actions || cell.running {
+                                                        1.0
+                                                    } else {
+                                                        0.45
+                                                    })
+                                                    .child(
+                                                        Button::new(("cell-run", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(if cell.running {
+                                                                IconName::Square
+                                                            } else {
+                                                                IconName::Play
+                                                            })
+                                                            .tooltip(if cell.running {
+                                                                "Interrupt Kernel"
+                                                            } else {
+                                                                "Run Cell (Shift+Enter)"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    if this
+                                                                        .cells
+                                                                        .get(idx)
+                                                                        .is_some_and(|c| c.running)
+                                                                    {
+                                                                        this.interrupt_kernel(cx);
+                                                                    } else {
+                                                                        this.enqueue_cell(
+                                                                            idx, window, cx,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(exec_badge, |g, badge| {
+                                                g.child(
+                                                    div()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_size(px(10.))
+                                                        .text_color(if cell.running {
+                                                            palette.ochre_accent
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .child(badge),
+                                                )
+                                            })
+                                    }),
+                            )
+                            .child(
+                                // Rounded VS Code code cell container + floating toolbar
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .relative()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .rounded(px(6.))
+                                            .bg(palette.surface_card)
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                palette.ochre_accent.opacity(0.6)
+                                            } else if is_hovered {
+                                                theme.border
+                                            } else {
+                                                theme.border.opacity(0.65)
+                                            })
+                                            .child(
+                                                div().w_full().px_1().child(
+                                                    SmoothScrollCapture::new(
+                                                        Editor::new(&cell.editor)
+                                                            .h(px(editor_height))
+                                                            .bordered(false),
+                                                        cx.listener(
+                                                            |this,
+                                                             event: &ScrollEvent,
+                                                             window,
+                                                             cx| {
+                                                                this.handle_notebook_smooth_scroll(
+                                                                    event, window, cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    ),
+                                                ),
+                                            )
+                                            .when(status_footer_visible, |card| {
+                                                card.child(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .h(px(20.))
+                                                        .px_2()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .border_t_1()
+                                                        .border_color(theme.border.opacity(0.35))
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .when(cell.running, |s| {
+                                                                    s.child(
+                                                                        div()
+                                                                            .text_size(px(10.))
+                                                                            .text_color(
+                                                                                palette
+                                                                                    .ochre_accent,
+                                                                            )
+                                                                            .child("Running..."),
+                                                                    )
+                                                                })
+                                                                .when(
+                                                                    !cell.running && cell.queued,
+                                                                    |s| {
+                                                                        s.child(
+                                                                            div()
+                                                                                .text_size(px(10.))
+                                                                                .text_color(
+                                                                                    theme
+                                                                                        .muted_foreground,
+                                                                                )
+                                                                                .child("Queued"),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when_some(
+                                                                    (!cell.running)
+                                                                        .then_some(cell.elapsed_ms)
+                                                                        .flatten(),
+                                                                    |s, ms| {
+                                                                        s.child(
+                                                                            Icon::new(
+                                                                                IconName::Check,
+                                                                            )
+                                                                            .size(px(10.))
+                                                                            .text_color(
+                                                                                palette.badge_ok_fg,
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .font_family(
+                                                                                    theme
+                                                                                        .mono_font_family
+                                                                                        .clone(),
+                                                                                )
+                                                                                .text_size(px(10.))
+                                                                                .text_color(
+                                                                                    theme
+                                                                                        .muted_foreground,
+                                                                                )
+                                                                                .child(format!(
+                                                                                    "{ms}ms"
+                                                                                )),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.))
+                                                                .text_color(
+                                                                    theme.muted_foreground,
+                                                                )
+                                                                .child(kind_tag),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(floating_toolbar, |container, bar| {
+                                        container.child(bar)
+                                    }),
+                            ),
+                    )
+                }
+            })
+            .when(!is_markdown_preview && has_outputs, |card| {
+                // VS Code-aligned full-height output area directly below the code box
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .flex_none()
+                        .pl(px(48.))
+                        .pr_1()
+                        .pt(px(6.))
+                        .pb(px(2.))
+                        .gap_1()
+                        .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
+                            render_cell_output(out, idx, out_ix, theme, palette)
+                        })),
+                )
+            })
     }
 }
 
