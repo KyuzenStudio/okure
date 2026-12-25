@@ -24,9 +24,9 @@ use lsp_types::{
     DocumentChangeOperation, DocumentChanges, DocumentFormattingParams, DocumentSymbol,
     DocumentSymbolParams, DocumentSymbolResponse, FormattingOptions, GotoDefinitionParams,
     GotoDefinitionResponse, Hover, HoverClientCapabilities, HoverContents, HoverParams,
-    InitializeParams, InitializedParams, Location, LocationLink, MarkupContent, MarkupKind, OneOf,
-    Position, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, Range,
-    ReferenceContext, ReferenceParams, RenameParams, SymbolInformation, SymbolKind,
+    InitializeParams, InitializedParams, InsertTextFormat, Location, LocationLink, MarkupContent,
+    MarkupKind, OneOf, Position, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    Range, ReferenceContext, ReferenceParams, RenameParams, SymbolInformation, SymbolKind,
     TextDocumentClientCapabilities, TextDocumentContentChangeEvent, TextDocumentEdit,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
     TextDocumentSyncClientCapabilities, TextEdit, Uri, VersionedTextDocumentIdentifier,
@@ -1756,7 +1756,9 @@ impl CompletionProvider for OkureLspProvider {
         let text_str = text.to_string();
         let fallback_path = self.path.clone();
         let fallback_text = text_str.clone();
-        let has_prefix = !identifier_prefix_bounds(&text_str, offset).2.is_empty();
+        let (prefix_start, prefix_end, prefix) = identifier_prefix_bounds(&text_str, offset);
+        let has_prefix = !prefix.is_empty();
+        let replace_range = byte_range_to_lsp_range(&text_str, prefix_start, prefix_end);
         let is_invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
 
         let Some(uri) = path_to_lsp_uri(&self.path) else {
@@ -1803,7 +1805,7 @@ impl CompletionProvider for OkureLspProvider {
         };
 
         cx.background_spawn(async move {
-            let items = match rx.recv().await {
+            let mut items = match rx.recv().await {
                 Ok(Ok(value)) if !value.is_null() => {
                     match serde_json::from_value::<CompletionResponse>(value) {
                         Ok(CompletionResponse::Array(items)) => items,
@@ -1814,6 +1816,9 @@ impl CompletionProvider for OkureLspProvider {
                 _ => Vec::new(),
             };
             if !items.is_empty() {
+                for item in &mut items {
+                    ensure_completion_item_text_edit(item, replace_range);
+                }
                 return Ok(CompletionResponse::Array(items));
             }
             if has_prefix || is_invoked {
@@ -2123,6 +2128,96 @@ impl NotebookVirtualDoc {
     }
 }
 
+fn strip_lsp_snippet_placeholders(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'$' | b'}' | b'\\') {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                let mut j = i + 2;
+                let digit_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > digit_start {
+                    if j < bytes.len() && bytes[j] == b'}' {
+                        i = j + 1;
+                        continue;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        let text_start = j + 1;
+                        let mut depth = 1usize;
+                        let mut k = text_start;
+                        while k < bytes.len() && depth > 0 {
+                            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                                k += 2;
+                                continue;
+                            }
+                            if bytes[k] == b'{' {
+                                depth += 1;
+                            } else if bytes[k] == b'}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if depth == 0 {
+                            out.push_str(&strip_lsp_snippet_placeholders(&raw[text_start..k]));
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Ensures every LSP completion item has an explicit `text_edit` scoped to `replace_range`
+/// so `gpui-base` does not fall back to replacing the latched `trigger_start_offset` prefix
+/// (e.g. turning `nn.lin` into `Linear` instead of `nn.Linear`).
+pub fn ensure_completion_item_text_edit(item: &mut CompletionItem, replace_range: Range) {
+    if item.text_edit.is_some() {
+        return;
+    }
+    let raw = item.insert_text.as_deref().unwrap_or(item.label.as_str());
+    let new_text = if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+        strip_lsp_snippet_placeholders(raw)
+    } else {
+        raw.to_string()
+    };
+    item.text_edit = Some(CompletionTextEdit::Edit(TextEdit::new(
+        replace_range,
+        new_text,
+    )));
+}
+
 /// Shifts LSP completion text edit ranges from virtual-document line numbers to cell-local line numbers.
 pub fn shift_completion_item_to_cell(item: &mut CompletionItem, cell_start_line: u32) {
     if let Some(edit) = item.text_edit.as_mut() {
@@ -2199,7 +2294,9 @@ impl CompletionProvider for NotebookCellLspProvider {
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let text_str = text.to_string();
-        let has_prefix = !identifier_prefix_bounds(&text_str, offset).2.is_empty();
+        let (prefix_start, prefix_end, prefix) = identifier_prefix_bounds(&text_str, offset);
+        let has_prefix = !prefix.is_empty();
+        let local_replace_range = byte_range_to_lsp_range(&text_str, prefix_start, prefix_end);
         let is_invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
 
         let Some((virtual_path, full_source, virtual_pos, virtual_offset, cell_start_line)) =
@@ -2209,12 +2306,12 @@ impl CompletionProvider for NotebookCellLspProvider {
         };
 
         let Some(uri) = path_to_lsp_uri(&virtual_path) else {
-            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
-                &virtual_path,
-                &full_source,
-                virtual_offset,
-                is_invoked,
-            ))));
+            let mut fallback =
+                builtin_completions(&virtual_path, &full_source, virtual_offset, is_invoked);
+            for item in &mut fallback {
+                shift_completion_item_to_cell(item, cell_start_line);
+            }
+            return Task::ready(Ok(CompletionResponse::Array(fallback)));
         };
 
         let normalized_trigger = normalize_completion_context(trigger);
@@ -2228,23 +2325,23 @@ impl CompletionProvider for NotebookCellLspProvider {
             context: Some(normalized_trigger),
         };
         let Ok(params_value) = serde_json::to_value(params) else {
-            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
-                &virtual_path,
-                &full_source,
-                virtual_offset,
-                is_invoked,
-            ))));
+            let mut fallback =
+                builtin_completions(&virtual_path, &full_source, virtual_offset, is_invoked);
+            for item in &mut fallback {
+                shift_completion_item_to_cell(item, cell_start_line);
+            }
+            return Task::ready(Ok(CompletionResponse::Array(fallback)));
         };
         let Some(rx) =
             self.manager
                 .request_channel(&virtual_path, "textDocument/completion", params_value)
         else {
-            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
-                &virtual_path,
-                &full_source,
-                virtual_offset,
-                is_invoked,
-            ))));
+            let mut fallback =
+                builtin_completions(&virtual_path, &full_source, virtual_offset, is_invoked);
+            for item in &mut fallback {
+                shift_completion_item_to_cell(item, cell_start_line);
+            }
+            return Task::ready(Ok(CompletionResponse::Array(fallback)));
         };
 
         cx.background_spawn(async move {
@@ -2261,16 +2358,17 @@ impl CompletionProvider for NotebookCellLspProvider {
             if !items.is_empty() {
                 for item in &mut items {
                     shift_completion_item_to_cell(item, cell_start_line);
+                    ensure_completion_item_text_edit(item, local_replace_range);
                 }
                 return Ok(CompletionResponse::Array(items));
             }
             if has_prefix || is_invoked {
-                return Ok(CompletionResponse::Array(builtin_completions(
-                    &virtual_path,
-                    &full_source,
-                    virtual_offset,
-                    is_invoked,
-                )));
+                let mut fallback =
+                    builtin_completions(&virtual_path, &full_source, virtual_offset, is_invoked);
+                for item in &mut fallback {
+                    shift_completion_item_to_cell(item, cell_start_line);
+                }
+                return Ok(CompletionResponse::Array(fallback));
             }
             Ok(CompletionResponse::Array(Vec::new()))
         })
@@ -3853,5 +3951,80 @@ mod tests {
         hover.range = Some(inner);
         tighten_hover_range(&mut hover, word_range);
         assert_eq!(hover.range, Some(inner));
+    }
+
+    #[test]
+    fn ensure_completion_item_text_edit_preserves_member_prefix_after_dot() {
+        let text = "nn.lin";
+        let (p_start, p_end, prefix) = identifier_prefix_bounds(text, text.len());
+        assert_eq!(prefix, "lin");
+        let range = byte_range_to_lsp_range(text, p_start, p_end);
+        assert_eq!(range, Range::new(Position::new(0, 3), Position::new(0, 6)));
+
+        let mut item = CompletionItem {
+            label: "Linear".to_string(),
+            ..Default::default()
+        };
+        ensure_completion_item_text_edit(&mut item, range);
+        let edit = match item.text_edit {
+            Some(CompletionTextEdit::Edit(te)) => te,
+            _ => panic!("expected synthesized TextEdit"),
+        };
+        assert_eq!(edit.range, range);
+        let mut applied = text.to_string();
+        applied.replace_range(p_start..p_end, &edit.new_text);
+        assert_eq!(applied, "nn.Linear");
+
+        // Immediately after `.` inserts without deleting `nn.`
+        let dot_text = "nn.";
+        let (d_start, d_end, d_prefix) = identifier_prefix_bounds(dot_text, dot_text.len());
+        assert_eq!(d_prefix, "");
+        let dot_range = byte_range_to_lsp_range(dot_text, d_start, d_end);
+        let mut dot_item = CompletionItem {
+            label: "Linear".to_string(),
+            ..Default::default()
+        };
+        ensure_completion_item_text_edit(&mut dot_item, dot_range);
+        let dot_edit = match dot_item.text_edit {
+            Some(CompletionTextEdit::Edit(te)) => te,
+            _ => panic!("expected synthesized TextEdit"),
+        };
+        let mut dot_applied = dot_text.to_string();
+        dot_applied.replace_range(d_start..d_end, &dot_edit.new_text);
+        assert_eq!(dot_applied, "nn.Linear");
+
+        // Snippet placeholders are stripped cleanly when text_edit is absent
+        let mut snippet_item = CompletionItem {
+            label: "Linear".to_string(),
+            insert_text: Some("Linear(${1:in_features}, ${2:out_features})$0".to_string()),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            ..Default::default()
+        };
+        ensure_completion_item_text_edit(&mut snippet_item, range);
+        match snippet_item.text_edit {
+            Some(CompletionTextEdit::Edit(te)) => {
+                assert_eq!(te.new_text, "Linear(in_features, out_features)");
+            }
+            _ => panic!("expected synthesized snippet TextEdit"),
+        }
+
+        // Explicit server text_edit is preserved untouched
+        let custom_range = Range::new(Position::new(0, 0), Position::new(0, 6));
+        let mut explicit_item = CompletionItem {
+            label: "Linear".to_string(),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                custom_range,
+                "torch.nn.Linear".to_string(),
+            ))),
+            ..Default::default()
+        };
+        ensure_completion_item_text_edit(&mut explicit_item, range);
+        match explicit_item.text_edit {
+            Some(CompletionTextEdit::Edit(te)) => {
+                assert_eq!(te.range, custom_range);
+                assert_eq!(te.new_text, "torch.nn.Linear");
+            }
+            _ => panic!("expected explicit TextEdit preserved"),
+        }
     }
 }
