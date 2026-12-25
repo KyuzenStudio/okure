@@ -8,7 +8,10 @@ use crate::ide_dap::{
     DapClient, DapUiEvent, DebugBreakpoint, DebugSessionStatus, DebugStackFrame, DebugVariable,
 };
 use crate::ide_session::{WorkspaceFileWatcher, WorkspaceSessionState, load_session, save_session};
-use crate::ide_terminal::{InteractiveTerminalSession, TerminalStreamEvent, TerminalTabState};
+use crate::ide_terminal::{
+    InteractiveTerminalSession, TerminalRenderRow, TerminalStreamEvent, TerminalTabState,
+    keystroke_to_pty_bytes,
+};
 use crate::ide_tools::{
     GitRemoteOp, GitRepoSnapshot, ProcessStreamEvent, git_checkout_branch, git_commit,
     git_create_branch, git_diff_file, git_discard_file, git_remote_op_channel, git_stage_file,
@@ -33,10 +36,9 @@ use crate::state::{
     submit_kaggle_job_channel,
 };
 use crate::theme::{
-    DEFAULT_UI_ZOOM_PCT, OkurePalette, apply_theme_mode, apply_ui_zoom, clamp_ui_zoom_pct,
-    init_ochre_themes, step_ui_zoom_pct,
+    DEFAULT_UI_ZOOM_PCT, OkurePalette, ansi_color_to_hsla, apply_theme_mode, apply_ui_zoom,
+    clamp_ui_zoom_pct, init_ochre_themes, step_ui_zoom_pct,
 };
-use crate::views::notebook::render_ansi_spans;
 use crate::views::{
     CanvasTabEvent, CanvasTabView, DataFrameView, DataFrameViewEvent, EditorView, EditorViewEvent,
     FileTabRoute, ModelHubView, ModelHubViewEvent, NotebookView, NotebookViewEvent, SettingsView,
@@ -54,8 +56,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem, MouseButton, OwnedMenu,
-    ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Subscription,
-    Window, actions, div, prelude::FluentBuilder, px, rems,
+    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Window, actions, div, prelude::FluentBuilder, px, rems,
 };
 use lsp_types::DiagnosticSeverity;
 use okure_canvas::{
@@ -71,7 +73,7 @@ use okure_core::settings::{AppSettings, LocalStore, ThemeMode};
 use okure_data::TelemetrySnapshot;
 use okure_kernels::{
     KernelSession, KernelSpecInfo, KernelStatus, LocalPythonEnv, RemoteWsConfig,
-    RemoteWsKernelSession, VariableInfo, parse_ansi,
+    RemoteWsKernelSession, VariableInfo,
 };
 
 actions!(
@@ -901,7 +903,8 @@ pub struct OkureShell {
     // Bottom Drawer: Terminal, Problems, Debug, Telemetry, Logs
     drawer_open: bool,
     drawer_tab: BottomDrawerTab,
-    terminal_input: Entity<InputState>,
+    terminal_focus_handle: FocusHandle,
+    terminal_scroll_handles: BTreeMap<usize, ScrollHandle>,
     terminal_tabs: Vec<TerminalTabState>,
     active_terminal_tab: usize,
     next_terminal_id: usize,
@@ -1001,9 +1004,7 @@ impl OkureShell {
             Vec::new()
         };
 
-        let terminal_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type shell command or REPL input (Enter)...")
-        });
+        let terminal_focus_handle = cx.focus_handle();
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action..."));
         let quick_open_input =
@@ -1035,15 +1036,6 @@ impl OkureShell {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search 74 nodes..."));
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe_in(
-            &terminal_input,
-            window,
-            |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.run_terminal_command(window, cx);
-                }
-            },
-        ));
         subscriptions.push(cx.subscribe_in(
             &debug_watch_input,
             window,
@@ -1225,9 +1217,9 @@ impl OkureShell {
         );
 
         let lsp_manager = LspManager::new(workspace_root.clone());
-        let mut initial_term_tab = TerminalTabState::new(1, "Shell 1", workspace_root.clone());
-        initial_term_tab
-            .push_line("Okure interactive terminal ready. Enter a command below.".to_string());
+        let initial_term_tab = TerminalTabState::new(1, "Shell 1", workspace_root.clone());
+        let mut terminal_scroll_handles = BTreeMap::new();
+        terminal_scroll_handles.insert(1, ScrollHandle::new());
 
         let (sidebar_visible, inspector_visible, drawer_open, split_visible, auto_save) =
             if let Some(ref s) = restored_session {
@@ -1307,7 +1299,8 @@ impl OkureShell {
             ssh_tunnels,
             drawer_open,
             drawer_tab: BottomDrawerTab::Logs,
-            terminal_input,
+            terminal_focus_handle,
+            terminal_scroll_handles,
             terminal_tabs: vec![initial_term_tab],
             active_terminal_tab: 0,
             next_terminal_id: 2,
@@ -2917,14 +2910,41 @@ impl OkureShell {
         let kernels = self.kernels.clone();
         let view = cx
             .new(|cx| NotebookView::new(doc, path.clone(), is_percent_script, kernels, window, cx));
+        let lsp = Arc::clone(&self.lsp_manager);
+        let ws_root = self.workspace_root.clone();
+        view.update(cx, |nb, cx| {
+            nb.attach_lsp(lsp, ws_root, window, cx);
+        });
         let sub = cx.subscribe_in(&view, window, |this, emitter, event, window, cx| {
             match event {
                 NotebookViewEvent::DirtyChanged(dirty) => {
                     this.set_entity_dirty(emitter.entity_id(), *dirty);
                 }
                 NotebookViewEvent::Saved(p) => {
+                    let entity_id = emitter.entity_id();
+                    let new_title = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "notebook.ipynb".to_string());
+                    for tab in this.left_tabs.iter_mut().chain(this.right_tabs.iter_mut()) {
+                        if matches!(&tab.kind, TabKind::Notebook(nb) if nb.entity_id() == entity_id)
+                        {
+                            tab.path = Some(p.clone());
+                            tab.title = new_title.clone().into();
+                            tab.dirty = false;
+                        }
+                    }
+                    this.workspace_scan =
+                        scan_workspace_tree(&this.workspace_root, &this.git_map, 4);
                     this.status_message = format!("Saved {}", p.display());
                     this.refresh_git_status(window, cx);
+                    this.persist_session();
+                }
+                NotebookViewEvent::SaveAsRequested => {
+                    this.prompt_save_notebook_as(emitter.clone(), window, cx);
+                }
+                NotebookViewEvent::OpenLocationRequested { path, line, col } => {
+                    this.open_file_at_location(path.clone(), *line, *col, window, cx);
                 }
                 NotebookViewEvent::VariablesUpdated(vars) => {
                     this.active_variables = vars.clone();
@@ -2946,6 +2966,25 @@ impl OkureShell {
             TabItem::new(title, path, TabKind::Notebook(view)),
             cx,
         );
+    }
+
+    fn prompt_save_notebook_as(
+        &mut self,
+        notebook: Entity<NotebookView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = suggest_new_notebook_filename(&self.workspace_root);
+        let receiver = cx.prompt_for_new_path(&self.workspace_root, Some(&suggested));
+        cx.spawn_in(window, async move |_this, cx| {
+            let Ok(Ok(Some(chosen))) = receiver.await else {
+                return;
+            };
+            let _ = notebook.update_in(cx, |nb, window, cx| {
+                nb.save_to_path(chosen, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn open_new_canvas(
@@ -3992,6 +4031,13 @@ impl OkureShell {
             }
             PaletteCommandId::ToggleBottomDrawer => {
                 self.drawer_open = !self.drawer_open;
+                if self.drawer_open && self.drawer_tab == BottomDrawerTab::Terminal {
+                    if let Some(t) = self.terminal_tabs.get(self.active_terminal_tab) {
+                        let tid = t.id;
+                        self.ensure_terminal_session(tid, window, cx);
+                    }
+                    self.terminal_focus_handle.focus(window, cx);
+                }
             }
             PaletteCommandId::ToggleSplitPane => {
                 self.split_visible = !self.split_visible;
@@ -4413,6 +4459,7 @@ impl OkureShell {
         self.next_terminal_id += 1;
         let cwd = self.workspace_root.clone();
         let tab = TerminalTabState::new(id, format!("Shell {id}"), cwd);
+        self.terminal_scroll_handles.insert(id, ScrollHandle::new());
         self.terminal_tabs.push(tab);
         self.active_terminal_tab = self.terminal_tabs.len() - 1;
         if open_drawer {
@@ -4421,6 +4468,9 @@ impl OkureShell {
             self.focus_mode = false;
         }
         self.ensure_terminal_session(id, window, cx);
+        if open_drawer {
+            self.terminal_focus_handle.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -4437,6 +4487,7 @@ impl OkureShell {
         }
         if idx < self.terminal_tabs.len() {
             let mut removed = self.terminal_tabs.remove(idx);
+            self.terminal_scroll_handles.remove(&removed.id);
             if let Some(session) = removed.session.take() {
                 session.close();
             }
@@ -4459,13 +4510,11 @@ impl OkureShell {
         if self.terminal_tabs[pos].session.is_some() {
             return true;
         }
+        self.terminal_scroll_handles.entry(tab_id).or_default();
         let cwd = self.terminal_tabs[pos].cwd.clone();
         match InteractiveTerminalSession::spawn(cwd) {
             Ok((session, rx)) => {
-                let pty_tag = if session.is_pty() { "PTY" } else { "pipe" };
                 self.terminal_tabs[pos].session = Some(session);
-                self.terminal_tabs[pos]
-                    .push_line(format!("[interactive shell started ({pty_tag})]"));
                 cx.spawn_in(window, async move |entity, cx| {
                     while let Ok(ev) = rx.recv().await {
                         let updated = entity.update(cx, |shell, cx| {
@@ -4473,7 +4522,13 @@ impl OkureShell {
                                 shell.terminal_tabs.iter_mut().find(|t| t.id == tab_id)
                             {
                                 match ev {
-                                    TerminalStreamEvent::Output(chunk) => tab.push_chunk(&chunk),
+                                    TerminalStreamEvent::Output(chunk) => {
+                                        tab.push_chunk(&chunk);
+                                        if let Some(sh) = shell.terminal_scroll_handles.get(&tab_id)
+                                        {
+                                            sh.scroll_to_bottom();
+                                        }
+                                    }
                                     TerminalStreamEvent::Exited(code) => {
                                         tab.session = None;
                                         tab.push_line(format!("[shell exited with code {code}]"));
@@ -4524,6 +4579,9 @@ impl OkureShell {
             tab.push_line(text);
         } else if let Some(tab) = self.terminal_tabs.get_mut(self.active_terminal_tab) {
             tab.push_line(text);
+        }
+        if let Some(sh) = self.terminal_scroll_handles.get(&tab_id) {
+            sh.scroll_to_bottom();
         }
     }
 
@@ -4660,36 +4718,24 @@ impl OkureShell {
         }
     }
 
-    fn run_terminal_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cmd_text = self.terminal_input.read(cx).value().to_string();
-        self.terminal_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-
+    fn send_terminal_bytes(&mut self, bytes: &[u8], window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal_tabs.is_empty() {
             self.spawn_terminal_tab(true, window, cx);
         }
         let tab_idx = self.active_terminal_tab.min(self.terminal_tabs.len() - 1);
         let tab_id = self.terminal_tabs[tab_idx].id;
-        self.terminal_tabs[tab_idx].push_history(cmd_text.clone());
-
         if !self.ensure_terminal_session(tab_id, window, cx) {
             cx.notify();
             return;
         }
-        if let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == tab_id) {
-            let outcome = tab.session.as_ref().map(|session| {
-                let is_pty = session.is_pty();
-                let res = session.send_input(&format!("{cmd_text}\n"));
-                (is_pty, res)
-            });
-            if let Some((is_pty, res)) = outcome {
-                if !is_pty && !cmd_text.trim().is_empty() {
-                    tab.push_line(format!("$ {cmd_text}"));
-                }
-                if let Err(err) = res {
-                    tab.push_line(format!("[stdin error: {err}]"));
-                }
-            }
+        if let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == tab_id)
+            && let Some(ref session) = tab.session
+            && let Err(err) = session.send_bytes(bytes)
+        {
+            tab.push_line(format!("[stdin error: {err}]"));
+        }
+        if let Some(sh) = self.terminal_scroll_handles.get(&tab_id) {
+            sh.scroll_to_bottom();
         }
         cx.notify();
     }
@@ -5088,7 +5134,7 @@ impl OkureShell {
 }
 
 impl Render for OkureShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let palette = OkurePalette::from_theme(&theme);
         let ws_name = self
@@ -5148,8 +5194,15 @@ impl Render for OkureShell {
             .on_action(cx.listener(|this, _: &RunActiveFileAction, window, cx| {
                 this.run_active_file(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleBottomDrawer, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleBottomDrawer, window, cx| {
                 this.drawer_open = !this.drawer_open;
+                if this.drawer_open && this.drawer_tab == BottomDrawerTab::Terminal {
+                    if let Some(t) = this.terminal_tabs.get(this.active_terminal_tab) {
+                        let tid = t.id;
+                        this.ensure_terminal_session(tid, window, cx);
+                    }
+                    this.terminal_focus_handle.focus(window, cx);
+                }
                 this.persist_session();
                 cx.notify();
             }))
@@ -5425,7 +5478,7 @@ impl Render for OkureShell {
                                 resizable_panel()
                                     .size(px(165.))
                                     .size_range(px(110.)..px(480.))
-                                    .child(self.render_bottom_drawer(&theme, &palette, cx)),
+                                    .child(self.render_bottom_drawer(&theme, &palette, window, cx)),
                             )
                         }),
                 ),
@@ -9638,6 +9691,7 @@ impl OkureShell {
         &self,
         theme: &gpui_kit::component::theme::Theme,
         palette: &OkurePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let err_count = self
@@ -9708,12 +9762,14 @@ impl OkureShell {
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.drawer_tab = tab_kind;
-                                    if tab_kind == BottomDrawerTab::Terminal
-                                        && let Some(t) =
+                                    if tab_kind == BottomDrawerTab::Terminal {
+                                        if let Some(t) =
                                             this.terminal_tabs.get(this.active_terminal_tab)
-                                    {
-                                        let tid = t.id;
-                                        this.ensure_terminal_session(tid, window, cx);
+                                        {
+                                            let tid = t.id;
+                                            this.ensure_terminal_session(tid, window, cx);
+                                        }
+                                        this.terminal_focus_handle.focus(window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -9838,9 +9894,15 @@ impl OkureShell {
                         let active_cwd = active_tab_ref
                             .map(|t| t.cwd.as_path())
                             .unwrap_or(self.workspace_root.as_path());
-                        let active_lines: Vec<String> = active_tab_ref
-                            .map(|t| t.lines.clone())
+                        let active_tab_id = active_tab_ref.map(|t| t.id).unwrap_or(0);
+                        let active_rows: Vec<TerminalRenderRow> = active_tab_ref
+                            .map(|t| t.screen.render_rows())
                             .unwrap_or_default();
+                        let scroll_handle = self
+                            .terminal_scroll_handles
+                            .get(&active_tab_id)
+                            .cloned()
+                            .unwrap_or_else(ScrollHandle::new);
                         let tab_count = self.terminal_tabs.len();
 
                         body.child(
@@ -9849,7 +9911,7 @@ impl OkureShell {
                                 .child(
                                     h_flex()
                                         .w_full()
-                                        .h(px(24.))
+                                        .h(rems(2.0))
                                         .px_2()
                                         .gap_1()
                                         .justify_between()
@@ -9867,7 +9929,7 @@ impl OkureShell {
                                                         let is_sel = idx == active_tab_idx;
                                                         h_flex()
                                                             .id(("term-tab-pill", tab.id))
-                                                            .h(px(19.))
+                                                            .h(rems(1.35))
                                                             .px_2()
                                                             .gap_1()
                                                             .items_center()
@@ -9893,12 +9955,14 @@ impl OkureShell {
                                                                             tid, window, cx,
                                                                         );
                                                                     }
+                                                                    this.terminal_focus_handle
+                                                                        .focus(window, cx);
                                                                     cx.notify();
                                                                 },
                                                             ))
                                                             .child(
                                                                 Icon::new(LucideIcon::Terminal)
-                                                                    .size(px(10.))
+                                                                    .size(rems(0.75))
                                                                     .text_color(if is_sel {
                                                                         palette.ochre_accent
                                                                     } else {
@@ -9907,7 +9971,7 @@ impl OkureShell {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(rems(0.72))
                                                                     .text_color(if is_sel {
                                                                         theme.foreground
                                                                     } else {
@@ -9936,7 +10000,7 @@ impl OkureShell {
                                                                             Icon::new(
                                                                                 IconName::Close,
                                                                             )
-                                                                            .size(px(9.))
+                                                                            .size(rems(0.7))
                                                                             .text_color(
                                                                                 theme
                                                                                     .muted_foreground,
@@ -9948,8 +10012,7 @@ impl OkureShell {
                                                 ))
                                                 .child(
                                                     Button::new("new-term-tab")
-                                                        .xsmall()
-                                                        .compact()
+                                                        .small()
                                                         .ghost()
                                                         .icon(IconName::Plus)
                                                         .tooltip("New Interactive Terminal")
@@ -9966,6 +10029,18 @@ impl OkureShell {
                                             h_flex()
                                                 .gap_1()
                                                 .items_center()
+                                                .child(
+                                                    div()
+                                                        .max_w(px(200.))
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_size(rems(0.68))
+                                                        .text_color(theme.muted_foreground)
+                                                        .truncate()
+                                                        .child(shorten_path_for_display(
+                                                            active_cwd,
+                                                            &self.workspace_root,
+                                                        )),
+                                                )
                                                 .when(is_pty, |row| {
                                                     row.child(
                                                         div()
@@ -9973,7 +10048,7 @@ impl OkureShell {
                                                             .py(px(1.))
                                                             .rounded(px(3.))
                                                             .bg(palette.badge_ok_fg.opacity(0.18))
-                                                            .text_size(px(9.5))
+                                                            .text_size(rems(0.64))
                                                             .text_color(palette.badge_ok_fg)
                                                             .child("PTY"),
                                                     )
@@ -10015,120 +10090,112 @@ impl OkureShell {
                                                                 .get_mut(this.active_terminal_tab)
                                                             {
                                                                 tab.clear();
+                                                                if let Some(ref session) =
+                                                                    tab.session
+                                                                {
+                                                                    let _ =
+                                                                        session.send_bytes(b"\x0c");
+                                                                }
                                                             }
                                                             cx.notify();
                                                         })),
                                                 ),
                                         ),
                                 )
-                                .child(
-                                    v_flex()
+                                .child({
+                                    let is_focused_pred = self.terminal_focus_handle.clone();
+                                    let focus_border = palette.ochre_accent.opacity(0.45);
+                                    div()
+                                        .id(("term-viewport", active_tab_id))
                                         .flex_1()
                                         .min_h_0()
                                         .w_full()
                                         .px_3()
-                                        .py_1()
-                                        .overflow_y_scrollbar()
+                                        .py_2()
+                                        .bg(theme.background)
+                                        .border_l_2()
+                                        .border_color(theme.transparent)
+                                        .focus(|s| s.border_color(focus_border))
+                                        .track_focus(&self.terminal_focus_handle)
+                                        .track_scroll(&scroll_handle)
+                                        .overflow_y_scroll()
+                                        .cursor_text()
                                         .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
-                                        .gap(px(1.))
-                                        .children(active_lines.iter().map(|line| {
-                                            let spans = parse_ansi(line);
-                                            render_ansi_spans(&spans, theme, palette.is_dark)
-                                        })),
-                                )
-                                .child(
-                                    h_flex()
-                                        .px_3()
-                                        .py_1()
-                                        .border_t_1()
-                                        .border_color(theme.border)
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .max_w(px(160.))
-                                                .font_family(theme.mono_font_family.clone())
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .truncate()
-                                                .child(shorten_path_for_display(
-                                                    active_cwd,
-                                                    &self.workspace_root,
-                                                )),
+                                        .text_size(theme.mono_font_size)
+                                        .line_height(rems(1.35))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.ensure_terminal_session(
+                                                    active_tab_id,
+                                                    window,
+                                                    cx,
+                                                );
+                                                this.terminal_focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            }),
                                         )
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &KeyDownEvent, window, cx| {
+                                                let ks = &ev.keystroke;
+                                                let key = ks.key.as_str();
+                                                let m = &ks.modifiers;
+                                                // Let global IDE shortcuts pass through.
+                                                let is_app_shortcut = (m.control || m.platform)
+                                                    && (matches!(key, "`" | "=" | "+" | "-" | "0")
+                                                        || (m.shift
+                                                            && key.eq_ignore_ascii_case("p")));
+                                                if is_app_shortcut {
+                                                    return;
+                                                }
+                                                // Support Ctrl+Shift+V / Cmd+V paste.
+                                                if (m.control
+                                                    && m.shift
+                                                    && key.eq_ignore_ascii_case("v"))
+                                                    || (m.platform
+                                                        && key.eq_ignore_ascii_case("v"))
+                                                {
+                                                    if let Some(text) = cx
+                                                        .read_from_clipboard()
+                                                        .and_then(|item| item.text())
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        this.send_terminal_bytes(
+                                                            text.as_bytes(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }
+                                                    return;
+                                                }
+                                                if let Some(bytes) = keystroke_to_pty_bytes(
+                                                    key,
+                                                    ks.key_char.as_deref(),
+                                                    m.control,
+                                                    m.alt,
+                                                    m.shift,
+                                                    m.platform,
+                                                ) {
+                                                    this.send_terminal_bytes(&bytes, window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
                                         .child(
-                                            div()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .text_xs()
-                                                .text_color(palette.ochre_accent)
-                                                .child("$"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .capture_key_down(cx.listener(
-                                                    |this, ev: &KeyDownEvent, window, cx| {
-                                                        match ev.keystroke.key.as_str() {
-                                                            "up" => {
-                                                                let val = this
-                                                                    .terminal_tabs
-                                                                    .get_mut(
-                                                                        this.active_terminal_tab,
-                                                                    )
-                                                                    .and_then(|t| t.history_up())
-                                                                    .map(str::to_string);
-                                                                if let Some(cmd) = val {
-                                                                    this.terminal_input.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_value(
-                                                                                cmd, window, cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                    cx.stop_propagation();
-                                                                    cx.notify();
-                                                                }
-                                                            }
-                                                            "down" => {
-                                                                let val = this
-                                                                    .terminal_tabs
-                                                                    .get_mut(
-                                                                        this.active_terminal_tab,
-                                                                    )
-                                                                    .and_then(|t| t.history_down())
-                                                                    .unwrap_or("")
-                                                                    .to_string();
-                                                                this.terminal_input.update(
-                                                                    cx,
-                                                                    |s, cx| {
-                                                                        s.set_value(
-                                                                            val, window, cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                                cx.stop_propagation();
-                                                                cx.notify();
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    },
-                                                ))
-                                                .child(Input::new(&self.terminal_input).xsmall()),
-                                        )
-                                        .child(
-                                            Button::new("term-send")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Play)
-                                                .tooltip("Send Input (Enter)")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.run_terminal_command(window, cx);
+                                            v_flex()
+                                                .w_full()
+                                                .min_h_full()
+                                                .children(active_rows.into_iter().map(|row| {
+                                                    render_terminal_row(
+                                                        &row,
+                                                        is_focused_pred.is_focused(window),
+                                                        theme,
+                                                        palette,
+                                                    )
                                                 })),
-                                        ),
-                                ),
+                                        )
+                                }),
                         )
                     }
                     BottomDrawerTab::Problems => body.child(
@@ -11913,9 +11980,132 @@ fn format_kernel_endpoint_label(spec: &KernelSpecInfo, workspace_root: &Path) ->
         .unwrap_or_else(|| "Global ZMQ".to_string())
 }
 
+fn suggest_new_notebook_filename(dir: &Path) -> String {
+    let first = "untitled.ipynb".to_string();
+    if !dir.join(&first).exists() {
+        return first;
+    }
+    for n in 1..1000 {
+        let candidate = format!("untitled_{n}.ipynb");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn render_terminal_row(
+    row: &TerminalRenderRow,
+    is_focused: bool,
+    theme: &gpui_kit::component::theme::Theme,
+    palette: &OkurePalette,
+) -> AnyElement {
+    let cursor_col = row.cursor_col;
+    if row.spans.is_empty() && cursor_col.is_none() {
+        return div()
+            .w_full()
+            .min_h(rems(1.35))
+            .child(" ")
+            .into_any_element();
+    }
+
+    let mut col_offset = 0usize;
+    let mut children: Vec<AnyElement> = Vec::with_capacity(row.spans.len() + 2);
+    for span in &row.spans {
+        let span_chars: Vec<char> = span.text.chars().collect();
+        let span_len = span_chars.len();
+        let mut fg = span
+            .style
+            .fg
+            .map(|c| ansi_color_to_hsla(c, palette.is_dark))
+            .unwrap_or(theme.foreground);
+        let mut bg = span
+            .style
+            .bg
+            .map(|c| ansi_color_to_hsla(c, palette.is_dark));
+        if span.style.inverse {
+            let old_fg = fg;
+            fg = bg.unwrap_or(theme.background);
+            bg = Some(old_fg);
+        }
+        if span.style.dim {
+            fg = fg.opacity(0.62);
+        }
+
+        let make_piece = |text: String, is_cursor: bool| -> AnyElement {
+            let mut el = div().whitespace_nowrap().flex_none().child(text);
+            if is_cursor {
+                if is_focused {
+                    el = el.bg(palette.ochre_accent).text_color(theme.background);
+                } else {
+                    el = el
+                        .border_1()
+                        .border_color(palette.ochre_accent.opacity(0.7))
+                        .text_color(fg);
+                }
+            } else {
+                el = el.text_color(fg);
+                if let Some(bg_color) = bg {
+                    el = el.bg(bg_color);
+                }
+            }
+            if span.style.bold {
+                el = el.font_weight(FontWeight::SEMIBOLD);
+            }
+            if span.style.italic {
+                el = el.italic();
+            }
+            if span.style.underline {
+                el = el.underline();
+            }
+            el.into_any_element()
+        };
+
+        if let Some(c_col) = cursor_col
+            && c_col >= col_offset
+            && c_col < col_offset + span_len
+        {
+            let rel = c_col - col_offset;
+            if rel > 0 {
+                children.push(make_piece(span_chars[..rel].iter().collect(), false));
+            }
+            children.push(make_piece(span_chars[rel].to_string(), true));
+            if rel + 1 < span_len {
+                children.push(make_piece(span_chars[rel + 1..].iter().collect(), false));
+            }
+        } else {
+            children.push(make_piece(span.text.clone(), false));
+        }
+
+        col_offset += span_len;
+    }
+
+    h_flex()
+        .w_full()
+        .min_h(rems(1.35))
+        .items_center()
+        .children(children)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggest_new_notebook_filename_avoids_existing_files() {
+        let dir = std::env::temp_dir().join(format!("okure-nb-suggest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(suggest_new_notebook_filename(&dir), "untitled.ipynb");
+        fs::write(dir.join("untitled.ipynb"), "{}").unwrap();
+        assert_eq!(suggest_new_notebook_filename(&dir), "untitled_1.ipynb");
+        fs::write(dir.join("untitled_1.ipynb"), "{}").unwrap();
+        assert_eq!(suggest_new_notebook_filename(&dir), "untitled_2.ipynb");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn log_level_inference_and_filtering_work_correctly() {

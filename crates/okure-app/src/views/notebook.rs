@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, ShowDocumentHandler};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
@@ -13,8 +15,9 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
     ParentElement, Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, img, point, prelude::FluentBuilder, px, rems,
+    Styled, Subscription, Task, Window, div, img, point, prelude::FluentBuilder, px, rems,
 };
+use lsp_types::DiagnosticSeverity;
 use okure_core::notebook::{Cell, CellKind, CellOutput, NotebookDoc, ScriptLanguage};
 use okure_kernels::{
     AnsiSpan, ExecuteRequest, KernelEvent, KernelLanguage, KernelSession, KernelStatus,
@@ -22,6 +25,7 @@ use okure_kernels::{
 };
 use serde_json::Value;
 
+use crate::lsp_client::{LspManager, NotebookVirtualDoc, convert_lsp_diagnostics, lsp_uri_to_path};
 use crate::runtime::spawn_tokio_channel;
 use crate::state::KernelEntry;
 use crate::theme::{OkurePalette, ansi_color_to_hsla};
@@ -29,11 +33,19 @@ use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
 };
 
+static VIRTUAL_NB_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 /// Events emitted by [`NotebookView`] to `OkureShell`.
 #[derive(Debug, Clone)]
 pub enum NotebookViewEvent {
     DirtyChanged(bool),
     Saved(PathBuf),
+    SaveAsRequested,
+    OpenLocationRequested {
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    },
     VariablesUpdated(Vec<okure_kernels::VariableInfo>),
     RunOvernightKaggleRequested {
         title: String,
@@ -52,6 +64,8 @@ struct CellEntry {
     running: bool,
     queued: bool,
     elapsed_ms: Option<u64>,
+    error_count: usize,
+    warn_count: usize,
     metadata: serde_json::Map<String, Value>,
     _sub: Subscription,
 }
@@ -83,9 +97,26 @@ pub struct NotebookView {
     status_message: Option<String>,
     scroll_handle: ScrollHandle,
     smooth_scroll: SmoothScrollAnimator,
+    lsp_manager: Option<Arc<LspManager>>,
+    virtual_doc: Option<Arc<Mutex<NotebookVirtualDoc>>>,
+    workspace_root: PathBuf,
+    _diag_task: Option<Task<()>>,
 }
 
 impl EventEmitter<NotebookViewEvent> for NotebookView {}
+
+impl Drop for NotebookView {
+    fn drop(&mut self) {
+        if let (Some(lsp), Some(vdoc)) = (&self.lsp_manager, &self.virtual_doc) {
+            let vpath = vdoc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .virtual_path
+                .clone();
+            lsp.did_close(&vpath);
+        }
+    }
+}
 
 impl Focusable for NotebookView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -139,7 +170,234 @@ impl NotebookView {
             status_message: None,
             scroll_handle: ScrollHandle::new(),
             smooth_scroll: SmoothScrollAnimator::new(),
+            lsp_manager: None,
+            virtual_doc: None,
+            workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            _diag_task: None,
         }
+    }
+
+    fn comment_prefix_for(lang: ScriptLanguage) -> &'static str {
+        match lang {
+            ScriptLanguage::Rust => "//",
+            _ => "#",
+        }
+    }
+
+    fn virtual_ext_for(lang: ScriptLanguage) -> Option<&'static str> {
+        match lang {
+            ScriptLanguage::Python => Some("py"),
+            ScriptLanguage::Rust => Some("rs"),
+            _ => None,
+        }
+    }
+
+    fn paths_match(a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+
+    fn code_cell_sources(&self, cx: &App) -> Vec<(String, String)> {
+        self.cells
+            .iter()
+            .filter(|c| c.kind == CellKind::Code)
+            .map(|c| (c.id.clone(), c.editor.read(cx).value().to_string()))
+            .collect()
+    }
+
+    fn attach_lsp_to_cell_editor(
+        &self,
+        editor: &Entity<EditorState>,
+        cell_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(lsp), Some(vdoc)) = (&self.lsp_manager, &self.virtual_doc) else {
+            return;
+        };
+        let comment_prefix = Self::comment_prefix_for(self.script_language);
+        let provider = lsp.provider_for_notebook_cell(Arc::clone(vdoc), cell_id, comment_prefix);
+        let virtual_path = vdoc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .virtual_path
+            .clone();
+        let vdoc_for_nav = Arc::clone(vdoc);
+        let weak = cx.weak_entity();
+        let show_document: ShowDocumentHandler = Rc::new(move |params, window, cx| {
+            let Some(target_path) = lsp_uri_to_path(&params.uri) else {
+                return false;
+            };
+            let pos = params
+                .selection
+                .map(|r| r.start)
+                .unwrap_or_else(|| lsp_types::Position::new(0, 0));
+            let is_virtual = Self::paths_match(&target_path, &virtual_path);
+            let mapped = if is_virtual {
+                vdoc_for_nav
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map_virtual_position(pos)
+                    .map(|(cid, lpos)| (cid.to_string(), lpos))
+            } else {
+                None
+            };
+            let weak = weak.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some((target_cell_id, local_pos)) = mapped {
+                        if let Some(cell_idx) =
+                            this.cells.iter().position(|c| c.id == target_cell_id)
+                        {
+                            this.selected_cell = cell_idx;
+                            let editor = this.cells[cell_idx].editor.clone();
+                            let fh = editor.read(cx).focus_handle(cx);
+                            fh.focus(window, cx);
+                            editor.update(cx, |state, cx| {
+                                state.set_cursor_position(local_pos, window, cx);
+                            });
+                            cx.notify();
+                        }
+                    } else if !is_virtual {
+                        cx.emit(NotebookViewEvent::OpenLocationRequested {
+                            path: target_path,
+                            line: (pos.line as usize).saturating_add(1),
+                            col: (pos.character as usize).saturating_add(1),
+                        });
+                    }
+                });
+            });
+            true
+        });
+
+        editor.update(cx, |state, cx| {
+            let lsp_cfg = state.lsp_mut();
+            lsp_cfg.completion_provider = Some(provider.clone());
+            lsp_cfg.hover_provider = Some(provider.clone());
+            lsp_cfg.definition_provider = Some(provider);
+            lsp_cfg.show_document = Some(show_document);
+            state.refresh(cx);
+        });
+    }
+
+    fn sync_virtual_lsp_doc(&self, cx: &App) {
+        let (Some(lsp), Some(vdoc)) = (&self.lsp_manager, &self.virtual_doc) else {
+            return;
+        };
+        let comment_prefix = Self::comment_prefix_for(self.script_language);
+        let code_cells = self.code_cell_sources(cx);
+        let (virtual_path, full_source) = {
+            let mut guard = vdoc.lock().unwrap_or_else(|e| e.into_inner());
+            let vp = guard.virtual_path.clone();
+            *guard = NotebookVirtualDoc::build(vp.clone(), &code_cells, comment_prefix);
+            (vp, guard.source.clone())
+        };
+        lsp.did_change(&virtual_path, full_source);
+    }
+
+    /// Attaches an [`LspManager`] backed by a virtual concatenated source file so code cells get
+    /// completions, hover, go-to-definition, and live diagnostics across cells.
+    pub fn attach_lsp(
+        &mut self,
+        lsp: Arc<LspManager>,
+        workspace_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace_root = workspace_root;
+        let Some(ext) = Self::virtual_ext_for(self.script_language) else {
+            return;
+        };
+        if let (Some(prev_lsp), Some(prev_vdoc)) =
+            (self.lsp_manager.take(), self.virtual_doc.take())
+        {
+            let prev_path = prev_vdoc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .virtual_path
+                .clone();
+            prev_lsp.did_close(&prev_path);
+        }
+
+        let seq = VIRTUAL_NB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| p.exists())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let virtual_path = base_dir.join(format!(".okure_nb_{seq}.{ext}"));
+        let comment_prefix = Self::comment_prefix_for(self.script_language);
+        let code_cells = self.code_cell_sources(cx);
+        let doc = NotebookVirtualDoc::build(virtual_path.clone(), &code_cells, comment_prefix);
+        let initial_source = doc.source.clone();
+        let vdoc = Arc::new(Mutex::new(doc));
+
+        self.lsp_manager = Some(Arc::clone(&lsp));
+        self.virtual_doc = Some(Arc::clone(&vdoc));
+
+        for idx in 0..self.cells.len() {
+            if self.cells[idx].kind == CellKind::Code {
+                let editor = self.cells[idx].editor.clone();
+                let cell_id = self.cells[idx].id.clone();
+                self.attach_lsp_to_cell_editor(&editor, cell_id, cx);
+            }
+        }
+
+        lsp.did_open(&virtual_path, initial_source);
+
+        let rx = lsp.subscribe_diagnostics();
+        let diag_vpath = virtual_path;
+        let diag_vdoc = Arc::clone(&vdoc);
+        self._diag_task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok((event_path, diags)) = rx.recv().await {
+                if !Self::paths_match(&event_path, &diag_vpath) {
+                    continue;
+                }
+                let grouped = {
+                    let guard = diag_vdoc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.split_diagnostics_by_cell(&diags)
+                };
+                let updated = this.update(cx, |view, cx| {
+                    for cell in &mut view.cells {
+                        if cell.kind != CellKind::Code {
+                            continue;
+                        }
+                        let cell_diags = grouped.get(&cell.id).map(Vec::as_slice).unwrap_or(&[]);
+                        let mut errs = 0_usize;
+                        let mut warns = 0_usize;
+                        for d in cell_diags {
+                            match d.severity {
+                                Some(DiagnosticSeverity::ERROR) => errs = errs.saturating_add(1),
+                                Some(DiagnosticSeverity::WARNING) => {
+                                    warns = warns.saturating_add(1)
+                                }
+                                _ => {}
+                            }
+                        }
+                        cell.error_count = errs;
+                        cell.warn_count = warns;
+                        let converted = convert_lsp_diagnostics(cell_diags);
+                        cell.editor.update(cx, |state, cx| {
+                            if let Some(set) = state.diagnostics_mut() {
+                                set.clear();
+                                set.extend(converted);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn build_cell_entry(
@@ -168,11 +426,14 @@ impl NotebookView {
                 .default_value(source)
         });
         let cell_id = cell.id.clone();
-        let sub = cx.subscribe_in(&editor, window, |this, _, event, _window, cx| {
+        let sub = cx.subscribe_in(&editor, window, move |this, _, event, _window, cx| {
             if matches!(event, InputEvent::Change) {
                 if !this.dirty {
                     this.dirty = true;
                     cx.emit(NotebookViewEvent::DirtyChanged(true));
+                }
+                if is_code {
+                    this.sync_virtual_lsp_doc(cx);
                 }
                 cx.notify();
             }
@@ -187,6 +448,8 @@ impl NotebookView {
             running: false,
             queued: false,
             elapsed_ms: None,
+            error_count: 0,
+            warn_count: 0,
             metadata: cell.metadata,
             _sub: sub,
         }
@@ -232,8 +495,7 @@ impl NotebookView {
     /// Saves the notebook to disk in `.ipynb` v4 or `# %%` / `// %%` percent-script format.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(ref path) = self.file_path else {
-            self.status_message = Some("No file path assigned yet".to_string());
-            cx.notify();
+            cx.emit(NotebookViewEvent::SaveAsRequested);
             return;
         };
 
@@ -265,6 +527,26 @@ impl NotebookView {
         }
     }
 
+    /// Assigns `path` to this notebook (appending `.ipynb` when omitted), writes it to disk,
+    /// and re-binds virtual LSP paths if the parent directory changed.
+    pub fn save_to_path(&mut self, mut path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_percent_script && path.extension().is_none() {
+            path.set_extension("ipynb");
+        }
+        let prev_parent = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let next_parent = path.parent().map(Path::to_path_buf);
+        let parent_changed = prev_parent != next_parent;
+        self.file_path = Some(path);
+        self.save(cx);
+        if parent_changed && let Some(lsp) = self.lsp_manager.clone() {
+            self.attach_lsp(lsp, self.workspace_root.clone(), window, cx);
+        }
+    }
+
     fn add_cell(&mut self, kind: CellKind, window: &mut Window, cx: &mut Context<Self>) {
         let insert_idx = (self.selected_cell + 1).min(self.cells.len());
         self.insert_cell_at(insert_idx, kind, window, cx);
@@ -290,12 +572,17 @@ impl NotebookView {
         let mut entry = Self::build_cell_entry(cell, self.script_language, window, cx);
         if kind == CellKind::Markdown {
             entry.markdown_editing = true;
+        } else if kind == CellKind::Code {
+            self.attach_lsp_to_cell_editor(&entry.editor, entry.id.clone(), cx);
         }
         let editor_focus = entry.editor.read(cx).focus_handle(cx);
         let idx = insert_idx.min(self.cells.len());
         self.cells.insert(idx, entry);
         self.selected_cell = idx;
         self.dirty = true;
+        if kind == CellKind::Code {
+            self.sync_virtual_lsp_doc(cx);
+        }
         editor_focus.focus(window, cx);
         cx.emit(NotebookViewEvent::DirtyChanged(true));
         cx.notify();
@@ -338,12 +625,16 @@ impl NotebookView {
         if self.cells.len() <= 1 || idx >= self.cells.len() {
             return;
         }
+        let removed_code = self.cells[idx].kind == CellKind::Code;
         self.cells.remove(idx);
         if self.selected_cell >= self.cells.len() {
             self.selected_cell = self.cells.len() - 1;
         }
         if self.hovered_cell == Some(idx) {
             self.hovered_cell = None;
+        }
+        if removed_code {
+            self.sync_virtual_lsp_doc(cx);
         }
         self.dirty = true;
         cx.emit(NotebookViewEvent::DirtyChanged(true));
@@ -358,6 +649,7 @@ impl NotebookView {
         let target = target as usize;
         self.cells.swap(idx, target);
         self.selected_cell = target;
+        self.sync_virtual_lsp_doc(cx);
         self.dirty = true;
         cx.emit(NotebookViewEvent::DirtyChanged(true));
         cx.notify();
@@ -428,8 +720,10 @@ impl NotebookView {
             self.selected_cell = idx + 1;
         } else {
             let entry = Self::build_cell_entry(Cell::code(""), self.script_language, window, cx);
+            self.attach_lsp_to_cell_editor(&entry.editor, entry.id.clone(), cx);
             self.cells.push(entry);
             self.selected_cell = self.cells.len() - 1;
+            self.sync_virtual_lsp_doc(cx);
             self.dirty = true;
             cx.emit(NotebookViewEvent::DirtyChanged(true));
         }
@@ -1044,12 +1338,13 @@ impl Render for NotebookView {
                                         this.run_overnight_kaggle(cx);
                                     })),
                             )
-                            .when(self.file_path.is_some() && self.dirty, |row| {
+                            .when(self.dirty || self.file_path.is_none(), |row| {
                                 row.child(
                                     Button::new("nb-save")
                                         .small()
                                         .ghost()
                                         .label("Save")
+                                        .tooltip("Save Notebook (Ctrl+S)")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.save(cx);
                                         })),
@@ -1358,7 +1653,12 @@ impl NotebookView {
         });
 
         let status_footer_visible = cell.kind == CellKind::Code
-            && (show_actions || cell.running || cell.queued || cell.elapsed_ms.is_some());
+            && (show_actions
+                || cell.running
+                || cell.queued
+                || cell.elapsed_ms.is_some()
+                || cell.error_count > 0
+                || cell.warn_count > 0);
 
         v_flex()
             .id(("nb-cell", idx))
@@ -1633,7 +1933,43 @@ impl NotebookView {
                                                                                 )),
                                                                         )
                                                                     },
-                                                                ),
+                                                                )
+                                                                .when(cell.error_count > 0, |s| {
+                                                                    s.child(
+                                                                        div()
+                                                                            .font_family(
+                                                                                theme
+                                                                                    .mono_font_family
+                                                                                    .clone(),
+                                                                            )
+                                                                            .text_size(px(10.))
+                                                                            .text_color(
+                                                                                theme.danger,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "E:{}",
+                                                                                cell.error_count
+                                                                            )),
+                                                                    )
+                                                                })
+                                                                .when(cell.warn_count > 0, |s| {
+                                                                    s.child(
+                                                                        div()
+                                                                            .font_family(
+                                                                                theme
+                                                                                    .mono_font_family
+                                                                                    .clone(),
+                                                                            )
+                                                                            .text_size(px(10.))
+                                                                            .text_color(
+                                                                                theme.warning,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "W:{}",
+                                                                                cell.warn_count
+                                                                            )),
+                                                                    )
+                                                                }),
                                                         )
                                                         .child(
                                                             div()

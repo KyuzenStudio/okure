@@ -889,6 +889,21 @@ impl LspManager {
         })
     }
 
+    /// Creates a `gpui_kit` LSP provider bound to a single code cell inside a virtual notebook document.
+    pub fn provider_for_notebook_cell(
+        self: &Arc<Self>,
+        virtual_doc: Arc<Mutex<NotebookVirtualDoc>>,
+        cell_id: String,
+        comment_prefix: &'static str,
+    ) -> Rc<NotebookCellLspProvider> {
+        Rc::new(NotebookCellLspProvider {
+            manager: Arc::clone(self),
+            virtual_doc,
+            cell_id,
+            comment_prefix,
+        })
+    }
+
     fn running_server(&self, lang: LspLanguage) -> Option<Arc<LspClientHandle>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let key = (lang, state.workspace_root.clone());
@@ -1925,6 +1940,447 @@ impl DefinitionProvider for OkureLspProvider {
                 return Ok(links);
             }
             Ok(builtin_definitions(&fallback_path, &fallback_text, offset))
+        })
+    }
+}
+
+/// Line and byte mapping for a single code cell inside a concatenated [`NotebookVirtualDoc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookCellSpan {
+    pub cell_id: String,
+    pub start_line: u32,
+    pub line_count: u32,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+/// Virtual concatenated source file representing all code cells of an open notebook for LSP.
+#[derive(Debug, Clone)]
+pub struct NotebookVirtualDoc {
+    pub virtual_path: PathBuf,
+    pub source: String,
+    pub cells: Vec<NotebookCellSpan>,
+}
+
+impl NotebookVirtualDoc {
+    /// Builds a virtual document by concatenating `(cell_id, source)` pairs separated by percent markers.
+    pub fn build(virtual_path: PathBuf, cells: &[(String, String)], comment_prefix: &str) -> Self {
+        let mut source = String::new();
+        let mut spans = Vec::with_capacity(cells.len());
+        let mut current_line: u32 = 0;
+
+        for (idx, (cell_id, cell_source)) in cells.iter().enumerate() {
+            if idx > 0 {
+                source.push('\n');
+                current_line = current_line.saturating_add(1);
+            }
+            let marker = format!("{comment_prefix} %% cell {idx}\n");
+            source.push_str(&marker);
+            current_line = current_line.saturating_add(1);
+
+            let byte_start = source.len();
+            source.push_str(cell_source);
+            let byte_end = source.len();
+            let line_count =
+                (cell_source.bytes().filter(|&b| b == b'\n').count() as u32).saturating_add(1);
+
+            spans.push(NotebookCellSpan {
+                cell_id: cell_id.clone(),
+                start_line: current_line,
+                line_count,
+                byte_start,
+                byte_end,
+            });
+            current_line = current_line.saturating_add(line_count);
+        }
+
+        Self {
+            virtual_path,
+            source,
+            cells: spans,
+        }
+    }
+
+    /// Replaces the text of `cell_id` and recomputes all subsequent line/byte spans.
+    pub fn update_cell_source(&mut self, cell_id: &str, new_source: &str, comment_prefix: &str) {
+        let updated_cells: Vec<(String, String)> = self
+            .cells
+            .iter()
+            .map(|span| {
+                let text = if span.cell_id == cell_id {
+                    new_source.to_string()
+                } else {
+                    self.source
+                        .get(span.byte_start..span.byte_end)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                (span.cell_id.clone(), text)
+            })
+            .collect();
+        *self = Self::build(self.virtual_path.clone(), &updated_cells, comment_prefix);
+    }
+
+    /// Returns the starting 0-based line of `cell_id` in the virtual document.
+    pub fn cell_start_line(&self, cell_id: &str) -> Option<u32> {
+        self.cells
+            .iter()
+            .find(|s| s.cell_id == cell_id)
+            .map(|s| s.start_line)
+    }
+
+    /// Converts a cell-local 0-based [`Position`] into a virtual-document [`Position`].
+    pub fn virtual_position(&self, cell_id: &str, local_pos: Position) -> Option<Position> {
+        let span = self.cells.iter().find(|s| s.cell_id == cell_id)?;
+        Some(Position::new(
+            span.start_line.saturating_add(local_pos.line),
+            local_pos.character,
+        ))
+    }
+
+    /// Converts a cell-local UTF-8 byte offset into a virtual-document UTF-8 byte offset.
+    pub fn virtual_byte_offset(&self, cell_id: &str, local_offset: usize) -> Option<usize> {
+        let span = self.cells.iter().find(|s| s.cell_id == cell_id)?;
+        let cell_len = span.byte_end.saturating_sub(span.byte_start);
+        Some(span.byte_start.saturating_add(local_offset.min(cell_len)))
+    }
+
+    /// Maps a virtual-document 0-based [`Position`] back to `(cell_id, local_position)`.
+    pub fn map_virtual_position(&self, pos: Position) -> Option<(&str, Position)> {
+        let span = self.cells.iter().find(|s| {
+            pos.line >= s.start_line && pos.line < s.start_line.saturating_add(s.line_count)
+        })?;
+        Some((
+            span.cell_id.as_str(),
+            Position::new(pos.line.saturating_sub(span.start_line), pos.character),
+        ))
+    }
+
+    /// Partitions virtual-document diagnostics by owning code cell and shifts line ranges to cell-local coordinates.
+    pub fn split_diagnostics_by_cell(
+        &self,
+        diags: &[lsp_types::Diagnostic],
+    ) -> BTreeMap<String, Vec<lsp_types::Diagnostic>> {
+        let mut grouped: BTreeMap<String, Vec<lsp_types::Diagnostic>> = BTreeMap::new();
+        for span in &self.cells {
+            grouped.insert(span.cell_id.clone(), Vec::new());
+        }
+        for diag in diags {
+            let line = diag.range.start.line;
+            if let Some(span) = self
+                .cells
+                .iter()
+                .find(|s| line >= s.start_line && line < s.start_line.saturating_add(s.line_count))
+            {
+                let max_local_line = span.line_count.saturating_sub(1);
+                let mut local = diag.clone();
+                local.range.start.line = local
+                    .range
+                    .start
+                    .line
+                    .saturating_sub(span.start_line)
+                    .min(max_local_line);
+                local.range.end.line = local
+                    .range
+                    .end
+                    .line
+                    .saturating_sub(span.start_line)
+                    .min(max_local_line);
+                grouped.entry(span.cell_id.clone()).or_default().push(local);
+            }
+        }
+        grouped
+    }
+}
+
+/// Shifts LSP completion text edit ranges from virtual-document line numbers to cell-local line numbers.
+pub fn shift_completion_item_to_cell(item: &mut CompletionItem, cell_start_line: u32) {
+    if let Some(edit) = item.text_edit.as_mut() {
+        match edit {
+            CompletionTextEdit::Edit(te) => {
+                te.range.start.line = te.range.start.line.saturating_sub(cell_start_line);
+                te.range.end.line = te.range.end.line.saturating_sub(cell_start_line);
+            }
+            CompletionTextEdit::InsertAndReplace(ir) => {
+                ir.insert.start.line = ir.insert.start.line.saturating_sub(cell_start_line);
+                ir.insert.end.line = ir.insert.end.line.saturating_sub(cell_start_line);
+                ir.replace.start.line = ir.replace.start.line.saturating_sub(cell_start_line);
+                ir.replace.end.line = ir.replace.end.line.saturating_sub(cell_start_line);
+            }
+        }
+    }
+    if let Some(extra) = item.additional_text_edits.as_mut() {
+        for te in extra {
+            te.range.start.line = te.range.start.line.saturating_sub(cell_start_line);
+            te.range.end.line = te.range.end.line.saturating_sub(cell_start_line);
+        }
+    }
+}
+
+fn shift_hover_to_cell(hover: &mut Hover, cell_start_line: u32) {
+    if let Some(range) = hover.range.as_mut() {
+        range.start.line = range.start.line.saturating_sub(cell_start_line);
+        range.end.line = range.end.line.saturating_sub(cell_start_line);
+    }
+}
+
+/// Cell-scoped LSP provider backed by a shared concatenated [`NotebookVirtualDoc`].
+pub struct NotebookCellLspProvider {
+    manager: Arc<LspManager>,
+    virtual_doc: Arc<Mutex<NotebookVirtualDoc>>,
+    cell_id: String,
+    comment_prefix: &'static str,
+}
+
+impl NotebookCellLspProvider {
+    fn sync_and_snapshot(
+        &self,
+        text: &Rope,
+        offset: usize,
+    ) -> Option<(PathBuf, String, Position, usize, u32)> {
+        let local_text = text.to_string();
+        let local_pos = text.offset_to_position(offset);
+        let mut doc = self.virtual_doc.lock().unwrap_or_else(|e| e.into_inner());
+        doc.update_cell_source(&self.cell_id, &local_text, self.comment_prefix);
+        let virtual_path = doc.virtual_path.clone();
+        let full_source = doc.source.clone();
+        let virtual_pos = doc.virtual_position(&self.cell_id, local_pos)?;
+        let virtual_offset = doc.virtual_byte_offset(&self.cell_id, offset)?;
+        let cell_start_line = doc.cell_start_line(&self.cell_id)?;
+        drop(doc);
+        self.manager.did_change(&virtual_path, full_source.clone());
+        Some((
+            virtual_path,
+            full_source,
+            virtual_pos,
+            virtual_offset,
+            cell_start_line,
+        ))
+    }
+}
+
+impl CompletionProvider for NotebookCellLspProvider {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger: CompletionContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let text_str = text.to_string();
+        let has_prefix = !identifier_prefix_bounds(&text_str, offset).2.is_empty();
+        let is_invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
+
+        let Some((virtual_path, full_source, virtual_pos, virtual_offset, cell_start_line)) =
+            self.sync_and_snapshot(text, offset)
+        else {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        };
+
+        let Some(uri) = path_to_lsp_uri(&virtual_path) else {
+            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+                is_invoked,
+            ))));
+        };
+
+        let normalized_trigger = normalize_completion_context(trigger);
+        let params = CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: virtual_pos,
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: Some(normalized_trigger),
+        };
+        let Ok(params_value) = serde_json::to_value(params) else {
+            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+                is_invoked,
+            ))));
+        };
+        let Some(rx) =
+            self.manager
+                .request_channel(&virtual_path, "textDocument/completion", params_value)
+        else {
+            return Task::ready(Ok(CompletionResponse::Array(builtin_completions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+                is_invoked,
+            ))));
+        };
+
+        cx.background_spawn(async move {
+            let mut items = match rx.recv().await {
+                Ok(Ok(value)) if !value.is_null() => {
+                    match serde_json::from_value::<CompletionResponse>(value) {
+                        Ok(CompletionResponse::Array(items)) => items,
+                        Ok(CompletionResponse::List(list)) => list.items,
+                        Err(_) => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            if !items.is_empty() {
+                for item in &mut items {
+                    shift_completion_item_to_cell(item, cell_start_line);
+                }
+                return Ok(CompletionResponse::Array(items));
+            }
+            if has_prefix || is_invoked {
+                return Ok(CompletionResponse::Array(builtin_completions(
+                    &virtual_path,
+                    &full_source,
+                    virtual_offset,
+                    is_invoked,
+                )));
+            }
+            Ok(CompletionResponse::Array(Vec::new()))
+        })
+    }
+
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        if matches!(new_text, "." | ":" | "::" | "->" | "@") {
+            return true;
+        }
+        !new_text.is_empty()
+            && new_text.chars().count() <= 4
+            && new_text
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == ':')
+    }
+}
+
+impl HoverProvider for NotebookCellLspProvider {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Option<Hover>>> {
+        let Some((virtual_path, full_source, virtual_pos, virtual_offset, cell_start_line)) =
+            self.sync_and_snapshot(text, offset)
+        else {
+            return Task::ready(Ok(None));
+        };
+        let Some(uri) = path_to_lsp_uri(&virtual_path) else {
+            return Task::ready(Ok(builtin_hover(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            )));
+        };
+        let params = HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: virtual_pos,
+            },
+            work_done_progress_params: Default::default(),
+        };
+        let Ok(params_value) = serde_json::to_value(params) else {
+            return Task::ready(Ok(builtin_hover(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            )));
+        };
+        let Some(rx) =
+            self.manager
+                .request_channel(&virtual_path, "textDocument/hover", params_value)
+        else {
+            return Task::ready(Ok(builtin_hover(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            )));
+        };
+
+        cx.background_spawn(async move {
+            let server_hover = match rx.recv().await {
+                Ok(Ok(value)) if !value.is_null() => {
+                    serde_json::from_value::<Hover>(value).ok().map(|mut h| {
+                        shift_hover_to_cell(&mut h, cell_start_line);
+                        h
+                    })
+                }
+                _ => None,
+            };
+            Ok(server_hover.or_else(|| builtin_hover(&virtual_path, &full_source, virtual_offset)))
+        })
+    }
+}
+
+impl DefinitionProvider for NotebookCellLspProvider {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<LocationLink>>> {
+        let Some((virtual_path, full_source, virtual_pos, virtual_offset, _cell_start_line)) =
+            self.sync_and_snapshot(text, offset)
+        else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let Some(uri) = path_to_lsp_uri(&virtual_path) else {
+            return Task::ready(Ok(builtin_definitions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            )));
+        };
+        let params = GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: virtual_pos,
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        };
+        let Ok(params_value) = serde_json::to_value(params) else {
+            return Task::ready(Ok(builtin_definitions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            )));
+        };
+        let Some(rx) =
+            self.manager
+                .request_channel(&virtual_path, "textDocument/definition", params_value)
+        else {
+            return Task::ready(Ok(builtin_definitions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            )));
+        };
+
+        cx.background_spawn(async move {
+            let links = match rx.recv().await {
+                Ok(Ok(value)) if !value.is_null() => {
+                    serde_json::from_value::<GotoDefinitionResponse>(value)
+                        .map(goto_response_to_links)
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            if !links.is_empty() {
+                return Ok(links);
+            }
+            Ok(builtin_definitions(
+                &virtual_path,
+                &full_source,
+                virtual_offset,
+            ))
         })
     }
 }
@@ -3124,6 +3580,101 @@ mod tests {
         assert!(
             count > 0,
             "expected ty server to return completions for os.pa"
+        );
+    }
+
+    #[test]
+    fn notebook_virtual_doc_maps_positions_updates_and_diagnostics() {
+        let cells = vec![
+            ("c1".to_string(), "import os\nx = 1".to_string()),
+            ("c2".to_string(), "y = os.getcwd()\nz = x + y".to_string()),
+        ];
+        let mut doc = NotebookVirtualDoc::build(PathBuf::from("/ws/.okure_nb_1.py"), &cells, "#");
+
+        assert_eq!(doc.cells.len(), 2);
+        // Line 0: "# %% cell 0", Line 1: "import os", Line 2: "x = 1"
+        assert_eq!(doc.cells[0].start_line, 1);
+        assert_eq!(doc.cells[0].line_count, 2);
+        assert_eq!(
+            &doc.source[doc.cells[0].byte_start..doc.cells[0].byte_end],
+            "import os\nx = 1"
+        );
+        // Line 3: "", Line 4: "# %% cell 1", Line 5: "y = os.getcwd()", Line 6: "z = x + y"
+        assert_eq!(doc.cells[1].start_line, 5);
+        assert_eq!(doc.cells[1].line_count, 2);
+        assert_eq!(
+            &doc.source[doc.cells[1].byte_start..doc.cells[1].byte_end],
+            "y = os.getcwd()\nz = x + y"
+        );
+
+        assert_eq!(
+            doc.virtual_position("c2", Position::new(1, 4)),
+            Some(Position::new(6, 4))
+        );
+        assert_eq!(
+            doc.map_virtual_position(Position::new(6, 4)),
+            Some(("c2", Position::new(1, 4)))
+        );
+        assert_eq!(doc.map_virtual_position(Position::new(0, 0)), None);
+
+        // Updating c1 shifts c2's line offsets cleanly.
+        doc.update_cell_source("c1", "import os\nimport sys\nx = 1", "#");
+        assert_eq!(doc.cells[0].line_count, 3);
+        assert_eq!(doc.cells[1].start_line, 6);
+        assert_eq!(
+            &doc.source[doc.cells[1].byte_start..doc.cells[1].byte_end],
+            "y = os.getcwd()\nz = x + y"
+        );
+
+        let diags = vec![
+            lsp_types::Diagnostic {
+                range: Range::new(Position::new(1, 0), Position::new(1, 6)),
+                severity: Some(DiagnosticSeverity::WARNING),
+                message: "unused import".to_string(),
+                ..Default::default()
+            },
+            lsp_types::Diagnostic {
+                range: Range::new(Position::new(7, 4), Position::new(7, 9)),
+                severity: Some(DiagnosticSeverity::ERROR),
+                message: "type error".to_string(),
+                ..Default::default()
+            },
+        ];
+        let split = doc.split_diagnostics_by_cell(&diags);
+        assert_eq!(split["c1"].len(), 1);
+        assert_eq!(split["c1"][0].range.start, Position::new(0, 0));
+        assert_eq!(split["c2"].len(), 1);
+        assert_eq!(split["c2"][0].range.start, Position::new(1, 4));
+    }
+
+    #[test]
+    fn shift_completion_item_to_cell_adjusts_edit_ranges() {
+        let mut item = CompletionItem {
+            label: "path".to_string(),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(
+                Range::new(Position::new(6, 3), Position::new(6, 5)),
+                "path".to_string(),
+            ))),
+            additional_text_edits: Some(vec![TextEdit::new(
+                Range::new(Position::new(5, 0), Position::new(5, 2)),
+                "os".to_string(),
+            )]),
+            ..Default::default()
+        };
+        shift_completion_item_to_cell(&mut item, 5);
+        match item.text_edit {
+            Some(CompletionTextEdit::Edit(te)) => {
+                assert_eq!(
+                    te.range,
+                    Range::new(Position::new(1, 3), Position::new(1, 5))
+                );
+            }
+            _ => panic!("expected TextEdit"),
+        }
+        let extra = item.additional_text_edits.unwrap();
+        assert_eq!(
+            extra[0].range,
+            Range::new(Position::new(0, 0), Position::new(0, 2))
         );
     }
 }
