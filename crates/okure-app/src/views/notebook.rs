@@ -1,5 +1,8 @@
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,13 +14,13 @@ use gpui_kit::component::input::{
     Editor, EditorState, Escape, InputEvent, RopeExt, ShowDocumentHandler,
 };
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
+    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, ObjectFit,
     ParentElement, Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, div, img, point, prelude::FluentBuilder, px, rems,
+    Styled, StyledImage, Subscription, Task, Window, div, img, point, prelude::FluentBuilder, px,
+    rems,
 };
 use lsp_types::DiagnosticSeverity;
 use okure_core::notebook::{Cell, CellKind, CellOutput, NotebookDoc, ScriptLanguage};
@@ -34,9 +37,17 @@ use crate::lsp_client::{
 use crate::runtime::spawn_tokio_channel;
 use crate::state::KernelEntry;
 use crate::theme::{OkurePalette, ansi_color_to_hsla};
+use crate::views::rich_markdown::{render_display_math, render_rich_markdown};
 use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
 };
+
+struct CachedPlotImage {
+    fingerprint: u64,
+    image: Arc<Image>,
+    width: f32,
+    height: f32,
+}
 
 static VIRTUAL_NB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -104,6 +115,7 @@ pub struct NotebookView {
     pending_chord: Option<(char, Instant)>,
     scroll_handle: ScrollHandle,
     smooth_scroll: SmoothScrollAnimator,
+    plot_cache: RefCell<HashMap<(String, usize), CachedPlotImage>>,
     lsp_manager: Option<Arc<LspManager>>,
     virtual_doc: Option<Arc<Mutex<NotebookVirtualDoc>>>,
     workspace_root: PathBuf,
@@ -179,6 +191,7 @@ impl NotebookView {
             pending_chord: None,
             scroll_handle: ScrollHandle::new(),
             smooth_scroll: SmoothScrollAnimator::new(),
+            plot_cache: RefCell::new(HashMap::new()),
             lsp_manager: None,
             virtual_doc: None,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -604,8 +617,12 @@ impl NotebookView {
             if cell.outputs.is_empty() && cell.elapsed_ms.is_none() {
                 return;
             }
+            let cell_id = cell.id.clone();
             cell.outputs.clear();
             cell.elapsed_ms = None;
+            self.plot_cache
+                .borrow_mut()
+                .retain(|(cid, _), _| cid != &cell_id);
             self.dirty = true;
             cx.emit(NotebookViewEvent::DirtyChanged(true));
             cx.notify();
@@ -626,6 +643,7 @@ impl NotebookView {
             }
         }
         if changed {
+            self.plot_cache.borrow_mut().clear();
             self.dirty = true;
             cx.emit(NotebookViewEvent::DirtyChanged(true));
             cx.notify();
@@ -636,8 +654,12 @@ impl NotebookView {
         if self.cells.len() <= 1 || idx >= self.cells.len() {
             return;
         }
+        let removed_id = self.cells[idx].id.clone();
         let removed_code = self.cells[idx].kind == CellKind::Code;
         self.cells.remove(idx);
+        self.plot_cache
+            .borrow_mut()
+            .retain(|(cid, _), _| cid != &removed_id);
         if self.selected_cell >= self.cells.len() {
             self.selected_cell = self.cells.len() - 1;
         }
@@ -1091,6 +1113,9 @@ impl NotebookView {
         self.cells[cell_idx].running = true;
         self.cells[cell_idx].outputs.clear();
         self.cells[cell_idx].elapsed_ms = None;
+        self.plot_cache
+            .borrow_mut()
+            .retain(|(cid, _), _| cid != &cell_id);
         self.is_executing = true;
         self.active_cell_idx = Some(cell_idx);
         self.active_run_started = Some(Instant::now());
@@ -2009,13 +2034,12 @@ impl NotebookView {
                             .child("Empty Markdown cell (double-click or press Enter to edit)")
                             .into_any_element()
                     } else {
-                        TextView::markdown(("nb-md-view", idx), md_text)
-                            .selectable(true)
-                            .into_any_element()
+                        render_rich_markdown(("nb-md-view", idx), &md_text, theme, palette)
                     };
                     row.child(
                         div()
                             .w_full()
+                            .flex_none()
                             .pl(px(48.))
                             .pr_2()
                             .relative()
@@ -2023,6 +2047,7 @@ impl NotebookView {
                                 div()
                                     .id(("nb-md-preview", idx))
                                     .w_full()
+                                    .flex_none()
                                     .px_2()
                                     .py_1()
                                     .rounded(px(6.))
@@ -2297,7 +2322,15 @@ impl NotebookView {
                             .border_l_2()
                             .border_color(theme.border.opacity(0.65))
                             .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
-                                render_cell_output(out, idx, out_ix, theme, palette)
+                                render_cell_output(
+                                    out,
+                                    &cell.id,
+                                    idx,
+                                    out_ix,
+                                    Some(&self.plot_cache),
+                                    theme,
+                                    palette,
+                                )
                             })),
                     ),
                 )
@@ -2336,10 +2369,241 @@ fn compute_cell_editor_height_for_rows(rows: usize, line_height: f32) -> f32 {
     ((rows as f32) * line_height + 24.0).ceil().max(64.0)
 }
 
+const MAX_PLOT_WIDTH: f32 = 720.0;
+const MAX_PLOT_HEIGHT: f32 = 420.0;
+
+fn cached_plot_image(
+    plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
+    cell_id: &str,
+    out_idx: usize,
+    format: ImageFormat,
+    raw_key: &str,
+    decode: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<(Arc<Image>, f32, f32)> {
+    let mut hasher = DefaultHasher::new();
+    std::mem::discriminant(&format).hash(&mut hasher);
+    raw_key.hash(&mut hasher);
+    let fingerprint = hasher.finish();
+
+    if let Some(cache) = plot_cache
+        && let Some(entry) = cache.borrow().get(&(cell_id.to_string(), out_idx))
+        && entry.fingerprint == fingerprint
+    {
+        return Some((entry.image.clone(), entry.width, entry.height));
+    }
+
+    let bytes = decode()?;
+    let (width, height) = parse_image_dimensions(format, &bytes)
+        .map(|(nw, nh)| fit_plot_dimensions(nw, nh, MAX_PLOT_WIDTH, MAX_PLOT_HEIGHT))
+        .unwrap_or((560.0, 360.0));
+    let image = Arc::new(Image::from_bytes(format, bytes));
+
+    if let Some(cache) = plot_cache {
+        cache.borrow_mut().insert(
+            (cell_id.to_string(), out_idx),
+            CachedPlotImage {
+                fingerprint,
+                image: image.clone(),
+                width,
+                height,
+            },
+        );
+    }
+
+    Some((image, width, height))
+}
+
+fn fit_plot_dimensions(nat_w: f32, nat_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if !nat_w.is_finite() || !nat_h.is_finite() || nat_w <= 0.0 || nat_h <= 0.0 {
+        return (560.0, 360.0);
+    }
+    let max_w = max_w.max(1.0);
+    let max_h = max_h.max(1.0);
+    let scale = (max_w / nat_w).min(max_h / nat_h).min(1.0);
+    ((nat_w * scale).max(1.0), (nat_h * scale).max(1.0))
+}
+
+fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(f32, f32)> {
+    match format {
+        ImageFormat::Png => parse_png_dimensions(bytes),
+        ImageFormat::Jpeg => parse_jpeg_dimensions(bytes),
+        ImageFormat::Webp => parse_webp_dimensions(bytes),
+        ImageFormat::Svg => parse_svg_dimensions(bytes),
+        _ => None,
+    }
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
+    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 24 || bytes[0..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(marker, 0xC0..=0xC3) && seg_len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]);
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            if w > 0 && h > 0 {
+                return Some((w as f32, h as f32));
+            }
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" => {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            Some((w as f32, h as f32))
+        }
+        b"VP8 " => {
+            let w = u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF;
+            let h = u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF;
+            (w > 0 && h > 0).then_some((w as f32, h as f32))
+        }
+        b"VP8L" => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w as f32, h as f32))
+        }
+        _ => None,
+    }
+}
+
+fn parse_svg_dimensions(bytes: &[u8]) -> Option<(f32, f32)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let tag_start = text.find("<svg")?;
+    let tag_end = text[tag_start..].find('>')? + tag_start;
+    let header = &text[tag_start..tag_end];
+
+    if let Some(vb) = extract_xml_attr(header, "viewBox") {
+        let nums: Vec<f32> = vb
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            return Some((nums[2], nums[3]));
+        }
+    }
+
+    let w = extract_xml_attr(header, "width").and_then(parse_svg_length)?;
+    let h = extract_xml_attr(header, "height").and_then(parse_svg_length)?;
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+fn extract_xml_attr<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = header;
+    while let Some(pos) = rest.find(name) {
+        let valid_prefix = pos == 0 || rest.as_bytes()[pos - 1].is_ascii_whitespace();
+        let after = &rest[pos + name.len()..];
+        let trimmed = after.trim_start();
+        if valid_prefix && let Some(after_eq) = trimmed.strip_prefix('=') {
+            let val_start = after_eq.trim_start();
+            let quote = val_start.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &val_start[1..];
+                let end = inner.find(quote)?;
+                return Some(&inner[..end]);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+fn parse_svg_length(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let (num_str, unit) = match trimmed.find(|c: char| c.is_ascii_alphabetic() || c == '%') {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let val = num_str.trim().parse::<f32>().ok()?;
+    let px_val = match unit {
+        "" | "px" => val,
+        "pt" => val * (96.0 / 72.0),
+        "in" => val * 96.0,
+        "cm" => val * (96.0 / 2.54),
+        "mm" => val * (96.0 / 25.4),
+        _ => return None,
+    };
+    (px_val > 0.0).then_some(px_val)
+}
+
+fn render_plot_frame(
+    image: Arc<Image>,
+    disp_w: f32,
+    disp_h: f32,
+    theme: &gpui_kit::component::theme::Theme,
+    palette: &OkurePalette,
+) -> gpui_kit::AnyElement {
+    div()
+        .w_full()
+        .flex_none()
+        .p_2()
+        .rounded(px(6.))
+        .bg(palette.surface_card)
+        .border_1()
+        .border_color(theme.border.opacity(0.6))
+        .overflow_hidden()
+        .child(
+            img(image)
+                .w(px(disp_w))
+                .h(px(disp_h))
+                .max_w_full()
+                .flex_none()
+                .object_fit(ObjectFit::Contain),
+        )
+        .into_any_element()
+}
+
 fn render_cell_output(
     output: &CellOutput,
+    cell_id: &str,
     cell_idx: usize,
     out_idx: usize,
+    plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
@@ -2349,6 +2613,7 @@ fn render_cell_output(
             let spans = parse_ansi(text);
             div()
                 .w_full()
+                .flex_none()
                 .px_2()
                 .py_1()
                 .when(is_err, |d| d.bg(palette.badge_err_bg).rounded(px(4.)))
@@ -2358,7 +2623,7 @@ fn render_cell_output(
                 .into_any_element()
         }
         CellOutput::DisplayData { data, .. } | CellOutput::ExecuteResult { data, .. } => {
-            render_mime_bundle(data, cell_idx, out_idx, theme, palette)
+            render_mime_bundle(data, cell_id, cell_idx, out_idx, plot_cache, theme, palette)
         }
         CellOutput::Error {
             ename,
@@ -2369,6 +2634,7 @@ fn render_cell_output(
             let tb_spans = parse_ansi(&tb_text);
             v_flex()
                 .w_full()
+                .flex_none()
                 .p_2()
                 .gap_1()
                 .rounded(px(4.))
@@ -2397,44 +2663,58 @@ fn render_cell_output(
 
 fn render_mime_bundle(
     data: &serde_json::Map<String, Value>,
+    cell_id: &str,
     cell_idx: usize,
     out_idx: usize,
+    plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
-    if let Some(b64) = data.get("image/png").and_then(Value::as_str) {
-        if let Some(bytes) = decode_base64_bytes(b64) {
-            let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
+    for (mime, format) in [
+        ("image/png", ImageFormat::Png),
+        ("image/jpeg", ImageFormat::Jpeg),
+        ("image/webp", ImageFormat::Webp),
+    ] {
+        if let Some(b64) = data.get(mime).and_then(Value::as_str) {
+            if let Some((image, disp_w, disp_h)) =
+                cached_plot_image(plot_cache, cell_id, out_idx, format, b64, || {
+                    decode_base64_bytes(b64)
+                })
+            {
+                return render_plot_frame(image, disp_w, disp_h, theme, palette);
+            }
             return div()
-                .w_full()
                 .p_2()
+                .flex_none()
                 .rounded(px(6.))
-                .bg(theme.background)
-                .child(img(image).max_w_full().max_h(px(360.)))
+                .bg(palette.badge_info_bg)
+                .text_xs()
+                .text_color(palette.badge_info_fg)
+                .child(format!("[{mime} output: {} chars base64]", b64.len()))
                 .into_any_element();
         }
-        return div()
-            .p_2()
-            .rounded(px(6.))
-            .bg(palette.badge_info_bg)
-            .text_xs()
-            .text_color(palette.badge_info_fg)
-            .child(format!("[image/png output: {} chars base64]", b64.len()))
-            .into_any_element();
     }
 
-    if let Some(svg_text) = data.get("image/svg+xml").and_then(Value::as_str) {
-        let image = Arc::new(Image::from_bytes(
+    if let Some(svg_text) = data.get("image/svg+xml").and_then(Value::as_str)
+        && let Some((image, disp_w, disp_h)) = cached_plot_image(
+            plot_cache,
+            cell_id,
+            out_idx,
             ImageFormat::Svg,
-            svg_text.as_bytes().to_vec(),
-        ));
-        return div()
-            .w_full()
-            .p_2()
-            .rounded(px(6.))
-            .bg(theme.background)
-            .child(img(image).max_w_full().max_h(px(360.)))
-            .into_any_element();
+            svg_text,
+            || Some(svg_text.as_bytes().to_vec()),
+        )
+    {
+        return render_plot_frame(image, disp_w, disp_h, theme, palette);
+    }
+
+    if let Some(latex) = data.get("text/latex").and_then(Value::as_str) {
+        let stripped = latex
+            .trim()
+            .strip_prefix("$$")
+            .and_then(|s| s.strip_suffix("$$"))
+            .unwrap_or(latex);
+        return render_display_math(stripped, theme, palette);
     }
 
     if let Some(html) = data.get("text/html").and_then(Value::as_str)
@@ -2446,13 +2726,16 @@ fn render_mime_bundle(
     if let Some(md) = data.get("text/markdown").and_then(Value::as_str) {
         return div()
             .w_full()
+            .flex_none()
             .p_2()
             .rounded(px(6.))
             .bg(palette.surface_elevated)
-            .child(
-                TextView::markdown(("nb-out-md", cell_idx * 1024 + out_idx), md.to_string())
-                    .selectable(true),
-            )
+            .child(render_rich_markdown(
+                ("nb-out-md", cell_idx * 1024 + out_idx),
+                md,
+                theme,
+                palette,
+            ))
             .into_any_element();
     }
 
@@ -2460,6 +2743,7 @@ fn render_mime_bundle(
         let spans = parse_ansi(plain);
         return div()
             .w_full()
+            .flex_none()
             .p_2()
             .rounded(px(6.))
             .bg(palette.surface_elevated)
@@ -2471,6 +2755,7 @@ fn render_mime_bundle(
 
     div()
         .p_2()
+        .flex_none()
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(format!(
@@ -2780,5 +3065,56 @@ mod tests {
             'd',
             t0 + Duration::from_millis(200)
         ));
+    }
+
+    #[test]
+    fn parse_image_dimensions_reads_png_jpeg_and_svg() {
+        // Minimal PNG header with IHDR width=640, height=480
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Png, &png),
+            Some((640.0, 480.0))
+        );
+
+        // Minimal JPEG header with SOF0 height=300, width=400
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0x2C, 0x01, 0x90, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Jpeg, &jpeg),
+            Some((400.0, 300.0))
+        );
+
+        // SVG viewBox and width/height fallback
+        let svg_vb = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500"></svg>"#;
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Svg, svg_vb),
+            Some((800.0, 500.0))
+        );
+        let svg_wh = br#"<svg width="320pt" height="240pt"></svg>"#;
+        let (sw, sh) = parse_image_dimensions(ImageFormat::Svg, svg_wh).expect("svg dims");
+        assert!((sw - 426.6667).abs() < 0.5);
+        assert!((sh - 320.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn fit_plot_dimensions_preserves_aspect_without_upscaling() {
+        assert_eq!(
+            fit_plot_dimensions(400.0, 300.0, 720.0, 420.0),
+            (400.0, 300.0)
+        );
+        let (w, h) = fit_plot_dimensions(1280.0, 960.0, 720.0, 420.0);
+        assert!((w - 560.0).abs() < 0.1);
+        assert!((h - 420.0).abs() < 0.1);
+        assert_eq!(
+            fit_plot_dimensions(0.0, 100.0, 720.0, 420.0),
+            (560.0, 360.0)
+        );
     }
 }
