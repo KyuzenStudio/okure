@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -12,10 +13,13 @@ use gpui_kit::component::input::{
     Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent, RangeDecoration,
     RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt, ShowDocumentHandler,
 };
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext, Context, EventEmitter, IntoElement, ParentElement, Render, ScrollEvent,
-    SharedString, Styled, Subscription, Task, Window, div, point, prelude::FluentBuilder, px, rems,
+    App, AppContext, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Render, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, point,
+    prelude::FluentBuilder, px, rems,
 };
 use okure_core::notebook::ScriptLanguage;
 
@@ -24,11 +28,72 @@ use crate::lsp_client::{
     DiagnosticProblem, LspLanguage, LspManager, convert_lsp_diagnostics, lsp_language_for_path,
     lsp_uri_to_path, okure_completion_highlighter,
 };
+use crate::theme::OkurePalette;
+use crate::views::rich_markdown::render_rich_markdown;
 use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
 };
 
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+static EDITOR_PREVIEW_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+/// Display mode for Markdown files inside [`EditorView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownViewMode {
+    Edit,
+    Split,
+    Preview,
+}
+
+impl MarkdownViewMode {
+    /// Toggles between full Preview and Edit mode.
+    pub fn toggle_preview(self) -> Self {
+        if self == Self::Preview {
+            Self::Edit
+        } else {
+            Self::Preview
+        }
+    }
+
+    /// Toggles between side-by-side Split and Edit mode.
+    pub fn toggle_split(self) -> Self {
+        if self == Self::Split {
+            Self::Edit
+        } else {
+            Self::Split
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Edit => "Edit",
+            Self::Split => "Split",
+            Self::Preview => "Preview",
+        }
+    }
+}
+
+/// Returns `true` when `path` has a Markdown extension (`.md`, `.markdown`, `.mdx`, `.mkd`).
+pub fn is_markdown_path(path: Option<&Path>) -> bool {
+    path.and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdx" | "mkd"
+            )
+        })
+}
+
+fn default_markdown_mode(is_markdown: bool, content: &str) -> MarkdownViewMode {
+    if !is_markdown {
+        MarkdownViewMode::Edit
+    } else if content.trim().is_empty() {
+        MarkdownViewMode::Split
+    } else {
+        MarkdownViewMode::Preview
+    }
+}
 
 /// Events emitted by [`EditorView`] to `OkureShell`.
 #[derive(Debug, Clone)]
@@ -69,7 +134,7 @@ pub fn highlighter_language_for_path(path: Option<&Path>) -> &'static str {
         Some("py" | "pyi") => "python",
         Some("rs") => "rust",
         Some("sql") => "sql",
-        Some("md" | "markdown") => "markdown",
+        Some("md" | "markdown" | "mdx" | "mkd") => "markdown",
         Some("toml") => "toml",
         Some("yaml" | "yml") => "yaml",
         Some("json") => "json",
@@ -172,10 +237,15 @@ pub struct EditorView {
     file_path: Option<PathBuf>,
     language_name: &'static str,
     script_language: Option<ScriptLanguage>,
+    is_markdown: bool,
+    markdown_mode: MarkdownViewMode,
+    preview_id: usize,
     editor_state: gpui_kit::Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     debug_line_decorations: RangeDecorationCollection,
     smooth_scroll: SmoothScrollAnimator,
+    preview_scroll_handle: ScrollHandle,
+    preview_smooth_scroll: SmoothScrollAnimator,
     lsp_manager: Option<Arc<LspManager>>,
     lsp_language: Option<LspLanguage>,
     error_count: usize,
@@ -209,6 +279,9 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Self {
         let language_name = highlighter_language_for_path(file_path.as_deref());
+        let is_markdown = is_markdown_path(file_path.as_deref());
+        let markdown_mode = default_markdown_mode(is_markdown, &content);
+        let preview_id = EDITOR_PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
         let script_language = file_path
             .as_deref()
             .and_then(|p| p.extension())
@@ -218,7 +291,7 @@ impl EditorView {
         let editor_state = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(language_name)
-                .soft_wrap(false)
+                .soft_wrap(is_markdown)
                 .gutter_decorations_width(px(4.))
                 .default_value(content)
         });
@@ -235,9 +308,12 @@ impl EditorView {
                     let text = state.read(cx).value().to_string();
                     lsp.did_change(path, text);
                 }
+                let live_preview = this.is_markdown && this.markdown_mode != MarkdownViewMode::Edit;
                 if !this.dirty {
                     this.dirty = true;
                     cx.emit(EditorViewEvent::DirtyChanged(true));
+                    cx.notify();
+                } else if live_preview {
                     cx.notify();
                 }
                 if this.auto_save && this.file_path.is_some() {
@@ -257,10 +333,15 @@ impl EditorView {
             file_path,
             language_name,
             script_language,
+            is_markdown,
+            markdown_mode,
+            preview_id,
             editor_state,
             gutter_decorations,
             debug_line_decorations,
             smooth_scroll: SmoothScrollAnimator::new(),
+            preview_scroll_handle: ScrollHandle::new(),
+            preview_smooth_scroll: SmoothScrollAnimator::new(),
             lsp_manager: None,
             lsp_language: None,
             error_count: 0,
@@ -284,6 +365,37 @@ impl EditorView {
     /// Returns whether the editor buffer has unsaved changes.
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Returns whether this buffer is a Markdown file with rich preview support.
+    pub fn is_markdown(&self) -> bool {
+        self.is_markdown
+    }
+
+    /// Switches the Markdown display mode (`Edit`, `Split`, or `Preview`).
+    pub fn set_markdown_mode(&mut self, mode: MarkdownViewMode, cx: &mut Context<Self>) {
+        if !self.is_markdown || self.markdown_mode == mode {
+            return;
+        }
+        if mode == MarkdownViewMode::Edit {
+            self.preview_smooth_scroll.cancel();
+        }
+        self.markdown_mode = mode;
+        cx.notify();
+    }
+
+    /// Toggles between full Preview and Edit mode, returning the new mode.
+    pub fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) -> MarkdownViewMode {
+        let next = self.markdown_mode.toggle_preview();
+        self.set_markdown_mode(next, cx);
+        self.markdown_mode
+    }
+
+    /// Toggles between Split and Edit mode, returning the new mode.
+    pub fn toggle_markdown_split(&mut self, cx: &mut Context<Self>) -> MarkdownViewMode {
+        let next = self.markdown_mode.toggle_split();
+        self.set_markdown_mode(next, cx);
+        self.markdown_mode
     }
 
     /// Enables or disables debounced auto-save (~800 ms after edits).
@@ -688,11 +800,129 @@ impl EditorView {
             self.schedule_smooth_scroll(window, cx);
         }
     }
+
+    fn handle_preview_smooth_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.reduce_motion() {
+            self.preview_smooth_scroll.cancel();
+            return;
+        }
+        let Some((_, dy)) = discrete_wheel_pixel_delta(event, window.line_height()) else {
+            self.preview_smooth_scroll.cancel();
+            return;
+        };
+        if dy.abs() <= f64::EPSILON {
+            return;
+        }
+
+        self.preview_smooth_scroll
+            .push_delta(0.0, dy, Instant::now());
+        self.tick_preview_smooth_scroll(window, cx);
+        cx.stop_propagation();
+    }
+
+    fn schedule_preview_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_smooth_scroll.mark_scheduled() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.preview_smooth_scroll.clear_scheduled();
+                this.tick_preview_smooth_scroll(window, cx);
+            });
+        });
+    }
+
+    fn tick_preview_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (_, step_y) = self.preview_smooth_scroll.step(Instant::now());
+        if step_y == 0.0 {
+            return;
+        }
+
+        let current = self.preview_scroll_handle.offset();
+        let max_offset = self.preview_scroll_handle.max_offset();
+        let next_y = (current.y + px(step_y as f32)).clamp(-max_offset.y, px(0.));
+
+        if (next_y - current.y).abs() < px(0.01) {
+            self.preview_smooth_scroll.clear_y();
+        } else {
+            self.preview_scroll_handle
+                .set_offset(point(current.x, next_y));
+            cx.notify();
+        }
+
+        if self.preview_smooth_scroll.has_remaining() {
+            self.schedule_preview_smooth_scroll(window, cx);
+        }
+    }
+
+    fn render_markdown_preview_pane(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        is_split: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let md_text = self.editor_state.read(cx).value();
+        let preview_content = if md_text.trim().is_empty() {
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Empty Markdown file — switch to Split or Edit to start writing")
+                .into_any_element()
+        } else {
+            render_rich_markdown(("ed-md-preview", self.preview_id), &md_text, theme, palette)
+        };
+
+        let reading_col = div()
+            .w_full()
+            .max_w(px(if is_split { 720. } else { 780. }))
+            .mx_auto()
+            .px_6()
+            .py_5()
+            .when(!is_split, |col| {
+                col.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        if ev.click_count >= 2 {
+                            this.set_markdown_mode(MarkdownViewMode::Split, cx);
+                        }
+                    }),
+                )
+            })
+            .child(preview_content);
+
+        div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .bg(theme.background)
+            .child(SmoothScrollCapture::new(
+                div()
+                    .id(("ed-md-scroll", self.preview_id))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.preview_scroll_handle)
+                    .child(reading_col),
+                cx.listener(|this, event: &ScrollEvent, window, cx| {
+                    this.handle_preview_smooth_scroll(event, window, cx);
+                }),
+            ))
+            .vertical_scrollbar(&self.preview_scroll_handle)
+            .into_any_element()
+    }
 }
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
+        let theme = &theme;
+        let palette = OkurePalette::from_theme(theme);
         let path_label: SharedString = self
             .file_path
             .as_ref()
@@ -815,6 +1045,52 @@ impl Render for EditorView {
                                     .px_1()
                                     .child(lang_label),
                             )
+                            .when(self.is_markdown, |row| {
+                                let mode = self.markdown_mode;
+                                let mode_btn =
+                                    |id: &'static str,
+                                     target: MarkdownViewMode,
+                                     tooltip: &'static str| {
+                                        let active = mode == target;
+                                        Button::new(id)
+                                            .small()
+                                            .ghost()
+                                            .label(target.label())
+                                            .tooltip(tooltip)
+                                            .when(active, |b| {
+                                                b.bg(palette.ochre_soft_bg)
+                                                    .text_color(palette.ochre_accent)
+                                            })
+                                            .when(!active, |b| b.text_color(theme.muted_foreground))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_markdown_mode(target, cx);
+                                            }))
+                                    };
+                                row.child(
+                                    h_flex()
+                                        .gap(px(2.))
+                                        .p(px(2.))
+                                        .rounded(px(5.))
+                                        .bg(palette.surface_card)
+                                        .border_1()
+                                        .border_color(theme.border.opacity(0.6))
+                                        .child(mode_btn(
+                                            "editor-md-edit",
+                                            MarkdownViewMode::Edit,
+                                            "Markdown Source Only",
+                                        ))
+                                        .child(mode_btn(
+                                            "editor-md-split",
+                                            MarkdownViewMode::Split,
+                                            "Side-by-Side Preview (Ctrl+K V)",
+                                        ))
+                                        .child(mode_btn(
+                                            "editor-md-preview",
+                                            MarkdownViewMode::Preview,
+                                            "Markdown Preview (Ctrl+Shift+V)",
+                                        )),
+                                )
+                            })
                             .when_some(debuggable_path, |row, path| {
                                 row.child(
                                     Button::new("editor-debug-script")
@@ -881,8 +1157,8 @@ impl Render for EditorView {
                             }),
                     ),
             )
-            .child(
-                div()
+            .child(match self.markdown_mode {
+                MarkdownViewMode::Edit => div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -895,8 +1171,43 @@ impl Render for EditorView {
                         cx.listener(|this, event: &ScrollEvent, window, cx| {
                             this.handle_smooth_scroll(event, window, cx);
                         }),
-                    )),
-            )
+                    ))
+                    .into_any_element(),
+                MarkdownViewMode::Preview => div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_markdown_preview_pane(theme, &palette, false, cx))
+                    .into_any_element(),
+                MarkdownViewMode::Split => {
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .border_r_1()
+                                .border_color(theme.border.opacity(0.6))
+                                .child(SmoothScrollCapture::new(
+                                    div().size_full().px_4().py_2().child(
+                                        Editor::new(&self.editor_state).h_full().bordered(false),
+                                    ),
+                                    cx.listener(|this, event: &ScrollEvent, window, cx| {
+                                        this.handle_smooth_scroll(event, window, cx);
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().h_full().child(
+                                self.render_markdown_preview_pane(theme, &palette, true, cx),
+                            ),
+                        )
+                        .into_any_element()
+                }
+            })
     }
 }
 
@@ -1006,5 +1317,59 @@ mod tests {
         let ordered = sort_lsp_edits_reverse(&edits);
         let labels: Vec<&str> = ordered.iter().map(|e| e.new_text.as_str()).collect();
         assert_eq!(labels, vec!["third", "second", "first"]);
+    }
+
+    #[test]
+    fn is_markdown_path_recognizes_markdown_extensions() {
+        assert!(is_markdown_path(Some(Path::new("README.md"))));
+        assert!(is_markdown_path(Some(Path::new("notes.MARKDOWN"))));
+        assert!(is_markdown_path(Some(Path::new("doc.mdx"))));
+        assert!(is_markdown_path(Some(Path::new("page.mkd"))));
+        assert!(!is_markdown_path(Some(Path::new("main.py"))));
+        assert!(!is_markdown_path(None));
+    }
+
+    #[test]
+    fn markdown_view_mode_toggle_transitions() {
+        assert_eq!(
+            MarkdownViewMode::Edit.toggle_preview(),
+            MarkdownViewMode::Preview
+        );
+        assert_eq!(
+            MarkdownViewMode::Split.toggle_preview(),
+            MarkdownViewMode::Preview
+        );
+        assert_eq!(
+            MarkdownViewMode::Preview.toggle_preview(),
+            MarkdownViewMode::Edit
+        );
+        assert_eq!(
+            MarkdownViewMode::Edit.toggle_split(),
+            MarkdownViewMode::Split
+        );
+        assert_eq!(
+            MarkdownViewMode::Preview.toggle_split(),
+            MarkdownViewMode::Split
+        );
+        assert_eq!(
+            MarkdownViewMode::Split.toggle_split(),
+            MarkdownViewMode::Edit
+        );
+    }
+
+    #[test]
+    fn default_markdown_mode_opens_non_empty_in_preview_and_empty_in_split() {
+        assert_eq!(
+            default_markdown_mode(false, "# Title"),
+            MarkdownViewMode::Edit
+        );
+        assert_eq!(
+            default_markdown_mode(true, "   \n  "),
+            MarkdownViewMode::Split
+        );
+        assert_eq!(
+            default_markdown_mode(true, "# Hello\nBody"),
+            MarkdownViewMode::Preview
+        );
     }
 }

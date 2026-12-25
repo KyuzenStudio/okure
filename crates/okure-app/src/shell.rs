@@ -91,6 +91,8 @@ actions!(
         RenameSymbolAction,
         FindReferencesAction,
         FormatDocumentAction,
+        ToggleMarkdownPreviewAction,
+        ToggleMarkdownSplitAction,
         ToggleBreakpointAction,
         DebugActiveFileAction,
         RunActiveFileAction,
@@ -157,6 +159,8 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Rename Symbol...", RenameSymbolAction),
                 MenuItem::action("Find All References", FindReferencesAction),
                 MenuItem::action("Format Document", FormatDocumentAction),
+                MenuItem::action("Toggle Markdown Preview", ToggleMarkdownPreviewAction),
+                MenuItem::action("Toggle Markdown Split Preview", ToggleMarkdownSplitAction),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Left Sidebar", ToggleSidebarAction),
                 MenuItem::action("Toggle Right Inspector", ToggleInspectorAction),
@@ -4019,6 +4023,33 @@ impl OkureShell {
         cx.notify();
     }
 
+    fn toggle_active_markdown_mode(&mut self, split: bool, cx: &mut Context<Self>) {
+        let Some(TabKind::Editor(ed)) = self.active_tab().map(|t| t.kind.clone()) else {
+            self.status_message = "Open a Markdown (.md) file to toggle preview".to_string();
+            cx.notify();
+            return;
+        };
+        if !ed.read(cx).is_markdown() {
+            self.status_message = "Open a Markdown (.md) file to toggle preview".to_string();
+            cx.notify();
+            return;
+        }
+        let next = ed.update(cx, |view, cx| {
+            if split {
+                view.toggle_markdown_split(cx)
+            } else {
+                view.toggle_markdown_preview(cx)
+            }
+        });
+        let label = match next {
+            crate::views::editor::MarkdownViewMode::Edit => "Edit",
+            crate::views::editor::MarkdownViewMode::Split => "Split",
+            crate::views::editor::MarkdownViewMode::Preview => "Preview",
+        };
+        self.status_message = format!("Markdown: {label}");
+        cx.notify();
+    }
+
     fn format_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ed, path, _, _)) = self.active_editor_location(cx) else {
             self.status_message = "Focus a saved editor tab to format".to_string();
@@ -5366,6 +5397,12 @@ impl Render for OkureShell {
             }))
             .on_action(cx.listener(|this, _: &FormatDocumentAction, window, cx| {
                 this.format_active_document(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreviewAction, _, cx| {
+                this.toggle_active_markdown_mode(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownSplitAction, _, cx| {
+                this.toggle_active_markdown_mode(true, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleBreakpointAction, _, cx| {
                 this.toggle_breakpoint_active_editor(cx);
