@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod ide_tools;
+mod ide_workspace;
+mod lsp_client;
 mod runtime;
 mod shell;
 mod state;
@@ -14,9 +17,10 @@ use tracing_subscriber::EnvFilter;
 
 use crate::shell::{
     CloseActiveTabAction, ClosePaletteAction, DiscoverKernelsAction, ExportCanvasAction,
-    NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction, NewNotebookAction, OkureShell,
-    OpenDirectoryAction, OpenFileAction, OpenSettingsAction, QuitAction, RefreshWorkspaceAction,
-    SaveActiveTabAction, ToggleBottomDrawer, ToggleCommandPalette, ToggleInspectorAction,
+    FocusGitAction, FocusSearchAction, NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction,
+    NewNotebookAction, OkureShell, OpenDirectoryAction, OpenFileAction, OpenSettingsAction,
+    QuitAction, RefreshWorkspaceAction, RunActiveFileAction, SaveActiveTabAction,
+    ToggleBottomDrawer, ToggleCommandPalette, ToggleInspectorAction, ToggleQuickOpenAction,
     ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
 };
 
@@ -25,12 +29,20 @@ fn main() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, Some("OkureShell")),
                 KeyBinding::new("cmd-shift-p", ToggleCommandPalette, Some("OkureShell")),
+                KeyBinding::new("ctrl-p", ToggleQuickOpenAction, Some("OkureShell")),
+                KeyBinding::new("cmd-p", ToggleQuickOpenAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-f", FocusSearchAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-f", FocusSearchAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-g", FocusGitAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-g", FocusGitAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-alt-r", RunActiveFileAction, Some("OkureShell")),
+                KeyBinding::new("cmd-alt-r", RunActiveFileAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("OkureShell")),
                 KeyBinding::new("ctrl-b", ToggleSidebarAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-\\", ToggleSplitPaneAction, Some("OkureShell")),

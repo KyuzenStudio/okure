@@ -2,7 +2,36 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ide_tools::{
+    GitRepoSnapshot, ProcessStreamEvent, TerminalSessionState, git_commit, git_diff_file,
+    git_discard_file, git_stage_file, git_status_snapshot, git_status_snapshot_channel,
+    git_unstage_file, is_runnable_script, resolve_script_command, spawn_shell_command,
+    spawn_streaming_command,
+};
+use crate::ide_workspace::{
+    SearchMatch, SearchOptions, create_file, create_folder, delete_entry, duplicate_file,
+    fuzzy_find_workspace_files, rename_entry, search_workspace_channel,
+};
+use crate::lsp_client::LspManager;
+use crate::runtime::spawn_tokio_channel;
+use crate::state::{
+    ColabConnectionState, GitFileStatus, KernelEntry, SshTunnelEntry, WorkspaceNode, WorkspaceScan,
+    cancel_kaggle_job_channel, chain_resume_kaggle_channel, discover_local_kernels_channel,
+    fetch_kaggle_logs_channel, install_ipykernel_channel, job_status_label, open_local_store_safe,
+    poll_kaggle_jobs_channel, pull_kaggle_artifacts_channel, refresh_git_status_channel,
+    scan_workspace_tree, spawn_telemetry_channel, start_local_kernel_channel,
+    submit_kaggle_job_channel,
+};
+use crate::theme::{OkurePalette, apply_theme_mode, init_ochre_themes};
+use crate::views::notebook::render_ansi_spans;
+use crate::views::{
+    CanvasTabEvent, CanvasTabView, DataFrameView, DataFrameViewEvent, EditorView, EditorViewEvent,
+    FileTabRoute, ModelHubView, ModelHubViewEvent, NotebookView, NotebookViewEvent, SettingsView,
+    SettingsViewEvent, TabItem, TabKind, route_file_extension,
+};
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt, PopupMenuItem};
@@ -32,29 +61,15 @@ use okure_kernels::{
     KernelSession, KernelSpecInfo, KernelStatus, LocalPythonEnv, RemoteWsConfig,
     RemoteWsKernelSession, VariableInfo, parse_ansi,
 };
-use tokio::process::Command;
-
-use crate::runtime::spawn_tokio_channel;
-use crate::state::{
-    ColabConnectionState, GitFileStatus, KernelEntry, SshTunnelEntry, WorkspaceNode, WorkspaceScan,
-    cancel_kaggle_job_channel, chain_resume_kaggle_channel, discover_local_kernels_channel,
-    fetch_kaggle_logs_channel, install_ipykernel_channel, job_status_label, open_local_store_safe,
-    poll_kaggle_jobs_channel, pull_kaggle_artifacts_channel, refresh_git_status_channel,
-    scan_workspace_tree, spawn_telemetry_channel, start_local_kernel_channel,
-    submit_kaggle_job_channel,
-};
-use crate::theme::{OkurePalette, apply_theme_mode, init_ochre_themes};
-use crate::views::notebook::render_ansi_spans;
-use crate::views::{
-    CanvasTabEvent, CanvasTabView, DataFrameView, DataFrameViewEvent, EditorView, EditorViewEvent,
-    FileTabRoute, ModelHubView, ModelHubViewEvent, NotebookView, NotebookViewEvent, SettingsView,
-    SettingsViewEvent, TabItem, TabKind, route_file_extension,
-};
 
 actions!(
     okure,
     [
         ToggleCommandPalette,
+        ToggleQuickOpenAction,
+        FocusSearchAction,
+        FocusGitAction,
+        RunActiveFileAction,
         ToggleBottomDrawer,
         ToggleSidebarAction,
         ToggleInspectorAction,
@@ -90,6 +105,7 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Open Directory...", OpenDirectoryAction),
                 MenuItem::separator(),
                 MenuItem::action("Save Active Tab", SaveActiveTabAction),
+                MenuItem::action("Run Active Script", RunActiveFileAction),
                 MenuItem::action("Close Active Tab", CloseActiveTabAction),
                 MenuItem::separator(),
                 MenuItem::action("Settings...", OpenSettingsAction),
@@ -99,6 +115,9 @@ fn build_app_menus() -> Vec<OwnedMenu> {
         Menu::new("View")
             .items([
                 MenuItem::action("Command Palette...", ToggleCommandPalette),
+                MenuItem::action("Quick Open File...", ToggleQuickOpenAction),
+                MenuItem::action("Search in Workspace", FocusSearchAction),
+                MenuItem::action("Source Control (Git)", FocusGitAction),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Left Sidebar", ToggleSidebarAction),
                 MenuItem::action("Toggle Right Inspector", ToggleInspectorAction),
@@ -154,9 +173,18 @@ pub fn visible_workspace_nodes<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSection {
     Files,
+    Search,
+    Git,
     ComputeAndJobs,
     Models,
     Nodes,
+}
+
+#[derive(Debug, Clone)]
+enum ExplorerPrompt {
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
 }
 
 /// Active tab inside the bottom drawer.
@@ -178,6 +206,10 @@ pub enum PaneTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommandId {
     OpenWorkspaceFolder,
+    QuickOpenFile,
+    SearchWorkspace,
+    OpenSourceControl,
+    RunActiveFile,
     NewNotebook,
     NewCanvasClassicalMl,
     NewCanvasQlora,
@@ -207,6 +239,30 @@ pub fn builtin_palette_commands() -> Vec<PaletteCommand> {
             title: "Open Directory / Switch Workspace",
             subtitle: "Choose a workspace directory to open in Project Files",
             shortcut: "Ctrl+K Ctrl+O",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::QuickOpenFile,
+            title: "Quick Open File...",
+            subtitle: "Fuzzy-find and open a file in the current workspace",
+            shortcut: "Ctrl+P",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::SearchWorkspace,
+            title: "Search in Workspace",
+            subtitle: "Find text across files in the workspace",
+            shortcut: "Ctrl+Shift+F",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::OpenSourceControl,
+            title: "Source Control (Git)",
+            subtitle: "Stage, unstage, diff, discard, and commit Git changes",
+            shortcut: "Ctrl+Shift+G",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::RunActiveFile,
+            title: "Run Active Script",
+            subtitle: "Execute the active script in the streaming Terminal drawer",
+            shortcut: "Ctrl+Alt+R",
         },
         PaletteCommand {
             id: PaletteCommandId::NewNotebook,
@@ -558,10 +614,21 @@ pub struct OkureShell {
     workspace_root: PathBuf,
     workspace_scan: WorkspaceScan,
     expanded_dirs: BTreeSet<PathBuf>,
+    explorer_prompt: Option<ExplorerPrompt>,
+    explorer_prompt_input: Entity<InputState>,
     node_search_input: Entity<InputState>,
     expanded_node_groups: BTreeSet<String>,
     selected_file: Option<PathBuf>,
     git_map: BTreeMap<String, GitFileStatus>,
+    git_snapshot: GitRepoSnapshot,
+    git_commit_input: Entity<InputState>,
+    git_selected_diff: Option<(String, bool, String)>,
+    lsp_manager: Arc<LspManager>,
+    search_input: Entity<InputState>,
+    search_case_sensitive: bool,
+    search_running: bool,
+    search_results: Vec<SearchMatch>,
+    search_generation: u64,
     active_sidebar: SidebarSection,
     sidebar_visible: bool,
     inspector_visible: bool,
@@ -595,16 +662,22 @@ pub struct OkureShell {
     terminal_input: Entity<InputState>,
     terminal_lines: Vec<TerminalLine>,
     terminal_running: bool,
+    terminal_session: TerminalSessionState,
+    terminal_cancel: Option<Arc<AtomicBool>>,
+    terminal_run_id: u64,
     telemetry: Option<TelemetrySnapshot>,
     telemetry_cpu_history: VecDeque<f32>,
     logs: VecDeque<LogEntry>,
     log_filter: LogFilter,
 
-    // Command Palette overlay
+    // Command Palette & Quick Open overlays
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_selected: usize,
     all_commands: Vec<PaletteCommand>,
+    quick_open_open: bool,
+    quick_open_input: Entity<InputState>,
+    quick_open_selected: usize,
 
     status_bar: Entity<StatusBarView>,
     status_message: String,
@@ -644,6 +717,14 @@ impl OkureShell {
         });
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action..."));
+        let quick_open_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Go to file in workspace..."));
+        let explorer_prompt_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter name..."));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search in workspace (Enter)..."));
+        let git_commit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
         let inspector_param_key = cx.new(|cx| InputState::new(window, cx).placeholder("param key"));
         let inspector_param_val =
             cx.new(|cx| InputState::new(window, cx).placeholder("JSON value"));
@@ -672,6 +753,45 @@ impl OkureShell {
                     this.execute_selected_palette_command(window, cx);
                 }
                 _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &quick_open_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.quick_open_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_selected_quick_open(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &explorer_prompt_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_explorer_prompt(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(
+            cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_workspace_search(window, cx);
+                }
+            }),
+        );
+        subscriptions.push(cx.subscribe_in(
+            &git_commit_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_git_changes(window, cx);
+                }
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -724,6 +844,9 @@ impl OkureShell {
             ),
         );
 
+        let terminal_session = TerminalSessionState::new(workspace_root.clone());
+        let lsp_manager = LspManager::new(workspace_root.clone());
+
         let mut shell = Self {
             focus_handle: cx.focus_handle(),
             menu_bar,
@@ -732,6 +855,8 @@ impl OkureShell {
             workspace_root,
             workspace_scan,
             expanded_dirs: BTreeSet::new(),
+            explorer_prompt: None,
+            explorer_prompt_input,
             node_search_input,
             expanded_node_groups: BTreeSet::from([
                 "Data, Split & Eval".to_string(),
@@ -739,6 +864,15 @@ impl OkureShell {
             ]),
             selected_file: None,
             git_map,
+            git_snapshot: GitRepoSnapshot::default(),
+            git_commit_input,
+            git_selected_diff: None,
+            lsp_manager,
+            search_input,
+            search_case_sensitive: false,
+            search_running: false,
+            search_results: Vec::new(),
+            search_generation: 0,
             active_sidebar: SidebarSection::Nodes,
             sidebar_visible: true,
             inspector_visible: true,
@@ -767,6 +901,9 @@ impl OkureShell {
                 is_stderr: false,
             }],
             terminal_running: false,
+            terminal_session,
+            terminal_cancel: None,
+            terminal_run_id: 0,
             telemetry: None,
             telemetry_cpu_history: VecDeque::with_capacity(40),
             logs: VecDeque::from([LogEntry {
@@ -780,6 +917,9 @@ impl OkureShell {
             palette_input,
             palette_selected: 0,
             all_commands: builtin_palette_commands(),
+            quick_open_open: false,
+            quick_open_input,
+            quick_open_selected: 0,
             status_bar,
             status_message: "Ready".to_string(),
             _subscriptions: subscriptions,
@@ -896,6 +1036,13 @@ impl OkureShell {
         self.workspace_root = new_root.clone();
         self.expanded_dirs.clear();
         self.selected_file = None;
+        self.explorer_prompt = None;
+        self.git_selected_diff = None;
+        self.git_snapshot = GitRepoSnapshot::default();
+        self.search_results.clear();
+        self.search_running = false;
+        self.terminal_session.set_cwd(new_root.clone());
+        self.lsp_manager.set_workspace_root(new_root.clone());
         if let Some(ref st) = self.store {
             let _ = st.record_workspace(&new_root);
         }
@@ -944,6 +1091,397 @@ impl OkureShell {
             })
             .detach();
         }
+        if let Ok(rx) = git_status_snapshot_channel(self.workspace_root.clone()) {
+            cx.spawn_in(window, async move |entity, cx| {
+                if let Ok(snapshot) = rx.recv().await {
+                    let _ = entity.update(cx, |shell, cx| {
+                        if !snapshot.is_repo {
+                            shell.git_selected_diff = None;
+                        }
+                        shell.git_snapshot = snapshot;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn default_explorer_parent(&self) -> PathBuf {
+        self.selected_file
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| p.starts_with(&self.workspace_root))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_root.clone())
+    }
+
+    fn begin_explorer_prompt(
+        &mut self,
+        prompt: ExplorerPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_sidebar = SidebarSection::Files;
+        self.sidebar_visible = true;
+        let initial_value = match &prompt {
+            ExplorerPrompt::NewFile(parent) | ExplorerPrompt::NewFolder(parent) => {
+                if parent != &self.workspace_root {
+                    self.expanded_dirs.insert(parent.clone());
+                }
+                String::new()
+            }
+            ExplorerPrompt::Rename(path) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        self.explorer_prompt = Some(prompt);
+        self.explorer_prompt_input
+            .update(cx, |state, cx| state.set_value(initial_value, window, cx));
+        let focus = self.explorer_prompt_input.read(cx).focus_handle(cx).clone();
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn confirm_explorer_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.explorer_prompt.clone() else {
+            return;
+        };
+        let raw_name = self.explorer_prompt_input.read(cx).value().to_string();
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
+            self.explorer_prompt = None;
+            cx.notify();
+            return;
+        }
+
+        match prompt {
+            ExplorerPrompt::NewFile(parent) => {
+                match create_file(&parent, &name, &self.workspace_root) {
+                    Ok(created) => {
+                        self.explorer_prompt = None;
+                        if parent != self.workspace_root {
+                            self.expanded_dirs.insert(parent);
+                        }
+                        self.selected_file = Some(created.clone());
+                        self.workspace_scan =
+                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.status_message = format!("Created file {name}");
+                        self.push_log_entry(
+                            LogLevel::Info,
+                            "Files",
+                            format!("Created file {}", created.display()),
+                        );
+                        self.sync_status_bar_counts(cx);
+                        self.open_file(created, PaneTarget::Left, window, cx);
+                        self.refresh_git_status(window, cx);
+                    }
+                    Err(err) => {
+                        self.status_message = err.clone();
+                        self.push_log_entry(LogLevel::Error, "Files", err);
+                        self.sync_status_bar_counts(cx);
+                    }
+                }
+            }
+            ExplorerPrompt::NewFolder(parent) => {
+                match create_folder(&parent, &name, &self.workspace_root) {
+                    Ok(created) => {
+                        self.explorer_prompt = None;
+                        if parent != self.workspace_root {
+                            self.expanded_dirs.insert(parent);
+                        }
+                        self.expanded_dirs.insert(created.clone());
+                        self.workspace_scan =
+                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.status_message = format!("Created folder {name}");
+                        self.push_log_entry(
+                            LogLevel::Info,
+                            "Files",
+                            format!("Created folder {}", created.display()),
+                        );
+                        self.sync_status_bar_counts(cx);
+                        self.refresh_git_status(window, cx);
+                    }
+                    Err(err) => {
+                        self.status_message = err.clone();
+                        self.push_log_entry(LogLevel::Error, "Files", err);
+                        self.sync_status_bar_counts(cx);
+                    }
+                }
+            }
+            ExplorerPrompt::Rename(old_path) => {
+                match rename_entry(&old_path, &name, &self.workspace_root) {
+                    Ok(new_path) => {
+                        self.explorer_prompt = None;
+                        if self
+                            .selected_file
+                            .as_ref()
+                            .is_some_and(|p| paths_equal(p, &old_path))
+                        {
+                            self.selected_file = Some(new_path.clone());
+                        }
+                        let new_title = new_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.clone());
+                        for tab in self.left_tabs.iter_mut().chain(self.right_tabs.iter_mut()) {
+                            if tab.path.as_ref().is_some_and(|p| paths_equal(p, &old_path)) {
+                                tab.path = Some(new_path.clone());
+                                tab.title = new_title.clone().into();
+                            }
+                        }
+                        self.workspace_scan =
+                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.status_message = format!("Renamed to {name}");
+                        self.push_log_entry(
+                            LogLevel::Info,
+                            "Files",
+                            format!("Renamed {} -> {}", old_path.display(), new_path.display()),
+                        );
+                        self.sync_status_bar_counts(cx);
+                        self.refresh_git_status(window, cx);
+                    }
+                    Err(err) => {
+                        self.status_message = err.clone();
+                        self.push_log_entry(LogLevel::Error, "Files", err);
+                        self.sync_status_bar_counts(cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_workspace_entry(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match delete_entry(&path, &self.workspace_root) {
+            Ok(()) => {
+                if self
+                    .selected_file
+                    .as_ref()
+                    .is_some_and(|p| paths_equal(p, &path) || p.starts_with(&path))
+                {
+                    self.selected_file = None;
+                }
+                self.expanded_dirs.remove(&path);
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                self.status_message = format!("Deleted {label}");
+                self.push_log_entry(
+                    LogLevel::Info,
+                    "Files",
+                    format!("Deleted {}", path.display()),
+                );
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Files", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn duplicate_workspace_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match duplicate_file(&path, &self.workspace_root) {
+            Ok(dup_path) => {
+                let label = dup_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dup_path.display().to_string());
+                self.selected_file = Some(dup_path.clone());
+                self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                self.status_message = format!("Duplicated as {label}");
+                self.push_log_entry(
+                    LogLevel::Info,
+                    "Files",
+                    format!("Duplicated {} -> {}", path.display(), dup_path.display()),
+                );
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Files", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search_results.clear();
+            self.search_running = false;
+            cx.notify();
+            return;
+        }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        self.search_running = true;
+        let opts = SearchOptions {
+            case_sensitive: self.search_case_sensitive,
+            max_results: 300,
+        };
+        match search_workspace_channel(self.workspace_root.clone(), query, opts) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    if let Ok(results) = rx.recv().await {
+                        let _ = entity.update(cx, |shell, cx| {
+                            if shell.search_generation != generation {
+                                return;
+                            }
+                            shell.search_results = results;
+                            shell.search_running = false;
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = entity.update(cx, |shell, cx| {
+                            if shell.search_generation == generation {
+                                shell.search_running = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.search_running = false;
+                let msg = format!("Search failed: {err}");
+                self.status_message = msg.clone();
+                self.push_log_entry(LogLevel::Error, "Search", msg);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_git_diff(&mut self, relative_path: String, staged: bool, cx: &mut Context<Self>) {
+        let diff = git_diff_file(&self.workspace_root, &relative_path, staged);
+        self.git_selected_diff = Some((relative_path, staged, diff));
+        cx.notify();
+    }
+
+    fn stage_git_file(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match git_stage_file(&self.workspace_root, &relative_path) {
+            Ok(()) => {
+                self.status_message = format!("Staged {relative_path}");
+                self.push_log_entry(LogLevel::Info, "Git", self.status_message.clone());
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn unstage_git_file(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match git_unstage_file(&self.workspace_root, &relative_path) {
+            Ok(()) => {
+                self.status_message = format!("Unstaged {relative_path}");
+                self.push_log_entry(LogLevel::Info, "Git", self.status_message.clone());
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn discard_git_file(
+        &mut self,
+        relative_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match git_discard_file(&self.workspace_root, &relative_path) {
+            Ok(()) => {
+                if self
+                    .git_selected_diff
+                    .as_ref()
+                    .is_some_and(|(p, staged, _)| p == &relative_path && !*staged)
+                {
+                    self.git_selected_diff = None;
+                }
+                self.status_message = format!("Discarded changes in {relative_path}");
+                self.push_log_entry(LogLevel::Info, "Git", self.status_message.clone());
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit_git_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.git_commit_input.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            self.status_message = "Enter a commit message first".to_string();
+            cx.notify();
+            return;
+        }
+        match git_commit(&self.workspace_root, &message) {
+            Ok(summary) => {
+                self.git_commit_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.git_selected_diff = None;
+                let headline = summary.lines().next().unwrap_or("Commit created");
+                self.status_message = headline.to_string();
+                self.push_log_entry(LogLevel::Info, "Git", summary);
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn discover_kernels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1291,8 +1829,12 @@ impl OkureShell {
             }
             FileTabRoute::Editor => match fs::read_to_string(&path) {
                 Ok(content) => {
-                    let view =
-                        cx.new(|cx| EditorView::new(Some(path.clone()), content, window, cx));
+                    let lsp = self.lsp_manager.clone();
+                    let view = cx.new(|cx| {
+                        let mut ed = EditorView::new(Some(path.clone()), content, window, cx);
+                        ed.attach_lsp(lsp, window, cx);
+                        ed
+                    });
                     let tab_title = title.clone();
                     let sub =
                         cx.subscribe_in(&view, window, move |this, emitter, event, window, cx| {
@@ -1321,6 +1863,18 @@ impl OkureShell {
                                         cx,
                                     );
                                 }
+                                EditorViewEvent::RunFileRequested(p) => {
+                                    this.run_script_file(p.clone(), window, cx);
+                                }
+                                EditorViewEvent::OpenLocationRequested { path, line, col } => {
+                                    this.open_file_at_location(
+                                        path.clone(),
+                                        *line,
+                                        *col,
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 EditorViewEvent::StatusMessage(msg) => {
                                     this.status_message = msg.clone();
                                 }
@@ -1338,6 +1892,53 @@ impl OkureShell {
                     self.status_message = format!("Failed to read file: {err}");
                 }
             },
+        }
+        cx.notify();
+    }
+
+    fn open_file_at_location(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self
+            .left_tabs
+            .iter()
+            .position(|t| t.path.as_ref().is_some_and(|p| paths_equal(p, &path)))
+        {
+            self.left_active = ix;
+            self.focused_pane = PaneTarget::Left;
+            if let TabKind::Editor(ed) = self.left_tabs[ix].kind.clone() {
+                ed.update(cx, |view, cx| view.jump_to_line_col(line, col, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(ix) = self
+            .right_tabs
+            .iter()
+            .position(|t| t.path.as_ref().is_some_and(|p| paths_equal(p, &path)))
+        {
+            self.right_active = ix;
+            self.split_visible = true;
+            self.focused_pane = PaneTarget::Right;
+            if let TabKind::Editor(ed) = self.right_tabs[ix].kind.clone() {
+                ed.update(cx, |view, cx| view.jump_to_line_col(line, col, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+
+        self.selected_file = Some(path.clone());
+        self.open_file(path.clone(), PaneTarget::Left, window, cx);
+        if let Some(tab) = self.left_tabs.get(self.left_active)
+            && tab.path.as_ref().is_some_and(|p| paths_equal(p, &path))
+            && let TabKind::Editor(ed) = tab.kind.clone()
+        {
+            ed.update(cx, |view, cx| view.jump_to_line_col(line, col, window, cx));
         }
         cx.notify();
     }
@@ -1737,11 +2338,40 @@ impl OkureShell {
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = !self.palette_open;
         if self.palette_open {
+            self.quick_open_open = false;
             self.palette_selected = 0;
             self.palette_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
             let focus = self.palette_input.read(cx).focus_handle(cx).clone();
             focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open_open = !self.quick_open_open;
+        if self.quick_open_open {
+            self.palette_open = false;
+            self.quick_open_selected = 0;
+            self.quick_open_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            let focus = self.quick_open_input.read(cx).focus_handle(cx).clone();
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn execute_selected_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.quick_open_input.read(cx).value().to_string();
+        let matches = fuzzy_find_workspace_files(&q, &self.workspace_scan.nodes, 50);
+        let chosen = matches
+            .get(self.quick_open_selected)
+            .or_else(|| matches.first())
+            .map(|m| m.path.clone());
+        self.quick_open_open = false;
+        if let Some(path) = chosen {
+            self.selected_file = Some(path.clone());
+            self.open_file(path, PaneTarget::Left, window, cx);
         }
         cx.notify();
     }
@@ -1771,6 +2401,25 @@ impl OkureShell {
                 self.active_sidebar = SidebarSection::Files;
                 self.sidebar_visible = true;
                 self.open_folder_dialog(window, cx);
+            }
+            PaletteCommandId::QuickOpenFile => {
+                self.toggle_quick_open(window, cx);
+            }
+            PaletteCommandId::SearchWorkspace => {
+                self.active_sidebar = SidebarSection::Search;
+                self.sidebar_visible = true;
+                self.focus_mode = false;
+                let focus = self.search_input.read(cx).focus_handle(cx).clone();
+                focus.focus(window, cx);
+            }
+            PaletteCommandId::OpenSourceControl => {
+                self.active_sidebar = SidebarSection::Git;
+                self.sidebar_visible = true;
+                self.focus_mode = false;
+                self.refresh_git_status(window, cx);
+            }
+            PaletteCommandId::RunActiveFile => {
+                self.run_active_file(window, cx);
             }
             PaletteCommandId::NewNotebook => {
                 let mut doc = NotebookDoc::new_for_language(ScriptLanguage::Python);
@@ -2208,7 +2857,129 @@ impl OkureShell {
         cx.notify();
     }
 
-    // --- Terminal async runner ---
+    // --- Script Runner & Persistent Terminal ---
+
+    fn stop_terminal_command(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.terminal_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            self.status_message = "Stopping running process...".to_string();
+            cx.notify();
+        }
+    }
+
+    fn append_terminal_line(&mut self, text: String, is_stderr: bool) {
+        self.terminal_lines.push(TerminalLine { text, is_stderr });
+        if self.terminal_lines.len() > 500 {
+            let excess = self.terminal_lines.len() - 500;
+            self.terminal_lines.drain(..excess);
+        }
+    }
+
+    fn stream_process_events(
+        &mut self,
+        rx: async_channel::Receiver<ProcessStreamEvent>,
+        run_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |entity, cx| {
+            while let Ok(event) = rx.recv().await {
+                let updated = entity.update(cx, |shell, cx| {
+                    if shell.terminal_run_id != run_id {
+                        return;
+                    }
+                    match event {
+                        ProcessStreamEvent::Stdout(line) => {
+                            shell.append_terminal_line(line, false);
+                        }
+                        ProcessStreamEvent::Stderr(line) => {
+                            shell.append_terminal_line(line, true);
+                        }
+                        ProcessStreamEvent::Exited(code) => {
+                            if code != 0 {
+                                shell.append_terminal_line(format!("[exit status: {code}]"), true);
+                            }
+                        }
+                        ProcessStreamEvent::Failed(err) => {
+                            shell.append_terminal_line(err, true);
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+            let _ = entity.update(cx, |shell, cx| {
+                if shell.terminal_run_id == run_id {
+                    shell.terminal_running = false;
+                    shell.terminal_cancel = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_script_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let preferred_python = self
+            .workspace_python_envs
+            .first()
+            .map(|e| e.python_exe.as_path());
+        let Some(cmd) = resolve_script_command(&path, &self.workspace_root, preferred_python)
+        else {
+            self.status_message = format!("File type is not runnable: {}", path.display());
+            cx.notify();
+            return;
+        };
+
+        if let Some(prev_cancel) = self.terminal_cancel.take() {
+            prev_cancel.store(true, Ordering::Release);
+        }
+        self.drawer_open = true;
+        self.drawer_tab = BottomDrawerTab::Terminal;
+        self.focus_mode = false;
+        self.append_terminal_line(format!("$ {}", cmd.display), false);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.terminal_run_id = self.terminal_run_id.wrapping_add(1);
+        let run_id = self.terminal_run_id;
+        self.terminal_running = true;
+        self.terminal_cancel = Some(Arc::clone(&cancel));
+        let cwd = self.terminal_session.cwd().to_path_buf();
+
+        match spawn_streaming_command(cmd.program, cmd.args, cwd, cancel) {
+            Ok(rx) => {
+                self.stream_process_events(rx, run_id, window, cx);
+            }
+            Err(err) => {
+                self.terminal_running = false;
+                self.terminal_cancel = None;
+                self.append_terminal_line(format!("Failed to start script: {err}"), true);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_path = self.active_tab().and_then(|tab| match &tab.kind {
+            TabKind::Editor(ed) => ed.read(cx).file_path().map(Path::to_path_buf),
+            _ => None,
+        });
+        match target_path {
+            Some(path) if is_runnable_script(&path) => {
+                self.run_script_file(path, window, cx);
+            }
+            Some(path) => {
+                self.status_message = format!("Not a runnable script: {}", path.display());
+                cx.notify();
+            }
+            None => {
+                self.status_message = "Focus a saved script editor tab to run it".to_string();
+                cx.notify();
+            }
+        }
+    }
 
     fn run_terminal_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cmd_text = self.terminal_input.read(cx).value().to_string();
@@ -2218,67 +2989,38 @@ impl OkureShell {
         }
         self.terminal_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.terminal_lines.push(TerminalLine {
-            text: format!("$ {trimmed}"),
-            is_stderr: false,
-        });
-        self.terminal_running = true;
-        let cwd = self.workspace_root.clone();
+        self.terminal_session.push_history(trimmed.clone());
+        self.append_terminal_line(format!("$ {trimmed}"), false);
 
-        if let Ok(rx) = spawn_tokio_channel(move |tx| async move {
-            let mut cmd = if cfg!(target_os = "windows") {
-                let mut c = Command::new("cmd");
-                c.args(["/C", &trimmed]);
-                c
-            } else {
-                let mut c = Command::new("sh");
-                c.args(["-c", &trimmed]);
-                c
-            };
-            cmd.current_dir(&cwd);
-            match cmd.output().await {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    if !stdout.is_empty() {
-                        let _ = tx.send((stdout, false)).await;
-                    }
-                    if !stderr.is_empty() {
-                        let _ = tx.send((stderr, true)).await;
-                    }
-                    if !out.status.success() {
-                        let _ = tx
-                            .send((format!("[exit status: {}]", out.status), true))
-                            .await;
-                    }
+        if let Some(cd_result) = self.terminal_session.try_handle_cd(&trimmed) {
+            match cd_result {
+                Ok(new_cwd) => {
+                    self.append_terminal_line(shorten_home_path(&new_cwd), false);
                 }
                 Err(err) => {
-                    let _ = tx.send((format!("Failed to spawn: {err}"), true)).await;
+                    self.append_terminal_line(err, true);
                 }
             }
-        }) {
-            cx.spawn_in(window, async move |entity, cx| {
-                while let Ok((text, is_stderr)) = rx.recv().await {
-                    let _ = entity.update(cx, |shell, cx| {
-                        for line in text.lines() {
-                            shell.terminal_lines.push(TerminalLine {
-                                text: line.to_string(),
-                                is_stderr,
-                            });
-                        }
-                        if shell.terminal_lines.len() > 400 {
-                            let excess = shell.terminal_lines.len() - 400;
-                            shell.terminal_lines.drain(..excess);
-                        }
-                        cx.notify();
-                    });
-                }
-                let _ = entity.update(cx, |shell, cx| {
-                    shell.terminal_running = false;
-                    cx.notify();
-                });
-            })
-            .detach();
+            cx.notify();
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.terminal_run_id = self.terminal_run_id.wrapping_add(1);
+        let run_id = self.terminal_run_id;
+        self.terminal_running = true;
+        self.terminal_cancel = Some(Arc::clone(&cancel));
+        let cwd = self.terminal_session.cwd().to_path_buf();
+
+        match spawn_shell_command(trimmed, cwd, cancel) {
+            Ok(rx) => {
+                self.stream_process_events(rx, run_id, window, cx);
+            }
+            Err(err) => {
+                self.terminal_running = false;
+                self.terminal_cancel = None;
+                self.append_terminal_line(format!("Failed to spawn: {err}"), true);
+            }
         }
         cx.notify();
     }
@@ -2414,6 +3156,18 @@ impl Render for OkureShell {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleQuickOpenAction, window, cx| {
+                this.toggle_quick_open(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearchAction, window, cx| {
+                this.run_palette_command(PaletteCommandId::SearchWorkspace, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusGitAction, window, cx| {
+                this.run_palette_command(PaletteCommandId::OpenSourceControl, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunActiveFileAction, window, cx| {
+                this.run_active_file(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleBottomDrawer, _, cx| {
                 this.drawer_open = !this.drawer_open;
                 cx.notify();
@@ -2470,8 +3224,20 @@ impl Render for OkureShell {
                 this.run_palette_command(PaletteCommandId::DiscoverKernels, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ClosePaletteAction, _, cx| {
+                let mut changed = false;
                 if this.palette_open {
                     this.palette_open = false;
+                    changed = true;
+                }
+                if this.quick_open_open {
+                    this.quick_open_open = false;
+                    changed = true;
+                }
+                if this.explorer_prompt.is_some() {
+                    this.explorer_prompt = None;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -2479,6 +3245,49 @@ impl Render for OkureShell {
                 cx.quit();
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.explorer_prompt.is_some() && ev.keystroke.key.as_str() == "escape" {
+                    this.explorer_prompt = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.quick_open_open {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            this.quick_open_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "down" => {
+                            let q = this.quick_open_input.read(cx).value().to_string();
+                            let len =
+                                fuzzy_find_workspace_files(&q, &this.workspace_scan.nodes, 50)
+                                    .len();
+                            if len > 0 {
+                                this.quick_open_selected = (this.quick_open_selected + 1) % len;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        "up" => {
+                            let q = this.quick_open_input.read(cx).value().to_string();
+                            let len =
+                                fuzzy_find_workspace_files(&q, &this.workspace_scan.nodes, 50)
+                                    .len();
+                            if len > 0 {
+                                this.quick_open_selected = if this.quick_open_selected == 0 {
+                                    len - 1
+                                } else {
+                                    this.quick_open_selected - 1
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 if !this.palette_open {
                     let key = ev.keystroke.key.as_str();
                     let mods = &ev.keystroke.modifiers;
@@ -2547,6 +3356,9 @@ impl Render for OkureShell {
             .child(self.render_status_bar())
             .when(self.palette_open, |root| {
                 root.child(self.render_command_palette(&theme, &palette, cx))
+            })
+            .when(self.quick_open_open, |root| {
+                root.child(self.render_quick_open(&theme, &palette, cx))
             })
     }
 }
@@ -2721,10 +3533,32 @@ impl OkureShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let items = [
-            (SidebarSection::Nodes, IconName::LayoutDashboard, "Nodes"),
-            (SidebarSection::Files, IconName::FolderOpen, "Files"),
-            (SidebarSection::Models, IconName::Bot, "Models"),
-            (SidebarSection::ComputeAndJobs, IconName::Cpu, "Compute"),
+            (
+                SidebarSection::Nodes,
+                Icon::new(IconName::LayoutDashboard),
+                "Nodes",
+            ),
+            (
+                SidebarSection::Files,
+                Icon::new(IconName::FolderOpen),
+                "Files",
+            ),
+            (
+                SidebarSection::Search,
+                Icon::new(IconName::Search),
+                "Search (Ctrl+Shift+F)",
+            ),
+            (
+                SidebarSection::Git,
+                Icon::new(LucideIcon::GitBranch),
+                "Source Control (Ctrl+Shift+G)",
+            ),
+            (SidebarSection::Models, Icon::new(IconName::Bot), "Models"),
+            (
+                SidebarSection::ComputeAndJobs,
+                Icon::new(IconName::Cpu),
+                "Compute",
+            ),
         ];
 
         v_flex()
@@ -2765,12 +3599,19 @@ impl OkureShell {
                             .ghost()
                             .icon(icon)
                             .tooltip(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.active_sidebar == section && this.sidebar_visible {
                                     this.sidebar_visible = false;
                                 } else {
                                     this.active_sidebar = section;
                                     this.sidebar_visible = true;
+                                    if section == SidebarSection::Git {
+                                        this.refresh_git_status(window, cx);
+                                    } else if section == SidebarSection::Search {
+                                        let focus =
+                                            this.search_input.read(cx).focus_handle(cx).clone();
+                                        focus.focus(window, cx);
+                                    }
                                 }
                                 this.focus_mode = false;
                                 cx.notify();
@@ -2803,6 +3644,10 @@ impl OkureShell {
             .border_color(theme.sidebar_border)
             .map(|panel| match self.active_sidebar {
                 SidebarSection::Files => panel.child(self.render_files_sidebar(theme, palette, cx)),
+                SidebarSection::Search => {
+                    panel.child(self.render_search_sidebar(theme, palette, cx))
+                }
+                SidebarSection::Git => panel.child(self.render_git_sidebar(theme, palette, cx)),
                 SidebarSection::ComputeAndJobs => {
                     panel.child(self.render_compute_sidebar(theme, palette, cx))
                 }
@@ -2842,6 +3687,36 @@ impl OkureShell {
                             .gap(px(2.))
                             .items_center()
                             .child(
+                                Button::new("files-new-file")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(LucideIcon::FilePlus)
+                                    .tooltip("New File")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let parent = this.default_explorer_parent();
+                                        this.begin_explorer_prompt(
+                                            ExplorerPrompt::NewFile(parent),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("files-new-folder")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(LucideIcon::FolderPlus)
+                                    .tooltip("New Folder")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let parent = this.default_explorer_parent();
+                                        this.begin_explorer_prompt(
+                                            ExplorerPrompt::NewFolder(parent),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
                                 Button::new("files-open-dir")
                                     .xsmall()
                                     .ghost()
@@ -2875,6 +3750,50 @@ impl OkureShell {
                     .truncate()
                     .child(shorten_home_path(&self.workspace_root)),
             )
+            .when_some(self.explorer_prompt.clone(), |col, prompt| {
+                let (icon, label) = match prompt {
+                    ExplorerPrompt::NewFile(_) => (Icon::new(LucideIcon::FilePlus), "New file"),
+                    ExplorerPrompt::NewFolder(_) => {
+                        (Icon::new(LucideIcon::FolderPlus), "New folder")
+                    }
+                    ExplorerPrompt::Rename(_) => (Icon::new(IconName::FileText), "Rename"),
+                };
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py(px(4.))
+                        .gap_1()
+                        .items_center()
+                        .bg(theme.sidebar_accent.opacity(0.5))
+                        .border_b_1()
+                        .border_color(theme.sidebar_border)
+                        .child(icon.size(px(12.)).text_color(palette.ochre_accent))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.explorer_prompt_input).xsmall()),
+                        )
+                        .child(
+                            Button::new("files-prompt-cancel")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Cancel (Esc)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.explorer_prompt = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -2975,12 +3894,69 @@ impl OkureShell {
             )
             .context_menu(move |menu, _, _| {
                 if is_dir {
-                    return menu;
+                    let p_nf = ctx_path.clone();
+                    let sh_nf = shell_entity.clone();
+                    let p_nd = ctx_path.clone();
+                    let sh_nd = shell_entity.clone();
+                    let p_ren = ctx_path.clone();
+                    let sh_ren = shell_entity.clone();
+                    let p_del = ctx_path.clone();
+                    let sh_del = shell_entity.clone();
+                    return menu
+                        .item(
+                            PopupMenuItem::new("New File...").on_click(move |_, window, cx| {
+                                let p = p_nf.clone();
+                                sh_nf.update(cx, |this, cx| {
+                                    this.begin_explorer_prompt(
+                                        ExplorerPrompt::NewFile(p),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("New Folder...").on_click(move |_, window, cx| {
+                                let p = p_nd.clone();
+                                sh_nd.update(cx, |this, cx| {
+                                    this.begin_explorer_prompt(
+                                        ExplorerPrompt::NewFolder(p),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
+                                let p = p_ren.clone();
+                                sh_ren.update(cx, |this, cx| {
+                                    this.begin_explorer_prompt(
+                                        ExplorerPrompt::Rename(p),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
+                        .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
+                            let p = p_del.clone();
+                            sh_del.update(cx, |this, cx| {
+                                this.delete_workspace_entry(p, window, cx);
+                            });
+                        }));
                 }
                 let p_left = ctx_path.clone();
                 let sh_left = shell_entity.clone();
                 let p_right = ctx_path.clone();
                 let sh_right = shell_entity.clone();
+                let p_ren = ctx_path.clone();
+                let sh_ren = shell_entity.clone();
+                let p_dup = ctx_path.clone();
+                let sh_dup = shell_entity.clone();
+                let p_del = ctx_path.clone();
+                let sh_del = shell_entity.clone();
                 let mut m = menu
                     .item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
                         let p = p_left.clone();
@@ -2997,7 +3973,30 @@ impl OkureShell {
                                 this.open_file(p, PaneTarget::Right, window, cx);
                             });
                         },
-                    ));
+                    ))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
+                            let p = p_ren.clone();
+                            sh_ren.update(cx, |this, cx| {
+                                this.begin_explorer_prompt(ExplorerPrompt::Rename(p), window, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Duplicate").on_click(move |_, window, cx| {
+                            let p = p_dup.clone();
+                            sh_dup.update(cx, |this, cx| {
+                                this.duplicate_workspace_file(p, window, cx);
+                            });
+                        }),
+                    )
+                    .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
+                        let p = p_del.clone();
+                        sh_del.update(cx, |this, cx| {
+                            this.delete_workspace_entry(p, window, cx);
+                        });
+                    }));
                 if let Some(ext) = ctx_ext.as_deref()
                     && let Some(lang) = ScriptLanguage::from_extension(ext)
                 {
@@ -3069,6 +4068,612 @@ impl OkureShell {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(st.badge()),
+                )
+            })
+    }
+
+    fn render_search_sidebar(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = self.search_results.len();
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .px_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.sidebar_border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("SEARCH"),
+                    )
+                    .when(count > 0 && !self.search_running, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{count}")),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.sidebar_border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.search_input).xsmall()),
+                    )
+                    .child({
+                        let btn = Button::new("search-case-toggle")
+                            .xsmall()
+                            .label("Aa")
+                            .tooltip("Toggle Case Sensitive");
+                        let btn = if self.search_case_sensitive {
+                            btn.primary()
+                        } else {
+                            btn.ghost()
+                        };
+                        btn.on_click(cx.listener(|this, _, window, cx| {
+                            this.search_case_sensitive = !this.search_case_sensitive;
+                            if !this.search_input.read(cx).value().trim().is_empty() {
+                                this.run_workspace_search(window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .child(
+                        Button::new("search-run-btn")
+                            .xsmall()
+                            .ghost()
+                            .loading(self.search_running)
+                            .icon(IconName::Search)
+                            .tooltip("Search Workspace (Enter)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_workspace_search(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .when(self.search_running, |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Searching..."),
+                        )
+                    })
+                    .when(
+                        !self.search_running && self.search_results.is_empty(),
+                        |col| {
+                            let has_query = !self.search_input.read(cx).value().trim().is_empty();
+                            col.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if has_query {
+                                        "No results found."
+                                    } else {
+                                        "Enter a query and press Enter."
+                                    }),
+                            )
+                        },
+                    )
+                    .children(self.search_results.iter().enumerate().map(|(idx, m)| {
+                        let target_path = m.path.clone();
+                        let line = m.line;
+                        let col = m.column;
+                        let snippet = m.line_text.trim().to_string();
+                        v_flex()
+                            .id(("search-hit", idx))
+                            .w_full()
+                            .px_3()
+                            .py(px(4.))
+                            .gap(px(1.))
+                            .border_b_1()
+                            .border_color(theme.sidebar_border.opacity(0.5))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.sidebar_accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_file_at_location(
+                                    target_path.clone(),
+                                    line,
+                                    col,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                h_flex().gap_1().items_center().min_w_0().child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.ochre_accent)
+                                        .truncate()
+                                        .child(format!("{}:{}", m.relative_path, m.line)),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(11.))
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(snippet),
+                            )
+                    })),
+            )
+    }
+
+    fn render_git_sidebar(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let staged_entries: Vec<(usize, &crate::ide_tools::GitChangeEntry)> = self
+            .git_snapshot
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.staged.is_some())
+            .collect();
+        let unstaged_entries: Vec<(usize, &crate::ide_tools::GitChangeEntry)> = self
+            .git_snapshot
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.unstaged.is_some())
+            .collect();
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .px_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.sidebar_border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child("SOURCE CONTROL"),
+                            )
+                            .when(
+                                self.git_snapshot.is_repo && !self.git_snapshot.branch.is_empty(),
+                                |row| {
+                                    row.child(
+                                        h_flex()
+                                            .gap(px(3.))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(palette.badge_info_bg)
+                                            .items_center()
+                                            .child(
+                                                Icon::new(LucideIcon::GitBranch)
+                                                    .size(px(10.))
+                                                    .text_color(palette.badge_info_fg),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(palette.badge_info_fg)
+                                                    .truncate()
+                                                    .child(self.git_snapshot.branch.clone()),
+                                            ),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(
+                        Button::new("git-refresh")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh Git Status")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_git_status(window, cx);
+                            })),
+                    ),
+            )
+            .when(!self.git_snapshot.is_repo, |col| {
+                col.child(
+                    div()
+                        .px_3()
+                        .py_3()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Not a Git repository."),
+                )
+            })
+            .when(self.git_snapshot.is_repo, |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .gap_1()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.sidebar_border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.git_commit_input).xsmall()),
+                        )
+                        .child(
+                            Button::new("git-commit-btn")
+                                .xsmall()
+                                .primary()
+                                .icon(IconName::Check)
+                                .label("Commit")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_git_changes(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .when(
+                            staged_entries.is_empty() && unstaged_entries.is_empty(),
+                            |list| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Working tree clean."),
+                                )
+                            },
+                        )
+                        .when(!staged_entries.is_empty(), |list| {
+                            list.child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(22.))
+                                    .px_3()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(theme.sidebar_accent.opacity(0.35))
+                                    .border_b_1()
+                                    .border_color(theme.sidebar_border.opacity(0.6))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child("STAGED"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{}", staged_entries.len())),
+                                    ),
+                            )
+                            .children(staged_entries.into_iter().map(|(idx, entry)| {
+                                let rel = entry.relative_path.clone();
+                                let rel_diff = rel.clone();
+                                let rel_unstage = rel.clone();
+                                let code = entry.staged.unwrap_or('M');
+                                let code_color = match code {
+                                    'A' | 'R' | 'C' => palette.git_added,
+                                    'D' => palette.git_deleted,
+                                    _ => palette.git_modified,
+                                };
+                                let is_selected = self
+                                    .git_selected_diff
+                                    .as_ref()
+                                    .is_some_and(|(p, st, _)| p == &rel && *st);
+                                h_flex()
+                                    .id(("git-staged", idx))
+                                    .w_full()
+                                    .h(px(22.))
+                                    .px_2()
+                                    .gap_1()
+                                    .items_center()
+                                    .justify_between()
+                                    .when(is_selected, |r| r.bg(theme.list_active))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_git_diff(rel_diff.clone(), true, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(px(12.))
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(code_color)
+                                                    .child(code.to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(rel),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                Button::new(("git-unstage", idx))
+                                                    .xsmall()
+                                                    .compact()
+                                                    .ghost()
+                                                    .icon(IconName::Minus)
+                                                    .tooltip("Unstage")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.unstage_git_file(
+                                                                rel_unstage.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            }))
+                        })
+                        .when(!unstaged_entries.is_empty(), |list| {
+                            list.child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(22.))
+                                    .px_3()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(theme.sidebar_accent.opacity(0.35))
+                                    .border_b_1()
+                                    .border_color(theme.sidebar_border.opacity(0.6))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child("CHANGES"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{}", unstaged_entries.len())),
+                                    ),
+                            )
+                            .children(
+                                unstaged_entries.into_iter().map(|(idx, entry)| {
+                                    let rel = entry.relative_path.clone();
+                                    let rel_diff = rel.clone();
+                                    let rel_stage = rel.clone();
+                                    let rel_discard = rel.clone();
+                                    let code = entry.unstaged.unwrap_or('M');
+                                    let code_color = match code {
+                                        '?' => palette.git_untracked,
+                                        'D' => palette.git_deleted,
+                                        _ => palette.git_modified,
+                                    };
+                                    let is_selected = self
+                                        .git_selected_diff
+                                        .as_ref()
+                                        .is_some_and(|(p, st, _)| p == &rel && !*st);
+                                    h_flex()
+                                        .id(("git-change", idx))
+                                        .w_full()
+                                        .h(px(22.))
+                                        .px_2()
+                                        .gap_1()
+                                        .items_center()
+                                        .justify_between()
+                                        .when(is_selected, |r| r.bg(theme.list_active))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sidebar_accent))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_git_diff(rel_diff.clone(), false, cx);
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(12.))
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(code_color)
+                                                        .child(code.to_string()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(rel),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap(px(1.))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    Button::new(("git-discard", idx))
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(IconName::Undo2)
+                                                        .tooltip("Discard Changes")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.discard_git_file(
+                                                                    rel_discard.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("git-stage", idx))
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(IconName::Plus)
+                                                        .tooltip("Stage")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.stage_git_file(
+                                                                    rel_stage.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                }),
+                            )
+                        }),
+                )
+                .when_some(
+                    self.git_selected_diff.as_ref(),
+                    |col, (rel, staged, diff)| {
+                        let stage_label = if *staged { "staged" } else { "unstaged" };
+                        let diff_lines: Vec<String> =
+                            diff.lines().take(200).map(str::to_string).collect();
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .h(px(200.))
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .bg(palette.surface_card)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .justify_between()
+                                        .items_center()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(format!("{rel} ({stage_label})")),
+                                        )
+                                        .child(
+                                            Button::new("git-diff-close")
+                                                .xsmall()
+                                                .compact()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close Diff")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.git_selected_diff = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .p_1()
+                                        .overflow_y_scrollbar()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_size(px(10.5))
+                                        .when(diff_lines.is_empty(), |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .px_1()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("(no diff output)"),
+                                            )
+                                        })
+                                        .children(diff_lines.into_iter().map(|line| {
+                                            let color = if line.starts_with("@@") {
+                                                palette.ochre_accent
+                                            } else if line.starts_with("+++")
+                                                || line.starts_with("---")
+                                                || line.starts_with("diff ")
+                                                || line.starts_with("index ")
+                                                || line.starts_with("new file ")
+                                            {
+                                                theme.muted_foreground
+                                            } else if line.starts_with('+') {
+                                                palette.git_added
+                                            } else if line.starts_with('-') {
+                                                palette.git_deleted
+                                            } else {
+                                                theme.foreground
+                                            };
+                                            div().px_1().text_color(color).child(line)
+                                        })),
+                                ),
+                        )
+                    },
                 )
             })
     }
@@ -5351,6 +6956,18 @@ impl OkureShell {
                                     .items_center()
                                     .child(
                                         div()
+                                            .max_w(px(160.))
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(shorten_path_for_display(
+                                                self.terminal_session.cwd(),
+                                                &self.workspace_root,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
                                             .font_family(theme.mono_font_family.clone())
                                             .text_xs()
                                             .text_color(palette.ochre_accent)
@@ -5359,17 +6976,81 @@ impl OkureShell {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
+                                            .capture_key_down(cx.listener(
+                                                |this, ev: &KeyDownEvent, window, cx| {
+                                                    match ev.keystroke.key.as_str() {
+                                                        "up" => {
+                                                            if let Some(cmd) =
+                                                                this.terminal_session.history_up()
+                                                            {
+                                                                let val = cmd.to_string();
+                                                                this.terminal_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            val, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                        "down" => {
+                                                            let val = this
+                                                                .terminal_session
+                                                                .history_down()
+                                                                .unwrap_or("")
+                                                                .to_string();
+                                                            this.terminal_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(val, window, cx);
+                                                                },
+                                                            );
+                                                            cx.stop_propagation();
+                                                            cx.notify();
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                },
+                                            ))
                                             .child(Input::new(&self.terminal_input).xsmall()),
                                     )
+                                    .when(self.terminal_running, |row| {
+                                        row.child(
+                                            Button::new("term-stop")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Square)
+                                                .tooltip("Stop Running Process")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.stop_terminal_command(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(!self.terminal_running, |row| {
+                                        row.child(
+                                            Button::new("term-run")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Play)
+                                                .tooltip("Run Command")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.run_terminal_command(window, cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
-                                        Button::new("term-run")
+                                        Button::new("term-clear")
                                             .xsmall()
                                             .ghost()
-                                            .loading(self.terminal_running)
-                                            .icon(IconName::Play)
-                                            .tooltip("Run Command")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.run_terminal_command(window, cx);
+                                            .icon(IconName::Delete)
+                                            .tooltip("Clear Terminal")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.terminal_lines.clear();
+                                                cx.notify();
                                             })),
                                     ),
                             ),
@@ -5629,6 +7310,126 @@ impl OkureShell {
                             })),
                     ),
             )
+    }
+
+    fn render_quick_open(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query = self.quick_open_input.read(cx).value().to_string();
+        let matches = fuzzy_find_workspace_files(&query, &self.workspace_scan.nodes, 50);
+
+        div()
+            .id("quick-open-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(46.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.quick_open_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("quick-open-box")
+                    .w(px(520.))
+                    .max_h(px(360.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .p(px(6.))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(Input::new(&self.quick_open_input).xsmall()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .py_1()
+                            .when(matches.is_empty(), |list| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No matching files"),
+                                )
+                            })
+                            .children(matches.into_iter().enumerate().map(|(idx, m)| {
+                                let path = m.path.clone();
+                                let is_sel = idx == self.quick_open_selected;
+                                h_flex()
+                                    .id(("qo-item", idx))
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px_3()
+                                    .gap_2()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(if is_sel {
+                                        palette.ochre_soft_bg
+                                    } else {
+                                        theme.popover
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.quick_open_open = false;
+                                            this.selected_file = Some(path.clone());
+                                            this.open_file(
+                                                path.clone(),
+                                                PaneTarget::Left,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.foreground)
+                                            .child(m.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(m.relative_path),
+                                    )
+                            })),
+                    ),
+            )
+    }
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 

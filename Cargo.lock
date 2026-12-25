@@ -5732,8 +5732,10 @@ dependencies = [
 name = "okure-app"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-channel",
  "gpui-kit",
+ "lsp-types",
  "okure-canvas",
  "okure-canvas-ui",
  "okure-compute",
@@ -5745,6 +5747,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
