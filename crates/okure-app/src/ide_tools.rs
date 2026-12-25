@@ -1,4 +1,4 @@
-//! IDE developer tools: Script Runner, Persistent Terminal Session, and Git Source Control engine.
+//! IDE developer tools: Script Runner and Git Source Control engine.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +14,7 @@ use crate::runtime::spawn_tokio_channel;
 
 const MAX_UNTRACKED_DIFF_BYTES: u64 = 512 * 1024;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const RECENT_COMMITS_LIMIT: usize = 20;
 
 // ---------------------------------------------------------------------------
 // 1. Script Runner
@@ -449,260 +450,7 @@ pub fn spawn_streaming_command(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Persistent Workspace Terminal
-// ---------------------------------------------------------------------------
-
-/// Tracks working directory and command history across shell invocations.
-#[derive(Debug, Clone)]
-pub struct TerminalSessionState {
-    cwd: PathBuf,
-    prev_cwd: Option<PathBuf>,
-    history: Vec<String>,
-    history_index: Option<usize>,
-}
-
-impl TerminalSessionState {
-    /// Creates a new terminal session rooted at `workspace_root`.
-    pub fn new(workspace_root: PathBuf) -> Self {
-        Self {
-            cwd: workspace_root,
-            prev_cwd: None,
-            history: Vec::new(),
-            history_index: None,
-        }
-    }
-
-    /// Sets the current working directory and records the previous one in `prev_cwd`.
-    pub fn set_cwd(&mut self, cwd: PathBuf) {
-        if self.cwd != cwd {
-            let previous = std::mem::replace(&mut self.cwd, cwd);
-            self.prev_cwd = Some(previous);
-        }
-    }
-
-    /// Returns the current working directory.
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
-    }
-
-    /// Appends a command to history, ignoring blank entries and consecutive duplicates.
-    pub fn push_history(&mut self, cmd: String) {
-        if cmd.trim().is_empty() {
-            return;
-        }
-        if self.history.last().is_some_and(|last| last == &cmd) {
-            self.history_index = None;
-            return;
-        }
-        self.history.push(cmd);
-        self.history_index = None;
-    }
-
-    /// Steps backward in command history and returns the selected command, if any.
-    pub fn history_up(&mut self) -> Option<&str> {
-        if self.history.is_empty() {
-            return None;
-        }
-        let next = match self.history_index {
-            None => self.history.len().saturating_sub(1),
-            Some(0) => 0,
-            Some(idx) => idx.saturating_sub(1),
-        };
-        self.history_index = Some(next);
-        self.history.get(next).map(String::as_str)
-    }
-
-    /// Steps forward in command history, returning `None` once past the newest entry.
-    pub fn history_down(&mut self) -> Option<&str> {
-        let idx = self.history_index?;
-        let next = idx.saturating_add(1);
-        if next < self.history.len() {
-            self.history_index = Some(next);
-            self.history.get(next).map(String::as_str)
-        } else {
-            self.history_index = None;
-            None
-        }
-    }
-
-    /// Intercepts standalone `cd` commands (`cd`, `cd ~`, `cd -`, `cd <path>`) and updates `cwd`.
-    ///
-    /// Returns `None` for non-`cd` commands and compound shell commands (e.g. `cd foo && ls`).
-    pub fn try_handle_cd(&mut self, cmd: &str) -> Option<Result<PathBuf, String>> {
-        let trimmed = cmd.trim();
-        let rest = if trimmed == "cd" {
-            ""
-        } else {
-            let after = trimmed.strip_prefix("cd")?;
-            let mut chars = after.chars();
-            let first = chars.next()?;
-            if !first.is_whitespace() {
-                return None;
-            }
-            after.trim()
-        };
-
-        if contains_unquoted_shell_operator(rest) {
-            return None;
-        }
-
-        let tokens = match parse_shell_tokens(rest) {
-            Ok(tokens) => tokens,
-            Err(err) => return Some(Err(err)),
-        };
-
-        if tokens.len() > 1 {
-            return Some(Err("cd: too many arguments".to_string()));
-        }
-
-        let target = match tokens.first().map(String::as_str) {
-            None | Some("~") => match user_home_dir() {
-                Some(home) => home,
-                None => return Some(Err("cd: home directory is not set".to_string())),
-            },
-            Some("-") => match self.prev_cwd.clone() {
-                Some(prev) => prev,
-                None => return Some(Err("cd: OLDPWD not set".to_string())),
-            },
-            Some(arg) => {
-                if let Some(sub) = arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\")) {
-                    match user_home_dir() {
-                        Some(home) => home.join(sub),
-                        None => return Some(Err("cd: home directory is not set".to_string())),
-                    }
-                } else {
-                    let candidate = Path::new(arg);
-                    if candidate.is_absolute() {
-                        candidate.to_path_buf()
-                    } else {
-                        self.cwd.join(candidate)
-                    }
-                }
-            }
-        };
-
-        if !target.exists() {
-            return Some(Err(format!("cd: {}: No such directory", target.display())));
-        }
-        if !target.is_dir() {
-            return Some(Err(format!("cd: {}: Not a directory", target.display())));
-        }
-
-        let resolved = std::fs::canonicalize(&target).unwrap_or(target);
-        self.set_cwd(resolved.clone());
-        Some(Ok(resolved))
-    }
-}
-
-fn contains_unquoted_shell_operator(input: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    for ch in input.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if !in_single && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double && matches!(ch, ';' | '&' | '|' | '>' | '<') {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_shell_tokens(input: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    for ch in input.chars() {
-        if escaped {
-            current.push(ch);
-            in_token = true;
-            escaped = false;
-            continue;
-        }
-        if !in_single && ch == '\\' {
-            escaped = true;
-            in_token = true;
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            in_token = true;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            in_token = true;
-            continue;
-        }
-        if !in_single && !in_double && ch.is_whitespace() {
-            if in_token {
-                tokens.push(std::mem::take(&mut current));
-                in_token = false;
-            }
-            continue;
-        }
-        current.push(ch);
-        in_token = true;
-    }
-
-    if escaped {
-        return Err("cd: trailing backslash escape".to_string());
-    }
-    if in_single || in_double {
-        return Err("cd: unclosed quote".to_string());
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    Ok(tokens)
-}
-
-fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let var = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    #[cfg(not(windows))]
-    let var = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-
-    var.filter(|s| !s.is_empty()).map(PathBuf::from)
-}
-
-/// Spawns a shell command inside `cwd` (`sh -c` on Unix, `cmd /C` on Windows).
-pub fn spawn_shell_command(
-    cmd: String,
-    cwd: PathBuf,
-    cancel: Arc<AtomicBool>,
-) -> OkureResult<async_channel::Receiver<ProcessStreamEvent>> {
-    #[cfg(windows)]
-    {
-        spawn_streaming_command("cmd".to_string(), vec!["/C".to_string(), cmd], cwd, cancel)
-    }
-    #[cfg(not(windows))]
-    {
-        spawn_streaming_command("sh".to_string(), vec!["-c".to_string(), cmd], cwd, cancel)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 3. Git Source Control Engine
+// 2. Git Source Control Engine
 // ---------------------------------------------------------------------------
 
 /// A single changed entry reported by `git status --porcelain=v1`.
@@ -713,12 +461,48 @@ pub struct GitChangeEntry {
     pub unstaged: Option<char>,
 }
 
-/// Snapshot of a workspace repository's branch and pending changes.
+/// A single branch entry reported by `git branch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBranchEntry {
+    pub name: String,
+    pub is_current: bool,
+}
+
+/// A single commit entry reported by `git log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub relative_date: String,
+    pub message: String,
+}
+
+/// A single stash entry reported by `git stash list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub message: String,
+}
+
+/// Supported asynchronous remote Git operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitRemoteOp {
+    Push,
+    Pull,
+    Fetch,
+}
+
+/// Snapshot of a workspace repository's branch, pending changes, history, and stashes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitRepoSnapshot {
     pub is_repo: bool,
     pub branch: String,
     pub changes: Vec<GitChangeEntry>,
+    pub branches: Vec<GitBranchEntry>,
+    pub recent_commits: Vec<GitCommitEntry>,
+    pub stashes: Vec<GitStashEntry>,
 }
 
 fn git_command(root: &Path) -> std::process::Command {
@@ -761,10 +545,16 @@ pub fn git_status_snapshot(root: &Path) -> GitRepoSnapshot {
 
     let stdout = String::from_utf8_lossy(&status_out.stdout);
     let changes = parse_porcelain_changes(&stdout);
+    let branches = git_list_branches(root);
+    let recent_commits = git_log(root, RECENT_COMMITS_LIMIT);
+    let stashes = git_stash_list(root);
     GitRepoSnapshot {
         is_repo: true,
         branch,
         changes,
+        branches,
+        recent_commits,
+        stashes,
     }
 }
 
@@ -805,11 +595,53 @@ pub fn git_status_snapshot_channel(
             },
         };
 
+        let branches = match tokio_git_command(&root)
+            .args(["branch", "--format=%(HEAD)%1f%(refname:short)"])
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => {
+                parse_branches(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => Vec::new(),
+        };
+
+        let limit_str = RECENT_COMMITS_LIMIT.to_string();
+        let recent_commits = match tokio_git_command(&root)
+            .args([
+                "log",
+                "-n",
+                limit_str.as_str(),
+                "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s",
+            ])
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => {
+                parse_commit_log(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => Vec::new(),
+        };
+
+        let stashes = match tokio_git_command(&root)
+            .args(["stash", "list", "--pretty=format:%gd%x1f%s"])
+            .output()
+            .await
+        {
+            Ok(out) if out.status.success() => {
+                parse_stash_list(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => Vec::new(),
+        };
+
         let stdout = String::from_utf8_lossy(&status_out.stdout);
         let snapshot = GitRepoSnapshot {
             is_repo: true,
             branch,
             changes: parse_porcelain_changes(&stdout),
+            branches,
+            recent_commits,
+            stashes,
         };
         let _ = tx.send(snapshot).await;
     })
@@ -1119,6 +951,234 @@ pub fn git_commit(root: &Path, message: &str) -> Result<String, String> {
     }
 }
 
+fn format_git_output(out: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => String::new(),
+    }
+}
+
+fn validate_branch_name(name: &str) -> Result<&str, String> {
+    if name.is_empty() {
+        return Err("Branch name cannot be empty".to_string());
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("Branch name cannot contain whitespace".to_string());
+    }
+    if name.contains("..") {
+        return Err("Branch name cannot contain '..'".to_string());
+    }
+    if name.starts_with('-') {
+        return Err("Branch name cannot start with '-'".to_string());
+    }
+    Ok(name)
+}
+
+fn parse_branches(output: &str) -> Vec<GitBranchEntry> {
+    let mut entries = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((head, name)) = line.split_once('\x1f') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        entries.push(GitBranchEntry {
+            name: name.to_string(),
+            is_current: head.trim() == "*",
+        });
+    }
+    entries
+}
+
+fn parse_commit_log(output: &str) -> Vec<GitCommitEntry> {
+    let mut entries = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(5, '\x1f');
+        let (Some(hash), Some(short_hash), Some(author), Some(relative_date), Some(message)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        entries.push(GitCommitEntry {
+            hash: hash.to_string(),
+            short_hash: short_hash.to_string(),
+            author: author.to_string(),
+            relative_date: relative_date.to_string(),
+            message: message.to_string(),
+        });
+    }
+    entries
+}
+
+fn parse_stash_list(output: &str) -> Vec<GitStashEntry> {
+    let mut entries = Vec::new();
+    for (fallback_idx, raw_line) in output.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((reference, message)) = line.split_once('\x1f') else {
+            continue;
+        };
+        let index = reference
+            .strip_prefix("stash@{")
+            .and_then(|rest| rest.strip_suffix('}'))
+            .and_then(|num| num.parse::<usize>().ok())
+            .unwrap_or(fallback_idx);
+        entries.push(GitStashEntry {
+            index,
+            reference: reference.to_string(),
+            message: message.to_string(),
+        });
+    }
+    entries
+}
+
+/// Lists local branches in `root`.
+pub fn git_list_branches(root: &Path) -> Vec<GitBranchEntry> {
+    match git_command(root)
+        .args(["branch", "--format=%(HEAD)%1f%(refname:short)"])
+        .output()
+    {
+        Ok(out) if out.status.success() => parse_branches(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// Checks out an existing branch `name` in `root`.
+pub fn git_checkout_branch(root: &Path, name: &str) -> Result<String, String> {
+    let branch = validate_branch_name(name)?;
+    let out = git_command(root)
+        .args(["checkout", branch])
+        .output()
+        .map_err(|err| format!("Failed to run git checkout: {err}"))?;
+    if out.status.success() {
+        let text = format_git_output(&out);
+        if text.is_empty() {
+            Ok(format!("Switched to branch '{branch}'"))
+        } else {
+            Ok(text)
+        }
+    } else {
+        Err(format_git_failure("git checkout", &out))
+    }
+}
+
+/// Validates `name` and creates/switches to a new branch via `git checkout -b <name>`.
+pub fn git_create_branch(root: &Path, name: &str) -> Result<String, String> {
+    let branch = validate_branch_name(name)?;
+    let out = git_command(root)
+        .args(["checkout", "-b", branch])
+        .output()
+        .map_err(|err| format!("Failed to run git checkout -b: {err}"))?;
+    if out.status.success() {
+        let text = format_git_output(&out);
+        if text.is_empty() {
+            Ok(format!("Switched to a new branch '{branch}'"))
+        } else {
+            Ok(text)
+        }
+    } else {
+        Err(format_git_failure("git checkout -b", &out))
+    }
+}
+
+/// Returns up to `limit` recent commit entries from `git log`.
+pub fn git_log(root: &Path, limit: usize) -> Vec<GitCommitEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let limit_str = limit.to_string();
+    match git_command(root)
+        .args([
+            "log",
+            "-n",
+            limit_str.as_str(),
+            "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => parse_commit_log(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// Lists stash entries in `root`.
+pub fn git_stash_list(root: &Path) -> Vec<GitStashEntry> {
+    match git_command(root)
+        .args(["stash", "list", "--pretty=format:%gd%x1f%s"])
+        .output()
+    {
+        Ok(out) if out.status.success() => parse_stash_list(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// Pushes working tree and untracked changes onto the stash stack.
+pub fn git_stash_push(root: &Path, message: Option<&str>) -> Result<String, String> {
+    let mut cmd = git_command(root);
+    cmd.args(["stash", "push", "-u"]);
+    if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-m", msg]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|err| format!("Failed to run git stash push: {err}"))?;
+    if out.status.success() {
+        Ok(format_git_output(&out))
+    } else {
+        Err(format_git_failure("git stash push", &out))
+    }
+}
+
+/// Pops the stash entry at `index` (`stash@{<index>}`).
+pub fn git_stash_pop(root: &Path, index: usize) -> Result<String, String> {
+    let reference = format!("stash@{{{index}}}");
+    let out = git_command(root)
+        .args(["stash", "pop", reference.as_str()])
+        .output()
+        .map_err(|err| format!("Failed to run git stash pop: {err}"))?;
+    if out.status.success() {
+        Ok(format_git_output(&out))
+    } else {
+        Err(format_git_failure("git stash pop", &out))
+    }
+}
+
+/// Executes a remote Git operation (`push`, `pull`, or `fetch --all --prune`) asynchronously
+/// on the shared Tokio runtime without blocking the UI thread.
+pub fn git_remote_op_channel(
+    root: PathBuf,
+    op: GitRemoteOp,
+) -> OkureResult<async_channel::Receiver<Result<String, String>>> {
+    spawn_tokio_channel(move |tx| async move {
+        let (action, args): (&str, &[&str]) = match op {
+            GitRemoteOp::Push => ("git push", &["push"]),
+            GitRemoteOp::Pull => ("git pull", &["pull"]),
+            GitRemoteOp::Fetch => ("git fetch --all --prune", &["fetch", "--all", "--prune"]),
+        };
+
+        let result = match tokio_git_command(&root).args(args).output().await {
+            Ok(out) if out.status.success() => Ok(format_git_output(&out)),
+            Ok(out) => Err(format_git_failure(action, &out)),
+            Err(err) => Err(format!("Failed to run {action}: {err}")),
+        };
+        let _ = tx.send(result).await;
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1307,65 +1367,20 @@ mod tests {
     }
 
     #[test]
-    fn terminal_session_history_and_cd() {
-        let root = TempDir::new("term_state");
-        let sub = root.path.join("sub dir");
-        fs::create_dir_all(&sub).unwrap();
-        let root_canon = fs::canonicalize(&root.path).unwrap();
-        let sub_canon = fs::canonicalize(&sub).unwrap();
-
-        let mut state = TerminalSessionState::new(root_canon.clone());
-        assert_eq!(state.cwd(), root_canon.as_path());
-
-        // History ignores blank and consecutive duplicates.
-        state.push_history("   ".to_string());
-        state.push_history("echo 1".to_string());
-        state.push_history("echo 1".to_string());
-        state.push_history("echo 2".to_string());
-        state.push_history("echo 1".to_string());
-
-        assert_eq!(state.history_up(), Some("echo 1"));
-        assert_eq!(state.history_up(), Some("echo 2"));
-        assert_eq!(state.history_up(), Some("echo 1"));
-        assert_eq!(state.history_up(), Some("echo 1"));
-        assert_eq!(state.history_down(), Some("echo 2"));
-        assert_eq!(state.history_down(), Some("echo 1"));
-        assert_eq!(state.history_down(), None);
-
-        // Non-cd and compound commands return None.
-        assert!(state.try_handle_cd("ls -la").is_none());
-        assert!(state.try_handle_cd("cdrom").is_none());
-        assert!(state.try_handle_cd("cd \"sub dir\" && ls").is_none());
-
-        // cd - before any change errors.
-        assert!(state.try_handle_cd("cd -").unwrap().is_err());
-
-        // Quoted relative cd succeeds.
-        let entered = state.try_handle_cd("cd \"sub dir\"").unwrap().unwrap();
-        assert_eq!(entered, sub_canon);
-        assert_eq!(state.cwd(), sub_canon.as_path());
-
-        // Invalid directory errors without changing cwd.
-        assert!(
-            state
-                .try_handle_cd("cd nonexistent_folder")
-                .unwrap()
-                .is_err()
-        );
-        assert_eq!(state.cwd(), sub_canon.as_path());
-
-        // cd - returns to previous cwd.
-        let back = state.try_handle_cd("cd -").unwrap().unwrap();
-        assert_eq!(back, root_canon);
-        assert_eq!(state.cwd(), root_canon.as_path());
-    }
-
-    #[test]
-    fn spawn_shell_command_streams_stdout_and_cancels() {
+    fn spawn_streaming_command_streams_stdout_and_cancels() {
         let dir = TempDir::new("spawn_stream");
         let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_shell_command(
-            "echo okure_line_1; echo okure_line_2".to_string(),
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let rx = spawn_streaming_command(
+            shell.to_string(),
+            vec![
+                flag.to_string(),
+                "echo okure_line_1; echo okure_line_2".to_string(),
+            ],
             dir.path.clone(),
             cancel,
         )
@@ -1386,8 +1401,12 @@ mod tests {
 
         // Test cancellation kills a long-running command quickly.
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let rx_cancel = spawn_shell_command(
-            "echo started; sleep 10; echo finished".to_string(),
+        let rx_cancel = spawn_streaming_command(
+            shell.to_string(),
+            vec![
+                flag.to_string(),
+                "echo started; sleep 10; echo finished".to_string(),
+            ],
             dir.path.clone(),
             Arc::clone(&cancel_flag),
         )
@@ -1497,5 +1516,184 @@ mod tests {
         git_discard_file(&repo.path, "scratch.txt").unwrap();
         assert!(!temp_file.exists());
         assert!(git_discard_file(&repo.path, "../escape.txt").is_err());
+    }
+
+    #[test]
+    fn git_branch_create_list_checkout_and_validation() {
+        let repo = TempDir::new("git_branches");
+        run_git(&repo.path, &["init", "-b", "main"]);
+        run_git(&repo.path, &["config", "user.email", "test@example.com"]);
+        run_git(&repo.path, &["config", "user.name", "Test User"]);
+
+        fs::write(repo.path.join("a.txt"), "initial\n").unwrap();
+        git_stage_file(&repo.path, "a.txt").unwrap();
+        git_commit(&repo.path, "init").unwrap();
+
+        // Validation rejects invalid branch names.
+        for bad in [
+            "",
+            "   ",
+            "bad branch",
+            "tab\tname",
+            "a..b",
+            "-flag",
+            "--all",
+        ] {
+            assert!(
+                git_create_branch(&repo.path, bad).is_err(),
+                "expected branch name {bad:?} to be rejected"
+            );
+            assert!(
+                git_checkout_branch(&repo.path, bad).is_err(),
+                "expected checkout name {bad:?} to be rejected"
+            );
+        }
+
+        let initial_branches = git_list_branches(&repo.path);
+        assert_eq!(
+            initial_branches,
+            vec![GitBranchEntry {
+                name: "main".to_string(),
+                is_current: true,
+            }]
+        );
+
+        let created = git_create_branch(&repo.path, "feature/test").unwrap();
+        assert!(created.contains("feature/test"));
+
+        let after_create = git_list_branches(&repo.path);
+        assert_eq!(after_create.len(), 2);
+        assert!(after_create.contains(&GitBranchEntry {
+            name: "feature/test".to_string(),
+            is_current: true,
+        }));
+        assert!(after_create.contains(&GitBranchEntry {
+            name: "main".to_string(),
+            is_current: false,
+        }));
+
+        // Snapshot populates branches.
+        let snap = git_status_snapshot(&repo.path);
+        assert_eq!(snap.branch, "feature/test");
+        assert_eq!(snap.branches, after_create);
+
+        // Checkout back to main.
+        git_checkout_branch(&repo.path, "main").unwrap();
+        let after_checkout = git_list_branches(&repo.path);
+        assert!(after_checkout.contains(&GitBranchEntry {
+            name: "main".to_string(),
+            is_current: true,
+        }));
+        assert!(after_checkout.contains(&GitBranchEntry {
+            name: "feature/test".to_string(),
+            is_current: false,
+        }));
+
+        // Checking out a non-existent branch fails.
+        assert!(git_checkout_branch(&repo.path, "does-not-exist").is_err());
+    }
+
+    #[test]
+    fn git_log_parsing_and_snapshot() {
+        let repo = TempDir::new("git_log");
+        run_git(&repo.path, &["init", "-b", "main"]);
+        run_git(&repo.path, &["config", "user.email", "alice@example.com"]);
+        run_git(&repo.path, &["config", "user.name", "Alice"]);
+
+        // Empty repo with no commits returns empty log.
+        assert!(git_log(&repo.path, 10).is_empty());
+
+        fs::write(repo.path.join("file.txt"), "v1\n").unwrap();
+        git_stage_file(&repo.path, "file.txt").unwrap();
+        git_commit(&repo.path, "first commit").unwrap();
+
+        fs::write(repo.path.join("file.txt"), "v2\n").unwrap();
+        git_stage_file(&repo.path, "file.txt").unwrap();
+        git_commit(&repo.path, "second commit").unwrap();
+
+        assert!(git_log(&repo.path, 0).is_empty());
+
+        let one = git_log(&repo.path, 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].message, "second commit");
+        assert_eq!(one[0].author, "Alice");
+        assert!(one[0].hash.len() >= 40);
+        assert!(!one[0].short_hash.is_empty());
+        assert!(one[0].hash.starts_with(&one[0].short_hash));
+        assert!(!one[0].relative_date.is_empty());
+
+        let all = git_log(&repo.path, 10);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].message, "second commit");
+        assert_eq!(all[1].message, "first commit");
+
+        let snap = git_status_snapshot(&repo.path);
+        assert_eq!(snap.recent_commits, all);
+
+        let async_snap = git_status_snapshot_channel(repo.path.clone())
+            .unwrap()
+            .recv_blocking()
+            .unwrap();
+        assert_eq!(async_snap.recent_commits, all);
+    }
+
+    #[test]
+    fn git_stash_push_list_and_pop() {
+        let repo = TempDir::new("git_stash");
+        run_git(&repo.path, &["init", "-b", "main"]);
+        run_git(&repo.path, &["config", "user.email", "test@example.com"]);
+        run_git(&repo.path, &["config", "user.name", "Test User"]);
+
+        let tracked = repo.path.join("tracked.txt");
+        fs::write(&tracked, "base\n").unwrap();
+        git_stage_file(&repo.path, "tracked.txt").unwrap();
+        git_commit(&repo.path, "initial").unwrap();
+
+        assert!(git_stash_list(&repo.path).is_empty());
+
+        // Modify tracked file and add untracked file, then push stash with message.
+        fs::write(&tracked, "wip\n").unwrap();
+        let untracked = repo.path.join("new_note.txt");
+        fs::write(&untracked, "draft\n").unwrap();
+
+        git_stash_push(&repo.path, Some("my wip stash")).unwrap();
+        assert_eq!(fs::read_to_string(&tracked).unwrap(), "base\n");
+        assert!(!untracked.exists());
+
+        let stashes = git_stash_list(&repo.path);
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].index, 0);
+        assert_eq!(stashes[0].reference, "stash@{0}");
+        assert!(stashes[0].message.contains("my wip stash"));
+
+        // Push a second stash without a custom message.
+        fs::write(&tracked, "wip2\n").unwrap();
+        git_stash_push(&repo.path, None).unwrap();
+        let two_stashes = git_stash_list(&repo.path);
+        assert_eq!(two_stashes.len(), 2);
+        assert_eq!(two_stashes[0].index, 0);
+        assert_eq!(two_stashes[1].index, 1);
+
+        let snap = git_status_snapshot(&repo.path);
+        assert_eq!(snap.stashes, two_stashes);
+
+        // Pop the older stash (index 1) first to verify indexed pop restores untracked file too.
+        git_stash_pop(&repo.path, 1).unwrap();
+        assert_eq!(fs::read_to_string(&tracked).unwrap(), "wip\n");
+        assert_eq!(fs::read_to_string(&untracked).unwrap(), "draft\n");
+        assert_eq!(git_stash_list(&repo.path).len(), 1);
+
+        // Remote op channel returns a clean error without panicking when no remote is configured.
+        let remote_res = git_remote_op_channel(repo.path.clone(), GitRemoteOp::Fetch)
+            .unwrap()
+            .recv_blocking()
+            .unwrap();
+        assert!(remote_res.is_ok());
+
+        let push_res = git_remote_op_channel(repo.path.clone(), GitRemoteOp::Push)
+            .unwrap()
+            .recv_blocking()
+            .unwrap();
+        assert!(push_res.is_err());
     }
 }

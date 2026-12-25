@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod ide_dap;
+mod ide_session;
+mod ide_terminal;
 mod ide_tools;
 mod ide_workspace;
 mod lsp_client;
@@ -16,12 +19,14 @@ use gpui_kit::{AppContext, KeyBinding, WindowOptions, px, size};
 use tracing_subscriber::EnvFilter;
 
 use crate::shell::{
-    CloseActiveTabAction, ClosePaletteAction, DiscoverKernelsAction, ExportCanvasAction,
-    FocusGitAction, FocusSearchAction, NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction,
-    NewNotebookAction, OkureShell, OpenDirectoryAction, OpenFileAction, OpenSettingsAction,
-    QuitAction, RefreshWorkspaceAction, RunActiveFileAction, SaveActiveTabAction,
-    ToggleBottomDrawer, ToggleCommandPalette, ToggleInspectorAction, ToggleQuickOpenAction,
-    ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
+    CloseActiveTabAction, ClosePaletteAction, CodeActionsAction, DebugActiveFileAction,
+    DiscoverKernelsAction, ExportCanvasAction, FindReferencesAction, FocusGitAction,
+    FocusProblemsAction, FocusSearchAction, FocusSearchReplaceAction, FormatDocumentAction,
+    NewCanvasAction, NewCanvasQloraAction, NewCanvasRlAction, NewNotebookAction, OkureShell,
+    OpenDirectoryAction, OpenFileAction, OpenSettingsAction, QuitAction, RefreshWorkspaceAction,
+    RenameSymbolAction, RunActiveFileAction, SaveActiveTabAction, ToggleBottomDrawer,
+    ToggleBreakpointAction, ToggleCommandPalette, ToggleInspectorAction, ToggleOutlineAction,
+    ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
 };
 
 fn main() {
@@ -39,8 +44,22 @@ fn main() {
                 KeyBinding::new("cmd-p", ToggleQuickOpenAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-f", FocusSearchAction, Some("OkureShell")),
                 KeyBinding::new("cmd-shift-f", FocusSearchAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-h", FocusSearchReplaceAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-h", FocusSearchReplaceAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-g", FocusGitAction, Some("OkureShell")),
                 KeyBinding::new("cmd-shift-g", FocusGitAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-o", ToggleOutlineAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-o", ToggleOutlineAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-.", CodeActionsAction, Some("OkureShell")),
+                KeyBinding::new("cmd-.", CodeActionsAction, Some("OkureShell")),
+                KeyBinding::new("f2", RenameSymbolAction, Some("OkureShell")),
+                KeyBinding::new("shift-f12", FindReferencesAction, Some("OkureShell")),
+                KeyBinding::new("shift-alt-f", FormatDocumentAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-shift-m", FocusProblemsAction, Some("OkureShell")),
+                KeyBinding::new("cmd-shift-m", FocusProblemsAction, Some("OkureShell")),
+                KeyBinding::new("f9", ToggleBreakpointAction, Some("OkureShell")),
+                KeyBinding::new("ctrl-f5", DebugActiveFileAction, Some("OkureShell")),
+                KeyBinding::new("cmd-f5", DebugActiveFileAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-alt-r", RunActiveFileAction, Some("OkureShell")),
                 KeyBinding::new("cmd-alt-r", RunActiveFileAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-`", ToggleBottomDrawer, Some("OkureShell")),
@@ -58,8 +77,6 @@ fn main() {
                 KeyBinding::new("ctrl-k o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("cmd-k cmd-o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("cmd-k o", OpenDirectoryAction, Some("OkureShell")),
-                KeyBinding::new("ctrl-shift-o", OpenDirectoryAction, Some("OkureShell")),
-                KeyBinding::new("cmd-shift-o", OpenDirectoryAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-e", ExportCanvasAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-s", SaveActiveTabAction, Some("OkureShell")),
                 KeyBinding::new("cmd-s", SaveActiveTabAction, Some("OkureShell")),

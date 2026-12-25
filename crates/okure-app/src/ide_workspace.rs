@@ -1,10 +1,13 @@
 //! IDE workspace operations: Explorer CRUD, Quick Open fuzzy finder, and workspace text search.
 
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use okure_core::OkureResult;
+use regex::{NoExpand, Regex, RegexBuilder};
 
 use crate::runtime::spawn_tokio_channel;
 use crate::state::WorkspaceNode;
@@ -24,6 +27,7 @@ const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const BINARY_CHECK_BYTES: usize = 4096;
 const MAX_LINE_TEXT_CHARS: usize = 160;
 const MAX_DUPLICATE_ATTEMPTS: usize = 10_000;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A scored file match returned by [`fuzzy_find_workspace_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,11 +48,15 @@ pub struct SearchMatch {
     pub line_text: String,
 }
 
-/// Options controlling global workspace text search.
+/// Options controlling global workspace text search and replace.
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub case_sensitive: bool,
     pub max_results: usize,
+    pub use_regex: bool,
+    pub whole_word: bool,
+    pub include_glob: String,
+    pub exclude_glob: String,
 }
 
 impl Default for SearchOptions {
@@ -56,8 +64,19 @@ impl Default for SearchOptions {
         Self {
             case_sensitive: false,
             max_results: 300,
+            use_regex: false,
+            whole_word: false,
+            include_glob: String::new(),
+            exclude_glob: String::new(),
         }
     }
+}
+
+/// Summary returned by [`replace_in_workspace_sync`] / [`replace_in_workspace_channel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplaceSummary {
+    pub files_modified: usize,
+    pub replacements: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +206,43 @@ pub fn rename_entry(path: &Path, new_name: &str, workspace_root: &Path) -> Resul
     }
     fs::rename(&canonical_target, &dest)
         .map_err(|err| format!("Failed to rename entry to '{valid_name}': {err}"))?;
+    Ok(dest)
+}
+
+/// Moves an existing file or folder `src` into `dest_dir`, strictly confined to `workspace_root`.
+/// Rejects moving the workspace root, moving into a non-directory, moving a directory into itself
+/// or one of its descendants, and colliding with an existing entry at the destination.
+pub fn move_entry(src: &Path, dest_dir: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
+    let (root, canonical_src) = resolve_confined_existing(src, workspace_root)?;
+    if canonical_src == root {
+        return Err("Cannot move the workspace root".to_string());
+    }
+    let (_, canonical_dest_dir) = resolve_confined_dir(dest_dir, workspace_root)?;
+    if canonical_src.is_dir() && canonical_dest_dir.starts_with(&canonical_src) {
+        return Err("Cannot move a directory into itself or its descendant".to_string());
+    }
+    let entry_name = canonical_src
+        .file_name()
+        .ok_or_else(|| "Source entry has no name".to_string())?;
+    let dest = canonical_dest_dir.join(entry_name);
+    if !dest.starts_with(&root) {
+        return Err("Destination path escapes workspace root".to_string());
+    }
+    if dest == canonical_src {
+        return Ok(dest);
+    }
+    if fs::symlink_metadata(&dest).is_ok() {
+        let same_entry = fs::canonicalize(&dest)
+            .map(|existing| existing == canonical_src)
+            .unwrap_or(false);
+        if !same_entry {
+            return Err(format!(
+                "Target already exists: {}",
+                entry_name.to_string_lossy()
+            ));
+        }
+    }
+    fs::rename(&canonical_src, &dest).map_err(|err| format!("Failed to move entry: {err}"))?;
     Ok(dest)
 }
 
@@ -487,14 +543,112 @@ fn subsequence_score(
 }
 
 // ---------------------------------------------------------------------------
-// Global workspace text search
+// Global workspace text search & replace
 // ---------------------------------------------------------------------------
 
+/// Validates the search query (when regex or whole-word compilation applies) and the
+/// comma-separated include/exclude glob patterns.
+pub fn validate_search_query(query: &str, opts: &SearchOptions) -> Result<(), String> {
+    if !query.is_empty() && (opts.use_regex || opts.whole_word) {
+        compile_search_regex(query, opts)?;
+    }
+    compile_glob_set(&opts.include_glob, "include")?;
+    compile_glob_set(&opts.exclude_glob, "exclude")?;
+    Ok(())
+}
+
+fn compile_search_regex(query: &str, opts: &SearchOptions) -> Result<Regex, String> {
+    let base = if opts.use_regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    let pattern = if opts.whole_word {
+        format!(r"\b(?:{base})\b")
+    } else {
+        base
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!opts.case_sensitive)
+        .build()
+        .map_err(|err| format!("Invalid regex pattern: {err}"))
+}
+
+fn compile_glob_set(raw: &str, label: &str) -> Result<Option<GlobSet>, String> {
+    let mut builder = GlobSetBuilder::new();
+    let mut has_patterns = false;
+
+    for token in raw.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let cleaned = normalized.strip_prefix("./").unwrap_or(&normalized);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let glob =
+            Glob::new(cleaned).map_err(|err| format!("Invalid {label} glob '{trimmed}': {err}"))?;
+        builder.add(glob);
+        if !cleaned.contains('/') {
+            let nested_pattern = format!("**/{cleaned}");
+            let nested_glob = Glob::new(&nested_pattern)
+                .map_err(|err| format!("Invalid {label} glob '{trimmed}': {err}"))?;
+            builder.add(nested_glob);
+        }
+        has_patterns = true;
+    }
+
+    if !has_patterns {
+        return Ok(None);
+    }
+
+    builder
+        .build()
+        .map(Some)
+        .map_err(|err| format!("Invalid {label} glob set: {err}"))
+}
+
+fn matches_glob_filters(
+    relative_path: &str,
+    include: Option<&GlobSet>,
+    exclude: Option<&GlobSet>,
+) -> bool {
+    if let Some(inc) = include
+        && !inc.is_match(relative_path)
+    {
+        return false;
+    }
+    if let Some(exc) = exclude
+        && exc.is_match(relative_path)
+    {
+        return false;
+    }
+    true
+}
+
 /// Synchronously searches text files under `root` for `query` according to `opts`.
+/// Returns an empty vector gracefully when the regex or glob patterns are invalid.
 pub fn search_workspace_sync(root: &Path, query: &str, opts: &SearchOptions) -> Vec<SearchMatch> {
     if query.is_empty() || opts.max_results == 0 || !root.is_dir() {
         return Vec::new();
     }
+
+    let Ok(include_set) = compile_glob_set(&opts.include_glob, "include") else {
+        return Vec::new();
+    };
+    let Ok(exclude_set) = compile_glob_set(&opts.exclude_glob, "exclude") else {
+        return Vec::new();
+    };
+    let regex = if opts.use_regex || opts.whole_word {
+        match compile_search_regex(query, opts) {
+            Ok(re) => Some(re),
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        None
+    };
 
     let query_lower_ascii = query.is_ascii().then(|| query.to_ascii_lowercase());
     let query_lower_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
@@ -506,6 +660,9 @@ pub fn search_workspace_sync(root: &Path, query: &str, opts: &SearchOptions) -> 
         query,
         query_lower_ascii.as_deref(),
         &query_lower_chars,
+        regex.as_ref(),
+        include_set.as_ref(),
+        exclude_set.as_ref(),
         opts,
         &mut matches,
     );
@@ -528,27 +685,64 @@ pub fn search_workspace_channel(
     })
 }
 
+/// Synchronously replaces all matches of `query` with `replacement` across workspace files
+/// under `root`, skipping ignored directories, binaries, non-UTF-8 files, and files over 2 MB.
+/// All writes are confined inside `root` and performed via atomic temp-file rename.
+pub fn replace_in_workspace_sync(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+) -> Result<ReplaceSummary, String> {
+    if query.is_empty() {
+        return Err("Search query cannot be empty".to_string());
+    }
+    let canonical_root = canonical_workspace_root(root)?;
+    let regex = compile_search_regex(query, opts)?;
+    let include_set = compile_glob_set(&opts.include_glob, "include")?;
+    let exclude_set = compile_glob_set(&opts.exclude_glob, "exclude")?;
+
+    let mut summary = ReplaceSummary::default();
+    replace_dir_recursive(
+        &canonical_root,
+        &canonical_root,
+        &regex,
+        replacement,
+        opts.use_regex,
+        include_set.as_ref(),
+        exclude_set.as_ref(),
+        &mut summary,
+    )?;
+    Ok(summary)
+}
+
+/// Asynchronously replaces matches across workspace files under `root` using the shared
+/// Tokio runtime, delivering the result via an `async_channel::Receiver`.
+pub fn replace_in_workspace_channel(
+    root: PathBuf,
+    query: String,
+    replacement: String,
+    opts: SearchOptions,
+) -> OkureResult<async_channel::Receiver<Result<ReplaceSummary, String>>> {
+    spawn_tokio_channel(move |tx| async move {
+        let joined = tokio::task::spawn_blocking(move || {
+            replace_in_workspace_sync(&root, &query, &replacement, &opts)
+        })
+        .await;
+        let result = match joined {
+            Ok(res) => res,
+            Err(err) => Err(format!("Replace task failed: {err}")),
+        };
+        let _ = tx.send(result).await;
+    })
+}
+
 fn should_skip_search_dir(name: &str) -> bool {
     IGNORED_SEARCH_DIRS.contains(&name)
 }
 
-fn search_dir_recursive(
-    root: &Path,
-    dir: &Path,
-    query: &str,
-    query_lower_ascii: Option<&str>,
-    query_lower_chars: &[char],
-    opts: &SearchOptions,
-    out: &mut Vec<SearchMatch>,
-) {
-    if out.len() >= opts.max_results {
-        return;
-    }
-
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
-
+fn collect_sorted_entries(dir: &Path) -> Option<Vec<(bool, String, PathBuf)>> {
+    let read_dir = fs::read_dir(dir).ok()?;
     let mut entries: Vec<(bool, String, PathBuf)> = read_dir
         .filter_map(|res| res.ok())
         .filter_map(|entry| {
@@ -572,6 +766,29 @@ fn search_dir_recursive(
             .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
             .then_with(|| a.1.cmp(&b.1))
     });
+    Some(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    query: &str,
+    query_lower_ascii: Option<&str>,
+    query_lower_chars: &[char],
+    regex: Option<&Regex>,
+    include_set: Option<&GlobSet>,
+    exclude_set: Option<&GlobSet>,
+    opts: &SearchOptions,
+    out: &mut Vec<SearchMatch>,
+) {
+    if out.len() >= opts.max_results {
+        return;
+    }
+
+    let Some(entries) = collect_sorted_entries(dir) else {
+        return;
+    };
 
     for (is_dir, name, path) in entries {
         if out.len() >= opts.max_results {
@@ -584,9 +801,20 @@ fn search_dir_recursive(
                 query,
                 query_lower_ascii,
                 query_lower_chars,
+                regex,
+                include_set,
+                exclude_set,
                 opts,
                 out,
             );
+            continue;
+        }
+
+        let relative_path = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or(name);
+        if !matches_glob_filters(&relative_path, include_set, exclude_set) {
             continue;
         }
 
@@ -605,23 +833,27 @@ fn search_dir_recursive(
             continue;
         }
 
-        let relative_path = path
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or(name);
-
         let text = String::from_utf8_lossy(&bytes);
         for (line_idx, line) in text.lines().enumerate() {
             if out.len() >= opts.max_results {
                 return;
             }
-            if let Some((char_start, match_len)) = find_match_in_line(
-                line,
-                query,
-                query_lower_ascii,
-                query_lower_chars,
-                opts.case_sensitive,
-            ) {
+            let found = if let Some(re) = regex {
+                re.find(line).map(|m| {
+                    let char_start = line[..m.start()].chars().count();
+                    let match_len = m.as_str().chars().count();
+                    (char_start, match_len)
+                })
+            } else {
+                find_match_in_line(
+                    line,
+                    query,
+                    query_lower_ascii,
+                    query_lower_chars,
+                    opts.case_sensitive,
+                )
+            };
+            if let Some((char_start, match_len)) = found {
                 out.push(SearchMatch {
                     path: path.clone(),
                     relative_path: relative_path.clone(),
@@ -632,6 +864,159 @@ fn search_dir_recursive(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    regex: &Regex,
+    replacement: &str,
+    use_regex: bool,
+    include_set: Option<&GlobSet>,
+    exclude_set: Option<&GlobSet>,
+    summary: &mut ReplaceSummary,
+) -> Result<(), String> {
+    let Some(entries) = collect_sorted_entries(dir) else {
+        return Ok(());
+    };
+
+    for (is_dir, name, path) in entries {
+        if is_dir {
+            replace_dir_recursive(
+                root,
+                &path,
+                regex,
+                replacement,
+                use_regex,
+                include_set,
+                exclude_set,
+                summary,
+            )?;
+            continue;
+        }
+
+        let relative_path = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or(name);
+        if !matches_glob_filters(&relative_path, include_set, exclude_set) {
+            continue;
+        }
+
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+
+        let Ok(canonical_path) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical_path.starts_with(root) {
+            continue;
+        }
+
+        let Ok(bytes) = fs::read(&canonical_path) else {
+            continue;
+        };
+        let check_len = bytes.len().min(BINARY_CHECK_BYTES);
+        if bytes[..check_len].contains(&0) {
+            continue;
+        }
+
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+
+        let count = regex.find_iter(&text).count();
+        if count == 0 {
+            continue;
+        }
+
+        let replaced = if use_regex {
+            regex.replace_all(&text, replacement)
+        } else {
+            regex.replace_all(&text, NoExpand(replacement))
+        };
+        if replaced == text.as_str() {
+            continue;
+        }
+
+        write_file_atomic(
+            &canonical_path,
+            root,
+            replaced.as_bytes(),
+            metadata.permissions(),
+        )?;
+        summary.files_modified += 1;
+        summary.replacements += count;
+    }
+
+    Ok(())
+}
+
+fn write_file_atomic(
+    target: &Path,
+    root: &Path,
+    contents: &[u8],
+    permissions: fs::Permissions,
+) -> Result<(), String> {
+    if !target.starts_with(root) {
+        return Err("Target path escapes workspace root".to_string());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Target file has no parent directory".to_string())?;
+    if !parent.starts_with(root) {
+        return Err("Target parent directory escapes workspace root".to_string());
+    }
+
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..64 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".okure-replace-{pid}-{seq}.tmp");
+        let tmp_path = parent.join(tmp_name);
+        if !tmp_path.starts_with(root) {
+            return Err("Temporary path escapes workspace root".to_string());
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed to create temporary file: {err}")),
+        }
+    }
+
+    let (tmp_path, mut tmp_file) =
+        created.ok_or_else(|| "Failed to allocate temporary file for replace".to_string())?;
+
+    let write_result = (|| -> io::Result<()> {
+        tmp_file.write_all(contents)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        let _ = fs::set_permissions(&tmp_path, permissions);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to write updated file '{}': {err}",
+            target.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn find_match_in_line(
@@ -984,6 +1369,7 @@ mod tests {
         let cs_opts = SearchOptions {
             case_sensitive: true,
             max_results: 300,
+            ..Default::default()
         };
         let cs_hits = search_workspace_sync(root, "Needle", &cs_opts);
         assert_eq!(cs_hits.len(), 1);
@@ -1023,6 +1409,7 @@ mod tests {
             &SearchOptions {
                 case_sensitive: true,
                 max_results: 2,
+                ..Default::default()
             },
         );
         assert_eq!(hits.len(), 2);
@@ -1031,5 +1418,263 @@ mod tests {
         assert!(hits[0].line_text.ends_with('…'));
         assert_eq!(hits[0].column, 251);
         assert_eq!(hits[1].line, 2);
+    }
+
+    #[test]
+    fn validate_search_query_reports_invalid_regex_and_globs() {
+        let valid_regex = SearchOptions {
+            use_regex: true,
+            include_glob: "*.rs, src/**/*.py".to_string(),
+            exclude_glob: "tests/**, *.min.js".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_search_query(r"fn\s+\w+", &valid_regex).is_ok());
+
+        let bad_regex = SearchOptions {
+            use_regex: true,
+            ..Default::default()
+        };
+        assert!(validate_search_query("[unclosed", &bad_regex).is_err());
+
+        // Plain mode treats brackets as literal characters
+        let plain = SearchOptions::default();
+        assert!(validate_search_query("[unclosed", &plain).is_ok());
+
+        let bad_include = SearchOptions {
+            include_glob: "[bad".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_search_query("needle", &bad_include).is_err());
+
+        let bad_exclude = SearchOptions {
+            exclude_glob: "ok.rs, [bad".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_search_query("needle", &bad_exclude).is_err());
+    }
+
+    #[test]
+    fn search_regex_whole_word_and_globs() {
+        let ws = TempDir::new("search-advanced");
+        let root = ws.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "let foo = 1;\nlet foobar = 2;\nlet item_42 = 3;\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/script.py"), "foo = 1\nfoobar = 2\n").unwrap();
+        fs::write(root.join("src/bundle.min.js"), "foo = 99;\n").unwrap();
+        fs::write(root.join("tests/test_main.rs"), "let foo = 0;\n").unwrap();
+
+        // Regex search with invalid pattern returns empty gracefully
+        let bad_opts = SearchOptions {
+            use_regex: true,
+            ..Default::default()
+        };
+        assert!(search_workspace_sync(root, "(unclosed", &bad_opts).is_empty());
+
+        // Valid regex search
+        let re_opts = SearchOptions {
+            use_regex: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let re_hits = search_workspace_sync(root, r"item_\d+", &re_opts);
+        assert_eq!(re_hits.len(), 1);
+        assert_eq!(re_hits[0].relative_path, "src/main.rs");
+        assert_eq!(re_hits[0].line, 3);
+        assert_eq!(re_hits[0].column, 5);
+
+        // Whole-word plain search (escapes regex metacharacters too)
+        let ww_opts = SearchOptions {
+            whole_word: true,
+            include_glob: "*.rs, *.py".to_string(),
+            exclude_glob: "tests/**, *.min.js".to_string(),
+            ..Default::default()
+        };
+        let ww_hits = search_workspace_sync(root, "foo", &ww_opts);
+        assert_eq!(ww_hits.len(), 2);
+        assert_eq!(ww_hits[0].relative_path, "src/main.rs");
+        assert_eq!(ww_hits[0].line, 1);
+        assert_eq!(ww_hits[1].relative_path, "src/script.py");
+        assert_eq!(ww_hits[1].line, 1);
+
+        // Whole-word + regex alternation
+        let ww_re_opts = SearchOptions {
+            use_regex: true,
+            whole_word: true,
+            include_glob: "*.rs".to_string(),
+            exclude_glob: "tests/**".to_string(),
+            ..Default::default()
+        };
+        let ww_re_hits = search_workspace_sync(root, "foo|item_42", &ww_re_opts);
+        assert_eq!(ww_re_hits.len(), 2);
+        assert_eq!(ww_re_hits[0].line, 1);
+        assert_eq!(ww_re_hits[1].line, 3);
+    }
+
+    #[test]
+    fn search_include_and_exclude_glob_invalid_returns_empty() {
+        let ws = TempDir::new("search-bad-glob");
+        let root = ws.path();
+        fs::write(root.join("a.rs"), "needle\n").unwrap();
+
+        let bad_inc = SearchOptions {
+            include_glob: "[unclosed".to_string(),
+            ..Default::default()
+        };
+        assert!(search_workspace_sync(root, "needle", &bad_inc).is_empty());
+
+        let bad_exc = SearchOptions {
+            exclude_glob: "{unclosed".to_string(),
+            ..Default::default()
+        };
+        assert!(search_workspace_sync(root, "needle", &bad_exc).is_empty());
+    }
+
+    #[test]
+    fn replace_in_workspace_plain_and_regex_and_validation() {
+        let ws = TempDir::new("replace");
+        let root = ws.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("src/a.rs"), "let val = foo;\nlet other = foo;\n").unwrap();
+        fs::write(root.join("src/b.txt"), "foo here\nfoobar\n").unwrap();
+        fs::write(root.join("node_modules/skip.js"), "foo\n").unwrap();
+        let mut bin = vec![0_u8; 32];
+        bin.extend_from_slice(b"foo");
+        fs::write(root.join("src/blob.bin"), bin).unwrap();
+
+        // Rejects empty query and invalid regex/glob
+        assert!(replace_in_workspace_sync(root, "", "bar", &SearchOptions::default()).is_err());
+        assert!(
+            replace_in_workspace_sync(
+                root,
+                "[bad",
+                "bar",
+                &SearchOptions {
+                    use_regex: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            replace_in_workspace_sync(
+                root,
+                "foo",
+                "bar",
+                &SearchOptions {
+                    include_glob: "[bad".to_string(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+
+        // Plain replacement with whole_word must NOT expand `$1`
+        let plain_opts = SearchOptions {
+            whole_word: true,
+            include_glob: "*.rs, *.txt".to_string(),
+            ..Default::default()
+        };
+        let summary = replace_in_workspace_sync(root, "foo", "$1_bar", &plain_opts).unwrap();
+        assert_eq!(
+            summary,
+            ReplaceSummary {
+                files_modified: 2,
+                replacements: 3,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/a.rs")).unwrap(),
+            "let val = $1_bar;\nlet other = $1_bar;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/b.txt")).unwrap(),
+            "$1_bar here\nfoobar\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("node_modules/skip.js")).unwrap(),
+            "foo\n"
+        );
+
+        // Regex replacement expands capture groups via channel
+        fs::write(root.join("src/c.rs"), "fn old_alpha()\nfn old_beta()\n").unwrap();
+        let rx = replace_in_workspace_channel(
+            root.to_path_buf(),
+            r"old_(\w+)".to_string(),
+            "new_$1".to_string(),
+            SearchOptions {
+                use_regex: true,
+                include_glob: "*.rs".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let re_summary = rx.recv_blocking().unwrap().unwrap();
+        assert_eq!(
+            re_summary,
+            ReplaceSummary {
+                files_modified: 1,
+                replacements: 2,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/c.rs")).unwrap(),
+            "fn new_alpha()\nfn new_beta()\n"
+        );
+    }
+
+    #[test]
+    fn move_entry_succeeds_and_rejects_cycles_collisions_and_escapes() {
+        let ws = TempDir::new("move-ws");
+        let outside = TempDir::new("move-outside");
+        let root = ws.path();
+
+        let dir_a = create_folder(root, "dir_a", root).unwrap();
+        let dir_b = create_folder(root, "dir_b", root).unwrap();
+        let sub_a = create_folder(&dir_a, "sub", root).unwrap();
+        let file = create_file(&dir_a, "note.txt", root).unwrap();
+        fs::write(&file, "hello").unwrap();
+
+        // Move file from dir_a to dir_b
+        let moved = move_entry(&file, &dir_b, root).unwrap();
+        assert_eq!(moved, dir_b.join("note.txt"));
+        assert!(!file.exists());
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "hello");
+
+        // Collision at destination must fail
+        let dup = create_file(&dir_a, "note.txt", root).unwrap();
+        fs::write(&dup, "other").unwrap();
+        assert!(move_entry(&dup, &dir_b, root).is_err());
+        assert!(dup.exists());
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "hello");
+
+        // Moving workspace root must fail
+        assert!(move_entry(root, &dir_b, root).is_err());
+
+        // Moving into non-directory must fail
+        assert!(move_entry(&dup, &moved, root).is_err());
+
+        // Moving directory into itself or its own descendant must fail
+        assert!(move_entry(&dir_a, &dir_a, root).is_err());
+        assert!(move_entry(&dir_a, &sub_a, root).is_err());
+
+        // Escaping workspace root must fail
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "nope").unwrap();
+        assert!(move_entry(&dup, outside.path(), root).is_err());
+        assert!(move_entry(&outside_file, &dir_b, root).is_err());
+
+        // Moving sibling directory with shared prefix should succeed
+        let dir_a_copy = create_folder(root, "dir_a_2", root).unwrap();
+        let moved_dir = move_entry(&dir_a_copy, &dir_a, root).unwrap();
+        assert_eq!(moved_dir, dir_a.join("dir_a_2"));
+        assert!(moved_dir.is_dir());
     }
 }

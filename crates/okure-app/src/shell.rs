@@ -4,17 +4,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ide_dap::{
+    DapClient, DapUiEvent, DebugBreakpoint, DebugSessionStatus, DebugStackFrame, DebugVariable,
+};
+use crate::ide_session::{WorkspaceFileWatcher, WorkspaceSessionState, load_session, save_session};
+use crate::ide_terminal::{InteractiveTerminalSession, TerminalStreamEvent, TerminalTabState};
 use crate::ide_tools::{
-    GitRepoSnapshot, ProcessStreamEvent, TerminalSessionState, git_commit, git_diff_file,
-    git_discard_file, git_stage_file, git_status_snapshot, git_status_snapshot_channel,
-    git_unstage_file, is_runnable_script, resolve_script_command, spawn_shell_command,
-    spawn_streaming_command,
+    GitRemoteOp, GitRepoSnapshot, ProcessStreamEvent, git_checkout_branch, git_commit,
+    git_create_branch, git_diff_file, git_discard_file, git_remote_op_channel, git_stage_file,
+    git_stash_pop, git_stash_push, git_status_snapshot, git_status_snapshot_channel,
+    git_unstage_file, is_runnable_script, resolve_script_command, spawn_streaming_command,
 };
 use crate::ide_workspace::{
     SearchMatch, SearchOptions, create_file, create_folder, delete_entry, duplicate_file,
-    fuzzy_find_workspace_files, rename_entry, search_workspace_channel,
+    fuzzy_find_workspace_files, move_entry, rename_entry, replace_in_workspace_channel,
+    search_workspace_channel, validate_search_query,
 };
-use crate::lsp_client::LspManager;
+use crate::lsp_client::{
+    CodeActionEntry, DocumentSymbolEntry, LspManager, apply_workspace_edits_on_disk,
+};
 use crate::runtime::spawn_tokio_channel;
 use crate::state::{
     ColabConnectionState, GitFileStatus, KernelEntry, SshTunnelEntry, WorkspaceNode, WorkspaceScan,
@@ -46,6 +54,7 @@ use gpui_kit::{
     ParentElement, PathPromptOptions, Render, StatefulInteractiveElement, Styled, Subscription,
     Window, actions, div, prelude::FluentBuilder, px,
 };
+use lsp_types::DiagnosticSeverity;
 use okure_canvas::{
     CanvasGraph, CodegenTarget, NodeCatalog, NodeId, NodePreview, NodeStatus, NodeTemplate,
     WarningSeverity, classical_ml_starter, clustering_starter, qlora_finetune_starter,
@@ -68,8 +77,18 @@ actions!(
         ToggleCommandPalette,
         ToggleQuickOpenAction,
         FocusSearchAction,
+        FocusSearchReplaceAction,
         FocusGitAction,
+        FocusProblemsAction,
+        ToggleOutlineAction,
+        CodeActionsAction,
+        RenameSymbolAction,
+        FindReferencesAction,
+        FormatDocumentAction,
+        ToggleBreakpointAction,
+        DebugActiveFileAction,
         RunActiveFileAction,
+        ToggleAutoSaveAction,
         ToggleBottomDrawer,
         ToggleSidebarAction,
         ToggleInspectorAction,
@@ -105,6 +124,7 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Open Directory...", OpenDirectoryAction),
                 MenuItem::separator(),
                 MenuItem::action("Save Active Tab", SaveActiveTabAction),
+                MenuItem::action("Toggle Auto Save", ToggleAutoSaveAction),
                 MenuItem::action("Run Active Script", RunActiveFileAction),
                 MenuItem::action("Close Active Tab", CloseActiveTabAction),
                 MenuItem::separator(),
@@ -117,7 +137,15 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Command Palette...", ToggleCommandPalette),
                 MenuItem::action("Quick Open File...", ToggleQuickOpenAction),
                 MenuItem::action("Search in Workspace", FocusSearchAction),
+                MenuItem::action("Search & Replace", FocusSearchReplaceAction),
+                MenuItem::action("Document Outline...", ToggleOutlineAction),
                 MenuItem::action("Source Control (Git)", FocusGitAction),
+                MenuItem::action("Problems", FocusProblemsAction),
+                MenuItem::separator(),
+                MenuItem::action("Code Actions / Quick Fix...", CodeActionsAction),
+                MenuItem::action("Rename Symbol...", RenameSymbolAction),
+                MenuItem::action("Find All References", FindReferencesAction),
+                MenuItem::action("Format Document", FormatDocumentAction),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Left Sidebar", ToggleSidebarAction),
                 MenuItem::action("Toggle Right Inspector", ToggleInspectorAction),
@@ -125,6 +153,12 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Toggle Split Pane", ToggleSplitPaneAction),
                 MenuItem::separator(),
                 MenuItem::action("Switch Theme (Dark / Light)", ToggleThemeAction),
+            ])
+            .owned(),
+        Menu::new("Debug")
+            .items([
+                MenuItem::action("Debug Active File", DebugActiveFileAction),
+                MenuItem::action("Toggle Breakpoint", ToggleBreakpointAction),
             ])
             .owned(),
         Menu::new("Canvas")
@@ -185,12 +219,22 @@ enum ExplorerPrompt {
     NewFile(PathBuf),
     NewFolder(PathBuf),
     Rename(PathBuf),
+    Move(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+enum PendingUnsavedAction {
+    CloseTab { pane: PaneTarget, idx: usize },
+    CloseOtherTabs { pane: PaneTarget, keep_idx: usize },
+    Quit,
 }
 
 /// Active tab inside the bottom drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomDrawerTab {
     Terminal,
+    Problems,
+    Debug,
     Telemetry,
     Logs,
 }
@@ -208,8 +252,18 @@ pub enum PaletteCommandId {
     OpenWorkspaceFolder,
     QuickOpenFile,
     SearchWorkspace,
+    SearchReplace,
     OpenSourceControl,
+    ToggleOutline,
+    CodeActions,
+    RenameSymbol,
+    FindReferences,
+    FormatDocument,
+    FocusProblems,
+    ToggleBreakpoint,
+    DebugActiveFile,
     RunActiveFile,
+    ToggleAutoSave,
     NewNotebook,
     NewCanvasClassicalMl,
     NewCanvasQlora,
@@ -253,16 +307,76 @@ pub fn builtin_palette_commands() -> Vec<PaletteCommand> {
             shortcut: "Ctrl+Shift+F",
         },
         PaletteCommand {
+            id: PaletteCommandId::SearchReplace,
+            title: "Search & Replace in Workspace",
+            subtitle: "Find and replace across files with regex, whole word, and globs",
+            shortcut: "Ctrl+Shift+H",
+        },
+        PaletteCommand {
             id: PaletteCommandId::OpenSourceControl,
             title: "Source Control (Git)",
-            subtitle: "Stage, unstage, diff, discard, and commit Git changes",
+            subtitle: "Stage, unstage, diff, discard, branch, stash, and commit Git changes",
             shortcut: "Ctrl+Shift+G",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::ToggleOutline,
+            title: "Go to Symbol in Editor (Document Outline)",
+            subtitle: "List and jump to LSP symbols in the active file",
+            shortcut: "Ctrl+Shift+O",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::CodeActions,
+            title: "Code Actions / Quick Fix",
+            subtitle: "Request LSP quick fixes and refactors at cursor",
+            shortcut: "Ctrl+.",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::RenameSymbol,
+            title: "Rename Symbol",
+            subtitle: "Rename the symbol under the cursor via LSP",
+            shortcut: "F2",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::FindReferences,
+            title: "Find All References",
+            subtitle: "List all LSP references in the Search sidebar",
+            shortcut: "Shift+F12",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::FormatDocument,
+            title: "Format Document",
+            subtitle: "Format the active file using the attached LSP server",
+            shortcut: "Shift+Alt+F",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::FocusProblems,
+            title: "View Problems (Diagnostics)",
+            subtitle: "Open the Problems panel with workspace errors and warnings",
+            shortcut: "Ctrl+Shift+M",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::ToggleBreakpoint,
+            title: "Toggle Breakpoint",
+            subtitle: "Toggle a debug breakpoint at the active editor cursor line",
+            shortcut: "F9",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::DebugActiveFile,
+            title: "Debug Active File",
+            subtitle: "Launch a DAP debug session for the active script",
+            shortcut: "Ctrl+F5",
         },
         PaletteCommand {
             id: PaletteCommandId::RunActiveFile,
             title: "Run Active Script",
             subtitle: "Execute the active script in the streaming Terminal drawer",
             shortcut: "Ctrl+Alt+R",
+        },
+        PaletteCommand {
+            id: PaletteCommandId::ToggleAutoSave,
+            title: "Toggle Auto Save",
+            subtitle: "Enable or disable debounced automatic saving for editors",
+            shortcut: "",
         },
         PaletteCommand {
             id: PaletteCommandId::NewNotebook,
@@ -380,12 +494,6 @@ fn fuzzy_score(needle: &str, haystack: &str) -> Option<i32> {
     Some(score)
 }
 
-#[derive(Debug, Clone)]
-struct TerminalLine {
-    text: String,
-    is_stderr: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogLevel {
     Info,
@@ -447,6 +555,7 @@ fn filter_log_entries(logs: &VecDeque<LogEntry>, filter: LogFilter) -> Vec<&LogE
 
 #[derive(Debug, Clone, Copy)]
 enum StatusBarEvent {
+    Problems,
     Logs,
     Theme,
 }
@@ -458,6 +567,8 @@ struct StatusBarView {
     total_kernels: usize,
     error_count: usize,
     warn_count: usize,
+    diag_errors: usize,
+    diag_warnings: usize,
     status_message: String,
 }
 
@@ -471,6 +582,8 @@ impl StatusBarView {
             total_kernels: 0,
             error_count: 0,
             warn_count: 0,
+            diag_errors: 0,
+            diag_warnings: 0,
             status_message: status_message.into(),
         }
     }
@@ -517,6 +630,58 @@ impl Render for StatusBarView {
                                 "Kernels {}/{}",
                                 self.active_kernels, self.total_kernels
                             )),
+                    )
+                    .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
+                    .child(
+                        div()
+                            .id("sb-problems-btn")
+                            .px(px(5.))
+                            .h(px(17.))
+                            .gap_1()
+                            .h_flex()
+                            .items_center()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.accent))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(StatusBarEvent::Problems);
+                            }))
+                            .child(Icon::new(LucideIcon::CircleAlert).size(px(11.)).text_color(
+                                if self.diag_errors > 0 {
+                                    palette.badge_err_fg
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(if self.diag_errors > 0 {
+                                        palette.badge_err_fg
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(format!("E:{}", self.diag_errors)),
+                            )
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .size(px(11.))
+                                    .text_color(if self.diag_warnings > 0 {
+                                        palette.badge_warn_fg
+                                    } else {
+                                        theme.muted_foreground
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(if self.diag_warnings > 0 {
+                                        palette.badge_warn_fg
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(format!("W:{}", self.diag_warnings)),
+                            ),
                     )
                     .child(div().w(px(1.)).h(px(11.)).bg(theme.border))
                     .child(
@@ -623,16 +788,31 @@ pub struct OkureShell {
     git_snapshot: GitRepoSnapshot,
     git_commit_input: Entity<InputState>,
     git_selected_diff: Option<(String, bool, String)>,
+    git_branches_open: bool,
+    git_new_branch_open: bool,
+    git_new_branch_input: Entity<InputState>,
+    git_remote_running: bool,
     lsp_manager: Arc<LspManager>,
     search_input: Entity<InputState>,
+    search_replace_open: bool,
+    search_replace_input: Entity<InputState>,
+    search_use_regex: bool,
+    search_whole_word: bool,
+    search_filters_open: bool,
+    search_include_input: Entity<InputState>,
+    search_exclude_input: Entity<InputState>,
+    search_error: Option<String>,
     search_case_sensitive: bool,
     search_running: bool,
+    search_replace_running: bool,
     search_results: Vec<SearchMatch>,
     search_generation: u64,
     active_sidebar: SidebarSection,
     sidebar_visible: bool,
     inspector_visible: bool,
     focus_mode: bool,
+    auto_save: bool,
+    _file_watcher: Option<WorkspaceFileWatcher>,
 
     // Center Multi-Tab + Split View
     left_tabs: Vec<TabItem>,
@@ -656,21 +836,33 @@ pub struct OkureShell {
     colab_status: String,
     ssh_tunnels: Vec<SshTunnelEntry>,
 
-    // Bottom Drawer: Terminal, Telemetry, Logs
+    // Bottom Drawer: Terminal, Problems, Debug, Telemetry, Logs
     drawer_open: bool,
     drawer_tab: BottomDrawerTab,
     terminal_input: Entity<InputState>,
-    terminal_lines: Vec<TerminalLine>,
-    terminal_running: bool,
-    terminal_session: TerminalSessionState,
+    terminal_tabs: Vec<TerminalTabState>,
+    active_terminal_tab: usize,
+    next_terminal_id: usize,
+    terminal_script_running: bool,
+    terminal_script_tab_id: Option<usize>,
     terminal_cancel: Option<Arc<AtomicBool>>,
     terminal_run_id: u64,
+    debug_client: Option<Arc<DapClient>>,
+    debug_status: DebugSessionStatus,
+    debug_stack: Vec<DebugStackFrame>,
+    debug_selected_frame: Option<i64>,
+    debug_variables: Vec<DebugVariable>,
+    debug_watches: Vec<(String, String)>,
+    debug_watch_input: Entity<InputState>,
+    debug_output: Vec<(String, String)>,
+    debug_breakpoints: Vec<DebugBreakpoint>,
+    debug_active_location: Option<(PathBuf, usize)>,
     telemetry: Option<TelemetrySnapshot>,
     telemetry_cpu_history: VecDeque<f32>,
     logs: VecDeque<LogEntry>,
     log_filter: LogFilter,
 
-    // Command Palette & Quick Open overlays
+    // Command Palette, Quick Open, Outline, Code Actions, Rename, Confirm modals
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_selected: usize,
@@ -678,6 +870,23 @@ pub struct OkureShell {
     quick_open_open: bool,
     quick_open_input: Entity<InputState>,
     quick_open_selected: usize,
+    outline_open: bool,
+    outline_input: Entity<InputState>,
+    outline_symbols: Vec<DocumentSymbolEntry>,
+    outline_loading: bool,
+    outline_selected: usize,
+    outline_error: Option<String>,
+    code_actions_open: bool,
+    code_actions: Vec<CodeActionEntry>,
+    code_actions_loading: bool,
+    code_actions_selected: usize,
+    code_actions_error: Option<String>,
+    rename_open: bool,
+    rename_input: Entity<InputState>,
+    rename_target: Option<(PathBuf, usize, usize)>,
+    rename_running: bool,
+    rename_error: Option<String>,
+    pending_confirm: Option<PendingUnsavedAction>,
 
     status_bar: Entity<StatusBarView>,
     status_message: String,
@@ -707,24 +916,42 @@ impl OkureShell {
         gpui_kit::base::GlobalState::global_mut(cx).set_app_menus(build_app_menus());
         let menu_bar = AppMenuBar::new(cx);
 
-        let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let restored_session = load_session().filter(|s| s.workspace_root.is_dir());
+        let workspace_root = restored_session
+            .as_ref()
+            .map(|s| s.workspace_root.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         if let Some(ref st) = store {
             let _ = st.record_workspace(&workspace_root);
         }
 
         let terminal_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Run shell command in workspace (Enter)...")
+            InputState::new(window, cx).placeholder("Type shell command or REPL input (Enter)...")
         });
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action..."));
         let quick_open_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Go to file in workspace..."));
+        let outline_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter document symbols..."));
+        let rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New symbol name..."));
         let explorer_prompt_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter name..."));
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search in workspace (Enter)..."));
+        let search_replace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
+        let search_include_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. *.rs, src/**/*.py"));
+        let search_exclude_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. *.lock, tests/**"));
         let git_commit_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Commit message..."));
+        let git_new_branch_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New branch name..."));
+        let debug_watch_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Watch expression (Enter)..."));
         let inspector_param_key = cx.new(|cx| InputState::new(window, cx).placeholder("param key"));
         let inspector_param_val =
             cx.new(|cx| InputState::new(window, cx).placeholder("JSON value"));
@@ -738,6 +965,15 @@ impl OkureShell {
             |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.run_terminal_command(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &debug_watch_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.evaluate_debug_watch(window, cx);
                 }
             },
         ));
@@ -770,6 +1006,27 @@ impl OkureShell {
             },
         ));
         subscriptions.push(cx.subscribe_in(
+            &outline_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.outline_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_selected_outline_symbol(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(
+            cx.subscribe_in(&rename_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_rename_symbol(window, cx);
+                }
+            }),
+        );
+        subscriptions.push(cx.subscribe_in(
             &explorer_prompt_input,
             window,
             |this, _, event, window, cx| {
@@ -786,11 +1043,47 @@ impl OkureShell {
             }),
         );
         subscriptions.push(cx.subscribe_in(
+            &search_replace_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_workspace_replace(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &search_include_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_workspace_search(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &search_exclude_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_workspace_search(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &git_commit_input,
             window,
             |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.commit_git_changes(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &git_new_branch_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_git_branch(window, cx);
                 }
             },
         ));
@@ -831,10 +1124,18 @@ impl OkureShell {
                 &status_bar,
                 window,
                 |this, _, event, _window, cx| match event {
+                    StatusBarEvent::Problems => {
+                        this.drawer_open =
+                            !this.drawer_open || this.drawer_tab != BottomDrawerTab::Problems;
+                        this.drawer_tab = BottomDrawerTab::Problems;
+                        this.persist_session();
+                        cx.notify();
+                    }
                     StatusBarEvent::Logs => {
                         this.drawer_open =
                             !this.drawer_open || this.drawer_tab != BottomDrawerTab::Logs;
                         this.drawer_tab = BottomDrawerTab::Logs;
+                        this.persist_session();
                         cx.notify();
                     }
                     StatusBarEvent::Theme => {
@@ -844,8 +1145,23 @@ impl OkureShell {
             ),
         );
 
-        let terminal_session = TerminalSessionState::new(workspace_root.clone());
         let lsp_manager = LspManager::new(workspace_root.clone());
+        let mut initial_term_tab = TerminalTabState::new(1, "Shell 1", workspace_root.clone());
+        initial_term_tab
+            .push_line("Okure interactive terminal ready. Enter a command below.".to_string());
+
+        let (sidebar_visible, inspector_visible, drawer_open, split_visible, auto_save) =
+            if let Some(ref s) = restored_session {
+                (
+                    s.sidebar_visible,
+                    s.inspector_visible,
+                    s.drawer_open,
+                    s.split_visible,
+                    s.auto_save,
+                )
+            } else {
+                (true, true, false, false, false)
+            };
 
         let mut shell = Self {
             focus_handle: cx.focus_handle(),
@@ -867,21 +1183,36 @@ impl OkureShell {
             git_snapshot: GitRepoSnapshot::default(),
             git_commit_input,
             git_selected_diff: None,
+            git_branches_open: false,
+            git_new_branch_open: false,
+            git_new_branch_input,
+            git_remote_running: false,
             lsp_manager,
             search_input,
+            search_replace_open: false,
+            search_replace_input,
+            search_use_regex: false,
+            search_whole_word: false,
+            search_filters_open: false,
+            search_include_input,
+            search_exclude_input,
+            search_error: None,
             search_case_sensitive: false,
             search_running: false,
+            search_replace_running: false,
             search_results: Vec::new(),
             search_generation: 0,
             active_sidebar: SidebarSection::Nodes,
-            sidebar_visible: true,
-            inspector_visible: true,
+            sidebar_visible,
+            inspector_visible,
             focus_mode: false,
+            auto_save,
+            _file_watcher: None,
             left_tabs: Vec::new(),
             left_active: 0,
             right_tabs: Vec::new(),
             right_active: 0,
-            split_visible: false,
+            split_visible,
             focused_pane: PaneTarget::Left,
             active_variables: Vec::new(),
             inspector_param_key,
@@ -893,17 +1224,26 @@ impl OkureShell {
             colab_state: ColabConnectionState::Disconnected,
             colab_status: "Not connected".to_string(),
             ssh_tunnels,
-            drawer_open: false,
+            drawer_open,
             drawer_tab: BottomDrawerTab::Logs,
             terminal_input,
-            terminal_lines: vec![TerminalLine {
-                text: "Okure async terminal ready. Enter a command below.".to_string(),
-                is_stderr: false,
-            }],
-            terminal_running: false,
-            terminal_session,
+            terminal_tabs: vec![initial_term_tab],
+            active_terminal_tab: 0,
+            next_terminal_id: 2,
+            terminal_script_running: false,
+            terminal_script_tab_id: None,
             terminal_cancel: None,
             terminal_run_id: 0,
+            debug_client: None,
+            debug_status: DebugSessionStatus::Idle,
+            debug_stack: Vec::new(),
+            debug_selected_frame: None,
+            debug_variables: Vec::new(),
+            debug_watches: Vec::new(),
+            debug_watch_input,
+            debug_output: Vec::new(),
+            debug_breakpoints: Vec::new(),
+            debug_active_location: None,
             telemetry: None,
             telemetry_cpu_history: VecDeque::with_capacity(40),
             logs: VecDeque::from([LogEntry {
@@ -920,16 +1260,66 @@ impl OkureShell {
             quick_open_open: false,
             quick_open_input,
             quick_open_selected: 0,
+            outline_open: false,
+            outline_input,
+            outline_symbols: Vec::new(),
+            outline_loading: false,
+            outline_selected: 0,
+            outline_error: None,
+            code_actions_open: false,
+            code_actions: Vec::new(),
+            code_actions_loading: false,
+            code_actions_selected: 0,
+            code_actions_error: None,
+            rename_open: false,
+            rename_input,
+            rename_target: None,
+            rename_running: false,
+            rename_error: None,
+            pending_confirm: None,
             status_bar,
             status_message: "Ready".to_string(),
             _subscriptions: subscriptions,
         };
 
-        // Open a helpful default Classical ML Canvas + welcome Notebook if workspace has none open.
-        shell.open_new_canvas(classical_ml_starter(), None, PaneTarget::Left, window, cx);
+        // Restore session open tabs if available; otherwise open the default Classical ML starter.
+        let mut restored_any_tab = false;
+        if let Some(sess) = restored_session {
+            for path in sess.left_tabs {
+                if path.is_file() {
+                    shell.open_file(path, PaneTarget::Left, window, cx);
+                    restored_any_tab = true;
+                }
+            }
+            if !shell.left_tabs.is_empty() {
+                shell.left_active = sess.left_active.min(shell.left_tabs.len() - 1);
+            }
+            for path in sess.right_tabs {
+                if path.is_file() {
+                    shell.open_file(path, PaneTarget::Right, window, cx);
+                    restored_any_tab = true;
+                }
+            }
+            if !shell.right_tabs.is_empty() {
+                shell.right_active = sess.right_active.min(shell.right_tabs.len() - 1);
+                shell.split_visible = sess.split_visible;
+            } else {
+                shell.split_visible = false;
+            }
+            if restored_any_tab {
+                shell.status_message =
+                    format!("Restored session: {}", shell.workspace_root.display());
+            }
+        }
+        if !restored_any_tab {
+            shell.open_new_canvas(classical_ml_starter(), None, PaneTarget::Left, window, cx);
+        }
+
+        shell.start_file_watcher(window, cx);
         shell.refresh_git_status(window, cx);
         shell.discover_kernels(window, cx);
         shell.start_telemetry_loop(window, cx);
+        shell.sync_status_bar_counts(cx);
 
         shell
     }
@@ -963,13 +1353,145 @@ impl OkureShell {
             .iter()
             .filter(|l| l.level == LogLevel::Warn)
             .count();
+        let problems = self.lsp_manager.all_diagnostics();
+        let diag_errors = problems
+            .iter()
+            .filter(|p| p.severity == DiagnosticSeverity::ERROR)
+            .count();
+        let diag_warnings = problems
+            .iter()
+            .filter(|p| p.severity == DiagnosticSeverity::WARNING)
+            .count();
         let status_msg = self.status_message.clone();
         self.status_bar.update(cx, |sb, cx| {
             sb.error_count = err_cnt;
             sb.warn_count = warn_cnt;
+            sb.diag_errors = diag_errors;
+            sb.diag_warnings = diag_warnings;
             sb.status_message = status_msg;
             cx.notify();
         });
+    }
+
+    fn build_session_state(&self) -> WorkspaceSessionState {
+        WorkspaceSessionState {
+            workspace_root: self.workspace_root.clone(),
+            left_tabs: self
+                .left_tabs
+                .iter()
+                .filter_map(|t| t.path.clone())
+                .filter(|p| p.exists())
+                .collect(),
+            left_active: self.left_active,
+            right_tabs: self
+                .right_tabs
+                .iter()
+                .filter_map(|t| t.path.clone())
+                .filter(|p| p.exists())
+                .collect(),
+            right_active: self.right_active,
+            split_visible: self.split_visible,
+            sidebar_visible: self.sidebar_visible,
+            inspector_visible: self.inspector_visible,
+            drawer_open: self.drawer_open,
+            auto_save: self.auto_save,
+        }
+    }
+
+    fn persist_session(&self) {
+        let _ = save_session(&self.build_session_state());
+    }
+
+    fn start_file_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._file_watcher = None;
+        match WorkspaceFileWatcher::watch(self.workspace_root.clone()) {
+            Ok((watcher, rx)) => {
+                self._file_watcher = Some(watcher);
+                cx.spawn_in(window, async move |entity, cx| {
+                    while let Ok(changed_paths) = rx.recv().await {
+                        if changed_paths.is_empty() {
+                            continue;
+                        }
+                        let updated = entity.update_in(cx, |shell, window, cx| {
+                            shell.workspace_scan =
+                                scan_workspace_tree(&shell.workspace_root, &shell.git_map, 4);
+                            shell.reload_clean_editors_for_paths(&changed_paths, window, cx);
+                            shell.refresh_git_status(window, cx);
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.push_log_entry(LogLevel::Warn, "Watcher", err);
+            }
+        }
+    }
+
+    fn reload_clean_editors_for_paths(
+        &self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let all_editors: Vec<Entity<EditorView>> = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .filter_map(|t| match &t.kind {
+                TabKind::Editor(ed) => {
+                    let matches = ed.read(cx).file_path().is_some_and(|ep| {
+                        paths.is_empty() || paths.iter().any(|cp| paths_equal(ep, cp))
+                    });
+                    if matches { Some(ed.clone()) } else { None }
+                }
+                _ => None,
+            })
+            .collect();
+        for ed in all_editors {
+            ed.update(cx, |view, cx| view.reload_if_clean(window, cx));
+        }
+    }
+
+    fn reload_all_clean_editors(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let all_editors: Vec<Entity<EditorView>> = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .filter_map(|t| match &t.kind {
+                TabKind::Editor(ed) => Some(ed.clone()),
+                _ => None,
+            })
+            .collect();
+        for ed in all_editors {
+            ed.update(cx, |view, cx| view.reload_if_clean(window, cx));
+        }
+    }
+
+    fn toggle_auto_save(&mut self, cx: &mut Context<Self>) {
+        self.auto_save = !self.auto_save;
+        let enabled = self.auto_save;
+        let all_editors: Vec<Entity<EditorView>> = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .filter_map(|t| match &t.kind {
+                TabKind::Editor(ed) => Some(ed.clone()),
+                _ => None,
+            })
+            .collect();
+        for ed in all_editors {
+            ed.update(cx, |view, _| view.set_auto_save(enabled));
+        }
+        self.status_message = format!("Auto Save: {}", if enabled { "On" } else { "Off" });
+        self.push_log_entry(LogLevel::Info, "Editor", self.status_message.clone());
+        self.sync_status_bar_counts(cx);
+        self.persist_session();
+        cx.notify();
     }
 
     fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -1041,7 +1563,10 @@ impl OkureShell {
         self.git_snapshot = GitRepoSnapshot::default();
         self.search_results.clear();
         self.search_running = false;
-        self.terminal_session.set_cwd(new_root.clone());
+        self.search_error = None;
+        if let Some(tab) = self.terminal_tabs.get_mut(self.active_terminal_tab) {
+            tab.cwd = new_root.clone();
+        }
         self.lsp_manager.set_workspace_root(new_root.clone());
         if let Some(ref st) = self.store {
             let _ = st.record_workspace(&new_root);
@@ -1065,8 +1590,10 @@ impl OkureShell {
             "Switched workspace to {}",
             self.workspace_root.display()
         ));
+        self.start_file_watcher(window, cx);
         self.refresh_git_status(window, cx);
         self.discover_kernels(window, cx);
+        self.persist_session();
         cx.notify();
     }
 
@@ -1135,6 +1662,14 @@ impl OkureShell {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            ExplorerPrompt::Move(path) => path
+                .parent()
+                .and_then(|p| p.strip_prefix(&self.workspace_root).ok())
+                .map(|p| {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if s.is_empty() { ".".to_string() } else { s }
+                })
+                .unwrap_or_else(|| ".".to_string()),
         };
         self.explorer_prompt = Some(prompt);
         self.explorer_prompt_input
@@ -1249,6 +1784,64 @@ impl OkureShell {
                     }
                 }
             }
+            ExplorerPrompt::Move(src_path) => {
+                let dest_dir = if name == "." || name == "/" {
+                    self.workspace_root.clone()
+                } else {
+                    let candidate = PathBuf::from(&name);
+                    if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        self.workspace_root.join(candidate)
+                    }
+                };
+                match move_entry(&src_path, &dest_dir, &self.workspace_root) {
+                    Ok(new_path) => {
+                        self.explorer_prompt = None;
+                        self.expanded_dirs.insert(dest_dir);
+                        if self
+                            .selected_file
+                            .as_ref()
+                            .is_some_and(|p| paths_equal(p, &src_path) || p.starts_with(&src_path))
+                        {
+                            let updated = self
+                                .selected_file
+                                .as_ref()
+                                .and_then(|p| p.strip_prefix(&src_path).ok())
+                                .map(|rel| new_path.join(rel))
+                                .unwrap_or_else(|| new_path.clone());
+                            self.selected_file = Some(updated);
+                        }
+                        for tab in self.left_tabs.iter_mut().chain(self.right_tabs.iter_mut()) {
+                            if let Some(ref tp) = tab.path {
+                                if paths_equal(tp, &src_path) {
+                                    tab.path = Some(new_path.clone());
+                                    if let Some(fname) = new_path.file_name() {
+                                        tab.title = fname.to_string_lossy().into_owned().into();
+                                    }
+                                } else if let Ok(rel) = tp.strip_prefix(&src_path) {
+                                    tab.path = Some(new_path.join(rel));
+                                }
+                            }
+                        }
+                        self.workspace_scan =
+                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.status_message = format!(
+                            "Moved to {}",
+                            shorten_path_for_display(&new_path, &self.workspace_root)
+                        );
+                        self.push_log_entry(LogLevel::Info, "Files", self.status_message.clone());
+                        self.sync_status_bar_counts(cx);
+                        self.refresh_git_status(window, cx);
+                        self.persist_session();
+                    }
+                    Err(err) => {
+                        self.status_message = err.clone();
+                        self.push_log_entry(LogLevel::Error, "Files", err);
+                        self.sync_status_bar_counts(cx);
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -1324,23 +1917,50 @@ impl OkureShell {
         cx.notify();
     }
 
+    fn current_search_options(&self, cx: &gpui_kit::App) -> SearchOptions {
+        SearchOptions {
+            case_sensitive: self.search_case_sensitive,
+            max_results: 300,
+            use_regex: self.search_use_regex,
+            whole_word: self.search_whole_word,
+            include_glob: self
+                .search_include_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            exclude_glob: self
+                .search_exclude_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+        }
+    }
+
     fn run_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().trim().to_string();
-        if query.is_empty() {
+        let query = self.search_input.read(cx).value().to_string();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             self.search_generation = self.search_generation.wrapping_add(1);
             self.search_results.clear();
             self.search_running = false;
+            self.search_error = None;
             cx.notify();
             return;
         }
+        let opts = self.current_search_options(cx);
+        if let Err(err) = validate_search_query(trimmed, &opts) {
+            self.search_running = false;
+            self.search_error = Some(err);
+            cx.notify();
+            return;
+        }
+        self.search_error = None;
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         self.search_running = true;
-        let opts = SearchOptions {
-            case_sensitive: self.search_case_sensitive,
-            max_results: 300,
-        };
-        match search_workspace_channel(self.workspace_root.clone(), query, opts) {
+        match search_workspace_channel(self.workspace_root.clone(), trimmed.to_string(), opts) {
             Ok(rx) => {
                 cx.spawn_in(window, async move |entity, cx| {
                     if let Ok(results) = rx.recv().await {
@@ -1366,6 +1986,70 @@ impl OkureShell {
             Err(err) => {
                 self.search_running = false;
                 let msg = format!("Search failed: {err}");
+                self.search_error = Some(msg.clone());
+                self.status_message = msg.clone();
+                self.push_log_entry(LogLevel::Error, "Search", msg);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_workspace_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.search_error = Some("Enter a search query before replacing.".to_string());
+            cx.notify();
+            return;
+        }
+        let replacement = self.search_replace_input.read(cx).value().to_string();
+        let opts = self.current_search_options(cx);
+        if let Err(err) = validate_search_query(&query, &opts) {
+            self.search_error = Some(err);
+            cx.notify();
+            return;
+        }
+        self.search_error = None;
+        self.search_replace_running = true;
+        match replace_in_workspace_channel(self.workspace_root.clone(), query, replacement, opts) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update_in(cx, |shell, window, cx| {
+                        shell.search_replace_running = false;
+                        match received {
+                            Ok(Ok(summary)) => {
+                                let msg = format!(
+                                    "Replaced {} occurrence(s) in {} file(s)",
+                                    summary.replacements, summary.files_modified
+                                );
+                                shell.status_message = msg.clone();
+                                shell.push_log_entry(LogLevel::Info, "Search", msg);
+                                shell.workspace_scan =
+                                    scan_workspace_tree(&shell.workspace_root, &shell.git_map, 4);
+                                shell.reload_all_clean_editors(window, cx);
+                                shell.refresh_git_status(window, cx);
+                                shell.run_workspace_search(window, cx);
+                            }
+                            Ok(Err(err)) => {
+                                shell.search_error = Some(err.clone());
+                                shell.status_message = err.clone();
+                                shell.push_log_entry(LogLevel::Error, "Search", err);
+                            }
+                            Err(_) => {
+                                shell.status_message = "Replace task cancelled.".to_string();
+                            }
+                        }
+                        shell.sync_status_bar_counts(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.search_replace_running = false;
+                let msg = format!("Replace failed: {err}");
+                self.search_error = Some(msg.clone());
                 self.status_message = msg.clone();
                 self.push_log_entry(LogLevel::Error, "Search", msg);
                 self.sync_status_bar_counts(cx);
@@ -1478,6 +2162,165 @@ impl OkureShell {
             Err(err) => {
                 self.status_message = err.clone();
                 self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn checkout_git_branch(
+        &mut self,
+        branch_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match git_checkout_branch(&self.workspace_root, &branch_name) {
+            Ok(msg) => {
+                self.git_branches_open = false;
+                self.git_selected_diff = None;
+                self.status_message = msg.clone();
+                self.push_log_entry(LogLevel::Info, "Git", msg);
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.reload_all_clean_editors(window, cx);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn create_git_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .git_new_branch_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.git_new_branch_open = false;
+            cx.notify();
+            return;
+        }
+        match git_create_branch(&self.workspace_root, &name) {
+            Ok(msg) => {
+                self.git_new_branch_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.git_new_branch_open = false;
+                self.status_message = msg.clone();
+                self.push_log_entry(LogLevel::Info, "Git", msg);
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn stash_git_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match git_stash_push(&self.workspace_root, None) {
+            Ok(msg) => {
+                self.git_selected_diff = None;
+                self.status_message = if msg.is_empty() {
+                    "Stashed working changes".to_string()
+                } else {
+                    msg.clone()
+                };
+                self.push_log_entry(LogLevel::Info, "Git", self.status_message.clone());
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.reload_all_clean_editors(window, cx);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn stash_git_pop(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match git_stash_pop(&self.workspace_root, index) {
+            Ok(msg) => {
+                self.status_message = if msg.is_empty() {
+                    format!("Popped stash@{{{index}}}")
+                } else {
+                    msg.clone()
+                };
+                self.push_log_entry(LogLevel::Info, "Git", self.status_message.clone());
+                self.git_snapshot = git_status_snapshot(&self.workspace_root);
+                self.reload_all_clean_editors(window, cx);
+                self.sync_status_bar_counts(cx);
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Git", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_git_remote_op(&mut self, op: GitRemoteOp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_remote_running {
+            return;
+        }
+        let op_label = match op {
+            GitRemoteOp::Push => "Push",
+            GitRemoteOp::Pull => "Pull",
+            GitRemoteOp::Fetch => "Fetch",
+        };
+        self.git_remote_running = true;
+        self.status_message = format!("Git {op_label}...");
+        match git_remote_op_channel(self.workspace_root.clone(), op) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update_in(cx, |shell, window, cx| {
+                        shell.git_remote_running = false;
+                        match received {
+                            Ok(Ok(out)) => {
+                                let msg = if out.is_empty() {
+                                    format!("Git {op_label} completed")
+                                } else {
+                                    out.lines().next().unwrap_or("Done").to_string()
+                                };
+                                shell.status_message = msg.clone();
+                                shell.push_log_entry(LogLevel::Info, "Git", msg);
+                                shell.reload_all_clean_editors(window, cx);
+                                shell.refresh_git_status(window, cx);
+                            }
+                            Ok(Err(err)) => {
+                                shell.status_message = err.clone();
+                                shell.push_log_entry(LogLevel::Error, "Git", err);
+                            }
+                            Err(_) => {
+                                shell.status_message = format!("Git {op_label} cancelled");
+                            }
+                        }
+                        shell.sync_status_bar_counts(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.git_remote_running = false;
+                let msg = format!("Git {op_label} failed: {err}");
+                self.status_message = msg.clone();
+                self.push_log_entry(LogLevel::Error, "Git", msg);
                 self.sync_status_bar_counts(cx);
             }
         }
@@ -1830,8 +2673,10 @@ impl OkureShell {
             FileTabRoute::Editor => match fs::read_to_string(&path) {
                 Ok(content) => {
                     let lsp = self.lsp_manager.clone();
+                    let auto_save = self.auto_save;
                     let view = cx.new(|cx| {
                         let mut ed = EditorView::new(Some(path.clone()), content, window, cx);
+                        ed.set_auto_save(auto_save);
                         ed.attach_lsp(lsp, window, cx);
                         ed
                     });
@@ -1866,6 +2711,9 @@ impl OkureShell {
                                 EditorViewEvent::RunFileRequested(p) => {
                                     this.run_script_file(p.clone(), window, cx);
                                 }
+                                EditorViewEvent::DebugFileRequested(p) => {
+                                    this.start_debug_file(p.clone(), window, cx);
+                                }
                                 EditorViewEvent::OpenLocationRequested { path, line, col } => {
                                     this.open_file_at_location(
                                         path.clone(),
@@ -1874,6 +2722,30 @@ impl OkureShell {
                                         window,
                                         cx,
                                     );
+                                }
+                                EditorViewEvent::DiagnosticsUpdated { path, problems } => {
+                                    let errs = problems
+                                        .iter()
+                                        .filter(|p| p.severity == DiagnosticSeverity::ERROR)
+                                        .count();
+                                    let warns = problems
+                                        .iter()
+                                        .filter(|p| p.severity == DiagnosticSeverity::WARNING)
+                                        .count();
+                                    if errs > 0 || warns > 0 {
+                                        this.status_message = format!(
+                                            "{}: {errs} error(s), {warns} warning(s)",
+                                            shorten_path_for_display(path, &this.workspace_root)
+                                        );
+                                    }
+                                    this.sync_status_bar_counts(cx);
+                                }
+                                EditorViewEvent::BreakpointToggled {
+                                    path,
+                                    line,
+                                    enabled,
+                                } => {
+                                    this.sync_breakpoint_change(path.clone(), *line, *enabled);
                                 }
                                 EditorViewEvent::StatusMessage(msg) => {
                                     this.status_message = msg.clone();
@@ -2194,7 +3066,42 @@ impl OkureShell {
         cx.notify();
     }
 
+    fn save_tab_item(tab: &TabItem, cx: &mut Context<Self>) {
+        match &tab.kind {
+            TabKind::Notebook(nb) => nb.update(cx, |v, cx| v.save(cx)),
+            TabKind::Editor(ed) => ed.update(cx, |v, cx| v.save(cx)),
+            TabKind::Canvas(cv) => cv.update(cx, |v, cx| v.save(cx)),
+            _ => {}
+        }
+    }
+
+    fn is_tab_dirty(&self, tab: &TabItem, cx: &gpui_kit::App) -> bool {
+        match &tab.kind {
+            TabKind::Editor(ed) => tab.dirty || ed.read(cx).is_dirty(),
+            _ => tab.dirty,
+        }
+    }
+
     fn close_tab(&mut self, pane: PaneTarget, idx: usize, cx: &mut Context<Self>) {
+        let is_dirty = match pane {
+            PaneTarget::Left => self
+                .left_tabs
+                .get(idx)
+                .is_some_and(|t| self.is_tab_dirty(t, cx)),
+            PaneTarget::Right => self
+                .right_tabs
+                .get(idx)
+                .is_some_and(|t| self.is_tab_dirty(t, cx)),
+        };
+        if is_dirty {
+            self.pending_confirm = Some(PendingUnsavedAction::CloseTab { pane, idx });
+            cx.notify();
+            return;
+        }
+        self.close_tab_force(pane, idx, cx);
+    }
+
+    fn close_tab_force(&mut self, pane: PaneTarget, idx: usize, cx: &mut Context<Self>) {
         match pane {
             PaneTarget::Left => {
                 if idx < self.left_tabs.len() {
@@ -2217,6 +3124,7 @@ impl OkureShell {
                 }
             }
         }
+        self.persist_session();
         cx.notify();
     }
 
@@ -2235,6 +3143,28 @@ impl OkureShell {
     }
 
     fn close_other_tabs(&mut self, pane: PaneTarget, keep_idx: usize, cx: &mut Context<Self>) {
+        let tabs = match pane {
+            PaneTarget::Left => &self.left_tabs,
+            PaneTarget::Right => &self.right_tabs,
+        };
+        let has_dirty_other = tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != keep_idx && self.is_tab_dirty(t, cx));
+        if has_dirty_other {
+            self.pending_confirm = Some(PendingUnsavedAction::CloseOtherTabs { pane, keep_idx });
+            cx.notify();
+            return;
+        }
+        self.close_other_tabs_force(pane, keep_idx, cx);
+    }
+
+    fn close_other_tabs_force(
+        &mut self,
+        pane: PaneTarget,
+        keep_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
         match pane {
             PaneTarget::Left => {
                 if let Some(kept) = self.left_tabs.get(keep_idx).cloned() {
@@ -2251,7 +3181,83 @@ impl OkureShell {
                 }
             }
         }
+        self.persist_session();
         cx.notify();
+    }
+
+    fn request_quit(&mut self, cx: &mut Context<Self>) {
+        let any_dirty = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .any(|t| self.is_tab_dirty(t, cx));
+        if any_dirty {
+            self.pending_confirm = Some(PendingUnsavedAction::Quit);
+            cx.notify();
+            return;
+        }
+        self.persist_session();
+        cx.quit();
+    }
+
+    fn resolve_pending_unsaved(&mut self, save_first: bool, cx: &mut Context<Self>) {
+        let Some(action) = self.pending_confirm.take() else {
+            return;
+        };
+        match action {
+            PendingUnsavedAction::CloseTab { pane, idx } => {
+                if save_first {
+                    let tab = match pane {
+                        PaneTarget::Left => self.left_tabs.get(idx).cloned(),
+                        PaneTarget::Right => self.right_tabs.get(idx).cloned(),
+                    };
+                    if let Some(t) = tab {
+                        Self::save_tab_item(&t, cx);
+                    }
+                }
+                self.close_tab_force(pane, idx, cx);
+            }
+            PendingUnsavedAction::CloseOtherTabs { pane, keep_idx } => {
+                if save_first {
+                    let to_save: Vec<TabItem> = match pane {
+                        PaneTarget::Left => self
+                            .left_tabs
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, t)| *i != keep_idx && t.dirty)
+                            .map(|(_, t)| t.clone())
+                            .collect(),
+                        PaneTarget::Right => self
+                            .right_tabs
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, t)| *i != keep_idx && t.dirty)
+                            .map(|(_, t)| t.clone())
+                            .collect(),
+                    };
+                    for t in to_save {
+                        Self::save_tab_item(&t, cx);
+                    }
+                }
+                self.close_other_tabs_force(pane, keep_idx, cx);
+            }
+            PendingUnsavedAction::Quit => {
+                if save_first {
+                    let to_save: Vec<TabItem> = self
+                        .left_tabs
+                        .iter()
+                        .chain(self.right_tabs.iter())
+                        .filter(|t| t.dirty)
+                        .cloned()
+                        .collect();
+                    for t in to_save {
+                        Self::save_tab_item(&t, cx);
+                    }
+                }
+                self.persist_session();
+                cx.quit();
+            }
+        }
     }
 
     fn move_tab_to_other_pane(
@@ -2280,6 +3286,7 @@ impl OkureShell {
             }
             _ => {}
         }
+        self.persist_session();
     }
 
     fn set_entity_dirty(&mut self, entity_id: gpui_kit::EntityId, dirty: bool) {
@@ -2335,10 +3342,31 @@ impl OkureShell {
         cx.notify();
     }
 
+    fn close_all_modals(&mut self) {
+        self.palette_open = false;
+        self.quick_open_open = false;
+        self.outline_open = false;
+        self.code_actions_open = false;
+        self.rename_open = false;
+    }
+
+    fn active_editor_location(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(Entity<EditorView>, PathBuf, usize, usize)> {
+        let TabKind::Editor(ed) = self.active_tab()?.kind.clone() else {
+            return None;
+        };
+        let path = ed.read(cx).file_path()?.to_path_buf();
+        let (line, col) = ed.read(cx).cursor_line_col(cx);
+        Some((ed, path, line, col))
+    }
+
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette_open = !self.palette_open;
+        let next = !self.palette_open;
+        self.close_all_modals();
+        self.palette_open = next;
         if self.palette_open {
-            self.quick_open_open = false;
             self.palette_selected = 0;
             self.palette_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -2349,14 +3377,367 @@ impl OkureShell {
     }
 
     fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quick_open_open = !self.quick_open_open;
+        let next = !self.quick_open_open;
+        self.close_all_modals();
+        self.quick_open_open = next;
         if self.quick_open_open {
-            self.palette_open = false;
             self.quick_open_selected = 0;
             self.quick_open_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
             let focus = self.quick_open_input.read(cx).focus_handle(cx).clone();
             focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_document_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.outline_open {
+            self.outline_open = false;
+            cx.notify();
+            return;
+        }
+        let Some((_, path, _, _)) = self.active_editor_location(cx) else {
+            self.status_message = "Focus a saved editor tab to view its outline".to_string();
+            cx.notify();
+            return;
+        };
+        self.close_all_modals();
+        self.outline_open = true;
+        self.outline_loading = true;
+        self.outline_error = None;
+        self.outline_selected = 0;
+        self.outline_symbols.clear();
+        self.outline_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let focus = self.outline_input.read(cx).focus_handle(cx).clone();
+        focus.focus(window, cx);
+
+        match self.lsp_manager.document_symbols_channel(path) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update(cx, |shell, cx| {
+                        shell.outline_loading = false;
+                        match received {
+                            Ok(Ok(symbols)) => shell.outline_symbols = symbols,
+                            Ok(Err(err)) => shell.outline_error = Some(err),
+                            Err(_) => {
+                                shell.outline_error = Some("Outline request cancelled.".to_string())
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.outline_loading = false;
+                self.outline_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn filtered_outline_symbols(&self, cx: &gpui_kit::App) -> Vec<DocumentSymbolEntry> {
+        let q = self
+            .outline_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        if q.is_empty() {
+            return self.outline_symbols.clone();
+        }
+        self.outline_symbols
+            .iter()
+            .filter(|s| {
+                s.name.to_ascii_lowercase().contains(&q) || s.kind.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn execute_selected_outline_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.filtered_outline_symbols(cx);
+        let chosen = list
+            .get(self.outline_selected)
+            .or_else(|| list.first())
+            .cloned();
+        self.outline_open = false;
+        if let Some(sym) = chosen
+            && let Some(TabKind::Editor(ed)) = self.active_tab().map(|t| t.kind.clone())
+        {
+            ed.update(cx, |view, cx| {
+                view.jump_to_line_col(sym.line, sym.col, window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_code_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, path, line, col)) = self.active_editor_location(cx) else {
+            self.status_message = "Focus a saved editor tab for code actions".to_string();
+            cx.notify();
+            return;
+        };
+        self.close_all_modals();
+        self.code_actions_open = true;
+        self.code_actions_loading = true;
+        self.code_actions_error = None;
+        self.code_actions_selected = 0;
+        self.code_actions.clear();
+
+        match self.lsp_manager.code_actions_channel(path, line, col) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update(cx, |shell, cx| {
+                        shell.code_actions_loading = false;
+                        match received {
+                            Ok(Ok(actions)) => shell.code_actions = actions,
+                            Ok(Err(err)) => shell.code_actions_error = Some(err),
+                            Err(_) => {
+                                shell.code_actions_error =
+                                    Some("Code actions request cancelled.".to_string())
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.code_actions_loading = false;
+                self.code_actions_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_code_action_at(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.code_actions.get(idx).cloned() else {
+            return;
+        };
+        self.code_actions_open = false;
+        if action.edits.is_empty() {
+            self.status_message = format!("Action '{}' has no workspace edits", action.title);
+            cx.notify();
+            return;
+        }
+        match apply_workspace_edits_on_disk(&action.edits, &self.workspace_root) {
+            Ok(changed) => {
+                self.reload_clean_editors_for_paths(&changed, window, cx);
+                self.status_message =
+                    format!("Applied '{}' ({} file(s))", action.title, changed.len());
+                self.push_log_entry(LogLevel::Info, "LSP", self.status_message.clone());
+                self.refresh_git_status(window, cx);
+            }
+            Err(err) => {
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "LSP", err);
+            }
+        }
+        self.sync_status_bar_counts(cx);
+        cx.notify();
+    }
+
+    fn open_rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, path, line, col)) = self.active_editor_location(cx) else {
+            self.status_message = "Focus a saved editor tab to rename a symbol".to_string();
+            cx.notify();
+            return;
+        };
+        self.close_all_modals();
+        self.rename_open = true;
+        self.rename_running = false;
+        self.rename_error = None;
+        self.rename_target = Some((path, line, col));
+        self.rename_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let focus = self.rename_input.read(cx).focus_handle(cx).clone();
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn confirm_rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self.rename_input.read(cx).value().trim().to_string();
+        if new_name.is_empty() {
+            self.rename_error = Some("Enter a new symbol name.".to_string());
+            cx.notify();
+            return;
+        }
+        let Some((path, line, col)) = self.rename_target.clone() else {
+            self.rename_open = false;
+            cx.notify();
+            return;
+        };
+        self.rename_running = true;
+        self.rename_error = None;
+        match self
+            .lsp_manager
+            .rename_symbol_channel(path, line, col, new_name.clone())
+        {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update_in(cx, |shell, window, cx| {
+                        shell.rename_running = false;
+                        match received {
+                            Ok(Ok(edits)) if edits.is_empty() => {
+                                shell.rename_open = false;
+                                shell.status_message =
+                                    "No rename edits returned by LSP".to_string();
+                            }
+                            Ok(Ok(edits)) => {
+                                match apply_workspace_edits_on_disk(&edits, &shell.workspace_root) {
+                                    Ok(changed) => {
+                                        shell.rename_open = false;
+                                        shell.reload_clean_editors_for_paths(&changed, window, cx);
+                                        shell.status_message = format!(
+                                            "Renamed symbol to '{new_name}' in {} file(s)",
+                                            changed.len()
+                                        );
+                                        shell.push_log_entry(
+                                            LogLevel::Info,
+                                            "LSP",
+                                            shell.status_message.clone(),
+                                        );
+                                        shell.refresh_git_status(window, cx);
+                                    }
+                                    Err(err) => {
+                                        shell.rename_error = Some(err.clone());
+                                        shell.push_log_entry(LogLevel::Error, "LSP", err);
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                shell.rename_error = Some(err.clone());
+                                shell.push_log_entry(LogLevel::Error, "LSP", err);
+                            }
+                            Err(_) => {
+                                shell.rename_error = Some("Rename request cancelled.".to_string());
+                            }
+                        }
+                        shell.sync_status_bar_counts(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.rename_running = false;
+                self.rename_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn find_references_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, path, line, col)) = self.active_editor_location(cx) else {
+            self.status_message = "Focus a saved editor tab to find references".to_string();
+            cx.notify();
+            return;
+        };
+        self.active_sidebar = SidebarSection::Search;
+        self.sidebar_visible = true;
+        self.focus_mode = false;
+        self.search_running = true;
+        self.search_error = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+
+        match self.lsp_manager.references_channel(path, line, col) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update(cx, |shell, cx| {
+                        if shell.search_generation != generation {
+                            return;
+                        }
+                        shell.search_running = false;
+                        match received {
+                            Ok(Ok(locs)) => {
+                                let count = locs.len();
+                                shell.search_results = locs
+                                    .into_iter()
+                                    .map(|loc| {
+                                        let rel = shorten_path_for_display(
+                                            &loc.path,
+                                            &shell.workspace_root,
+                                        );
+                                        SearchMatch {
+                                            path: loc.path,
+                                            relative_path: rel,
+                                            line: loc.line,
+                                            column: loc.col,
+                                            line_text: loc.preview,
+                                        }
+                                    })
+                                    .collect();
+                                shell.status_message = format!("Found {count} reference(s)");
+                            }
+                            Ok(Err(err)) => {
+                                shell.search_error = Some(err.clone());
+                                shell.status_message = err;
+                            }
+                            Err(_) => {
+                                shell.status_message = "References request cancelled".to_string();
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.search_running = false;
+                self.search_error = Some(err.to_string());
+                self.status_message = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    fn format_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((ed, path, _, _)) = self.active_editor_location(cx) else {
+            self.status_message = "Focus a saved editor tab to format".to_string();
+            cx.notify();
+            return;
+        };
+        match self.lsp_manager.format_document_channel(path, 4, true) {
+            Ok(rx) => {
+                cx.spawn_in(window, async move |entity, cx| {
+                    let received = rx.recv().await;
+                    let _ = entity.update_in(cx, |shell, window, cx| {
+                        match received {
+                            Ok(Ok(edits)) if edits.is_empty() => {
+                                shell.status_message = "Document already formatted".to_string();
+                            }
+                            Ok(Ok(edits)) => {
+                                let count = edits.len();
+                                ed.update(cx, |view, cx| {
+                                    view.apply_text_edits(&edits, window, cx);
+                                });
+                                shell.status_message =
+                                    format!("Formatted document ({count} edit(s))");
+                            }
+                            Ok(Err(err)) => {
+                                shell.status_message = err.clone();
+                                shell.push_log_entry(LogLevel::Error, "LSP", err);
+                            }
+                            Err(_) => {
+                                shell.status_message = "Format request cancelled".to_string();
+                            }
+                        }
+                        shell.sync_status_bar_counts(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.status_message = format!("Format failed: {err}");
+            }
         }
         cx.notify();
     }
@@ -2412,14 +3793,52 @@ impl OkureShell {
                 let focus = self.search_input.read(cx).focus_handle(cx).clone();
                 focus.focus(window, cx);
             }
+            PaletteCommandId::SearchReplace => {
+                self.active_sidebar = SidebarSection::Search;
+                self.sidebar_visible = true;
+                self.search_replace_open = true;
+                self.focus_mode = false;
+                let focus = self.search_input.read(cx).focus_handle(cx).clone();
+                focus.focus(window, cx);
+            }
             PaletteCommandId::OpenSourceControl => {
                 self.active_sidebar = SidebarSection::Git;
                 self.sidebar_visible = true;
                 self.focus_mode = false;
                 self.refresh_git_status(window, cx);
             }
+            PaletteCommandId::ToggleOutline => {
+                self.toggle_document_outline(window, cx);
+            }
+            PaletteCommandId::CodeActions => {
+                self.open_code_actions(window, cx);
+            }
+            PaletteCommandId::RenameSymbol => {
+                self.open_rename_symbol(window, cx);
+            }
+            PaletteCommandId::FindReferences => {
+                self.find_references_at_cursor(window, cx);
+            }
+            PaletteCommandId::FormatDocument => {
+                self.format_active_document(window, cx);
+            }
+            PaletteCommandId::FocusProblems => {
+                self.drawer_open = true;
+                self.drawer_tab = BottomDrawerTab::Problems;
+                self.focus_mode = false;
+                self.persist_session();
+            }
+            PaletteCommandId::ToggleBreakpoint => {
+                self.toggle_breakpoint_active_editor(cx);
+            }
+            PaletteCommandId::DebugActiveFile => {
+                self.debug_active_file(window, cx);
+            }
             PaletteCommandId::RunActiveFile => {
                 self.run_active_file(window, cx);
+            }
+            PaletteCommandId::ToggleAutoSave => {
+                self.toggle_auto_save(cx);
             }
             PaletteCommandId::NewNotebook => {
                 let mut doc = NotebookDoc::new_for_language(ScriptLanguage::Python);
@@ -2857,7 +4276,115 @@ impl OkureShell {
         cx.notify();
     }
 
-    // --- Script Runner & Persistent Terminal ---
+    // --- Script Runner, Interactive Multi-Tab Terminal & DAP Debugger ---
+
+    fn spawn_terminal_tab(
+        &mut self,
+        open_drawer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        let cwd = self.workspace_root.clone();
+        let tab = TerminalTabState::new(id, format!("Shell {id}"), cwd);
+        self.terminal_tabs.push(tab);
+        self.active_terminal_tab = self.terminal_tabs.len() - 1;
+        if open_drawer {
+            self.drawer_open = true;
+            self.drawer_tab = BottomDrawerTab::Terminal;
+            self.focus_mode = false;
+        }
+        self.ensure_terminal_session(id, window, cx);
+        cx.notify();
+    }
+
+    fn close_terminal_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.terminal_tabs.len() <= 1 {
+            if let Some(tab) = self.terminal_tabs.get_mut(0) {
+                if let Some(session) = tab.session.take() {
+                    session.close();
+                }
+                tab.clear();
+            }
+            cx.notify();
+            return;
+        }
+        if idx < self.terminal_tabs.len() {
+            let mut removed = self.terminal_tabs.remove(idx);
+            if let Some(session) = removed.session.take() {
+                session.close();
+            }
+            if self.active_terminal_tab >= self.terminal_tabs.len() {
+                self.active_terminal_tab = self.terminal_tabs.len() - 1;
+            }
+        }
+        cx.notify();
+    }
+
+    fn ensure_terminal_session(
+        &mut self,
+        tab_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pos) = self.terminal_tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        if self.terminal_tabs[pos].session.is_some() {
+            return true;
+        }
+        let cwd = self.terminal_tabs[pos].cwd.clone();
+        match InteractiveTerminalSession::spawn(cwd) {
+            Ok((session, rx)) => {
+                let pty_tag = if session.is_pty() { "PTY" } else { "pipe" };
+                self.terminal_tabs[pos].session = Some(session);
+                self.terminal_tabs[pos]
+                    .push_line(format!("[interactive shell started ({pty_tag})]"));
+                cx.spawn_in(window, async move |entity, cx| {
+                    while let Ok(ev) = rx.recv().await {
+                        let updated = entity.update(cx, |shell, cx| {
+                            if let Some(tab) =
+                                shell.terminal_tabs.iter_mut().find(|t| t.id == tab_id)
+                            {
+                                match ev {
+                                    TerminalStreamEvent::Output(chunk) => tab.push_chunk(&chunk),
+                                    TerminalStreamEvent::Exited(code) => {
+                                        tab.session = None;
+                                        tab.push_line(format!("[shell exited with code {code}]"));
+                                    }
+                                    TerminalStreamEvent::Error(err) => {
+                                        tab.session = None;
+                                        tab.push_line(format!("[error: {err}]"));
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                true
+            }
+            Err(err) => {
+                self.terminal_tabs[pos].push_line(format!("[failed to start shell: {err}]"));
+                false
+            }
+        }
+    }
+
+    fn send_terminal_interrupt(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.terminal_tabs.get(self.active_terminal_tab)
+            && let Some(ref session) = tab.session
+        {
+            let _ = session.send_interrupt();
+            self.status_message = "Sent Ctrl+C to terminal".to_string();
+            cx.notify();
+        }
+    }
 
     fn stop_terminal_command(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.terminal_cancel.take() {
@@ -2867,11 +4394,11 @@ impl OkureShell {
         }
     }
 
-    fn append_terminal_line(&mut self, text: String, is_stderr: bool) {
-        self.terminal_lines.push(TerminalLine { text, is_stderr });
-        if self.terminal_lines.len() > 500 {
-            let excess = self.terminal_lines.len() - 500;
-            self.terminal_lines.drain(..excess);
+    fn append_terminal_line_to_tab(&mut self, tab_id: usize, text: String) {
+        if let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.push_line(text);
+        } else if let Some(tab) = self.terminal_tabs.get_mut(self.active_terminal_tab) {
+            tab.push_line(text);
         }
     }
 
@@ -2879,6 +4406,7 @@ impl OkureShell {
         &mut self,
         rx: async_channel::Receiver<ProcessStreamEvent>,
         run_id: u64,
+        tab_id: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2890,18 +4418,21 @@ impl OkureShell {
                     }
                     match event {
                         ProcessStreamEvent::Stdout(line) => {
-                            shell.append_terminal_line(line, false);
+                            shell.append_terminal_line_to_tab(tab_id, line);
                         }
                         ProcessStreamEvent::Stderr(line) => {
-                            shell.append_terminal_line(line, true);
+                            shell.append_terminal_line_to_tab(tab_id, line);
                         }
                         ProcessStreamEvent::Exited(code) => {
                             if code != 0 {
-                                shell.append_terminal_line(format!("[exit status: {code}]"), true);
+                                shell.append_terminal_line_to_tab(
+                                    tab_id,
+                                    format!("[exit status: {code}]"),
+                                );
                             }
                         }
                         ProcessStreamEvent::Failed(err) => {
-                            shell.append_terminal_line(err, true);
+                            shell.append_terminal_line_to_tab(tab_id, err);
                         }
                     }
                     cx.notify();
@@ -2912,8 +4443,12 @@ impl OkureShell {
             }
             let _ = entity.update(cx, |shell, cx| {
                 if shell.terminal_run_id == run_id {
-                    shell.terminal_running = false;
+                    shell.terminal_script_running = false;
+                    shell.terminal_script_tab_id = None;
                     shell.terminal_cancel = None;
+                    if let Some(tab) = shell.terminal_tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.running_label.clear();
+                    }
                     cx.notify();
                 }
             });
@@ -2939,23 +4474,42 @@ impl OkureShell {
         self.drawer_open = true;
         self.drawer_tab = BottomDrawerTab::Terminal;
         self.focus_mode = false;
-        self.append_terminal_line(format!("$ {}", cmd.display), false);
+
+        if self.terminal_tabs.is_empty() {
+            let id = self.next_terminal_id;
+            self.next_terminal_id += 1;
+            self.terminal_tabs.push(TerminalTabState::new(
+                id,
+                format!("Shell {id}"),
+                self.workspace_root.clone(),
+            ));
+            self.active_terminal_tab = 0;
+        }
+        let tab_idx = self.active_terminal_tab.min(self.terminal_tabs.len() - 1);
+        let tab_id = self.terminal_tabs[tab_idx].id;
+        let cwd = self.terminal_tabs[tab_idx].cwd.clone();
+        self.terminal_tabs[tab_idx].running_label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "script".to_string());
+        self.terminal_tabs[tab_idx].push_line(format!("$ {}", cmd.display));
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.terminal_run_id = self.terminal_run_id.wrapping_add(1);
         let run_id = self.terminal_run_id;
-        self.terminal_running = true;
+        self.terminal_script_running = true;
+        self.terminal_script_tab_id = Some(tab_id);
         self.terminal_cancel = Some(Arc::clone(&cancel));
-        let cwd = self.terminal_session.cwd().to_path_buf();
 
         match spawn_streaming_command(cmd.program, cmd.args, cwd, cancel) {
             Ok(rx) => {
-                self.stream_process_events(rx, run_id, window, cx);
+                self.stream_process_events(rx, run_id, tab_id, window, cx);
             }
             Err(err) => {
-                self.terminal_running = false;
+                self.terminal_script_running = false;
+                self.terminal_script_tab_id = None;
                 self.terminal_cancel = None;
-                self.append_terminal_line(format!("Failed to start script: {err}"), true);
+                self.append_terminal_line_to_tab(tab_id, format!("Failed to start script: {err}"));
             }
         }
         cx.notify();
@@ -2983,45 +4537,314 @@ impl OkureShell {
 
     fn run_terminal_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cmd_text = self.terminal_input.read(cx).value().to_string();
-        let trimmed = cmd_text.trim().to_string();
-        if trimmed.is_empty() || self.terminal_running {
-            return;
-        }
         self.terminal_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.terminal_session.push_history(trimmed.clone());
-        self.append_terminal_line(format!("$ {trimmed}"), false);
 
-        if let Some(cd_result) = self.terminal_session.try_handle_cd(&trimmed) {
-            match cd_result {
-                Ok(new_cwd) => {
-                    self.append_terminal_line(shorten_home_path(&new_cwd), false);
-                }
-                Err(err) => {
-                    self.append_terminal_line(err, true);
-                }
-            }
+        if self.terminal_tabs.is_empty() {
+            self.spawn_terminal_tab(true, window, cx);
+        }
+        let tab_idx = self.active_terminal_tab.min(self.terminal_tabs.len() - 1);
+        let tab_id = self.terminal_tabs[tab_idx].id;
+        self.terminal_tabs[tab_idx].push_history(cmd_text.clone());
+
+        if !self.ensure_terminal_session(tab_id, window, cx) {
             cx.notify();
             return;
         }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.terminal_run_id = self.terminal_run_id.wrapping_add(1);
-        let run_id = self.terminal_run_id;
-        self.terminal_running = true;
-        self.terminal_cancel = Some(Arc::clone(&cancel));
-        let cwd = self.terminal_session.cwd().to_path_buf();
-
-        match spawn_shell_command(trimmed, cwd, cancel) {
-            Ok(rx) => {
-                self.stream_process_events(rx, run_id, window, cx);
-            }
-            Err(err) => {
-                self.terminal_running = false;
-                self.terminal_cancel = None;
-                self.append_terminal_line(format!("Failed to spawn: {err}"), true);
+        if let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == tab_id) {
+            let outcome = tab.session.as_ref().map(|session| {
+                let is_pty = session.is_pty();
+                let res = session.send_input(&format!("{cmd_text}\n"));
+                (is_pty, res)
+            });
+            if let Some((is_pty, res)) = outcome {
+                if !is_pty && !cmd_text.trim().is_empty() {
+                    tab.push_line(format!("$ {cmd_text}"));
+                }
+                if let Err(err) = res {
+                    tab.push_line(format!("[stdin error: {err}]"));
+                }
             }
         }
+        cx.notify();
+    }
+
+    // --- DAP Debugger integration ---
+
+    fn toggle_breakpoint_active_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(TabKind::Editor(ed)) = self.active_tab().map(|t| t.kind.clone()) else {
+            self.status_message = "Focus an editor tab to toggle a breakpoint".to_string();
+            cx.notify();
+            return;
+        };
+        let toggled = ed.update(cx, |view, cx| view.toggle_breakpoint_at_cursor(cx));
+        if let Some((path, line, enabled)) = toggled {
+            self.sync_breakpoint_change(path, line, enabled);
+        }
+        cx.notify();
+    }
+
+    fn sync_breakpoint_change(&mut self, path: PathBuf, line: usize, enabled: bool) {
+        self.debug_breakpoints
+            .retain(|bp| !(paths_equal(&bp.path, &path) && bp.line == line));
+        if enabled {
+            self.debug_breakpoints.push(DebugBreakpoint {
+                path: path.clone(),
+                line,
+                enabled: true,
+            });
+            self.debug_breakpoints
+                .sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+        }
+        if let Some(ref client) = self.debug_client {
+            let lines: Vec<usize> = self
+                .debug_breakpoints
+                .iter()
+                .filter(|bp| bp.enabled && paths_equal(&bp.path, &path))
+                .map(|bp| bp.line)
+                .collect();
+            client.set_breakpoints(path, lines);
+        }
+    }
+
+    fn remove_breakpoint_entry(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
+        self.sync_breakpoint_change(path.clone(), line, false);
+        let matching_editors: Vec<Entity<EditorView>> = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .filter_map(|t| match &t.kind {
+                TabKind::Editor(ed)
+                    if ed
+                        .read(cx)
+                        .file_path()
+                        .is_some_and(|p| paths_equal(p, &path)) =>
+                {
+                    Some(ed.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for ed in matching_editors {
+            ed.update(cx, |view, cx| view.remove_breakpoint(line, cx));
+        }
+        cx.notify();
+    }
+
+    fn apply_debug_line_highlight(
+        &self,
+        target: Option<(&Path, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editors: Vec<Entity<EditorView>> = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .filter_map(|t| match &t.kind {
+                TabKind::Editor(ed) => Some(ed.clone()),
+                _ => None,
+            })
+            .collect();
+        for ed in editors {
+            let match_line = match target {
+                Some((tp, line)) => ed
+                    .read(cx)
+                    .file_path()
+                    .is_some_and(|ep| paths_equal(ep, tp))
+                    .then_some(line),
+                None => None,
+            };
+            ed.update(cx, |view, cx| view.set_debug_line(match_line, window, cx));
+        }
+    }
+
+    fn debug_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_path = self.active_tab().and_then(|tab| match &tab.kind {
+            TabKind::Editor(ed) => ed.read(cx).file_path().map(Path::to_path_buf),
+            _ => None,
+        });
+        let Some(path) = target_path else {
+            self.status_message = "Focus a saved .py or .rs editor tab to debug".to_string();
+            cx.notify();
+            return;
+        };
+        self.start_debug_file(path, window, cx);
+    }
+
+    fn start_debug_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.debug_client.take() {
+            prev.stop();
+        }
+        self.debug_stack.clear();
+        self.debug_selected_frame = None;
+        self.debug_variables.clear();
+        self.debug_output.clear();
+        self.debug_active_location = None;
+        self.apply_debug_line_highlight(None, window, cx);
+
+        // Ensure breakpoints from currently open editors are included.
+        let open_bps: Vec<(PathBuf, Vec<usize>)> = self
+            .left_tabs
+            .iter()
+            .chain(self.right_tabs.iter())
+            .filter_map(|t| match &t.kind {
+                TabKind::Editor(ed) => {
+                    let r = ed.read(cx);
+                    Some((r.file_path()?.to_path_buf(), r.breakpoints()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (ep, lines) in open_bps {
+            for line in lines {
+                if !self
+                    .debug_breakpoints
+                    .iter()
+                    .any(|bp| paths_equal(&bp.path, &ep) && bp.line == line)
+                {
+                    self.debug_breakpoints.push(DebugBreakpoint {
+                        path: ep.clone(),
+                        line,
+                        enabled: true,
+                    });
+                }
+            }
+        }
+
+        self.drawer_open = true;
+        self.drawer_tab = BottomDrawerTab::Debug;
+        self.focus_mode = false;
+
+        let preferred_python = self
+            .workspace_python_envs
+            .first()
+            .map(|e| e.python_exe.clone());
+        match DapClient::launch(
+            path.clone(),
+            self.workspace_root.clone(),
+            self.debug_breakpoints.clone(),
+            preferred_python,
+        ) {
+            Ok((client, rx)) => {
+                self.debug_client = Some(client);
+                self.debug_status = DebugSessionStatus::Launching;
+                self.status_message = format!("Launching debugger for {}...", path.display());
+                cx.spawn_in(window, async move |entity, cx| {
+                    while let Ok(event) = rx.recv().await {
+                        let updated = entity.update_in(cx, |shell, window, cx| {
+                            match event {
+                                DapUiEvent::StatusChanged(status) => {
+                                    let clear_line = matches!(
+                                        status,
+                                        DebugSessionStatus::Running
+                                            | DebugSessionStatus::Idle
+                                            | DebugSessionStatus::Terminated
+                                    );
+                                    if matches!(status, DebugSessionStatus::Terminated) {
+                                        shell.debug_client = None;
+                                        shell.debug_stack.clear();
+                                        shell.debug_selected_frame = None;
+                                    }
+                                    if clear_line {
+                                        shell.debug_active_location = None;
+                                        shell.apply_debug_line_highlight(None, window, cx);
+                                    }
+                                    shell.debug_status = status;
+                                }
+                                DapUiEvent::StackUpdated(frames) => {
+                                    if let Some(top) = frames.first() {
+                                        shell.debug_selected_frame = Some(top.id);
+                                        if let Some(ref fpath) = top.path {
+                                            shell.debug_active_location =
+                                                Some((fpath.clone(), top.line));
+                                            shell.open_file_at_location(
+                                                fpath.clone(),
+                                                top.line,
+                                                top.col.max(1),
+                                                window,
+                                                cx,
+                                            );
+                                            shell.apply_debug_line_highlight(
+                                                Some((fpath.as_path(), top.line)),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    shell.debug_stack = frames;
+                                }
+                                DapUiEvent::VariablesUpdated(vars) => {
+                                    shell.debug_variables = vars;
+                                }
+                                DapUiEvent::Output { category, text } => {
+                                    shell.debug_output.push((category, text));
+                                    if shell.debug_output.len() > 500 {
+                                        let excess = shell.debug_output.len() - 500;
+                                        shell.debug_output.drain(0..excess);
+                                    }
+                                }
+                                DapUiEvent::WatchResult { expr, result } => {
+                                    if let Some(existing) =
+                                        shell.debug_watches.iter_mut().find(|(e, _)| e == &expr)
+                                    {
+                                        existing.1 = result;
+                                    } else {
+                                        shell.debug_watches.push((expr, result));
+                                    }
+                                }
+                                DapUiEvent::Error(err) => {
+                                    shell.debug_output.push(("error".to_string(), err.clone()));
+                                    shell.status_message = err.clone();
+                                    shell.push_log_entry(LogLevel::Error, "Debug", err);
+                                    shell.sync_status_bar_counts(cx);
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.debug_status = DebugSessionStatus::Idle;
+                self.debug_output.push(("error".to_string(), err.clone()));
+                self.status_message = err.clone();
+                self.push_log_entry(LogLevel::Error, "Debug", err);
+                self.sync_status_bar_counts(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn evaluate_debug_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expr = self.debug_watch_input.read(cx).value().trim().to_string();
+        if expr.is_empty() {
+            return;
+        }
+        self.debug_watch_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(ref client) = self.debug_client {
+            client.evaluate_watch(expr, self.debug_selected_frame);
+        } else {
+            self.debug_watches
+                .push((expr, "(no active debug session)".to_string()));
+        }
+        cx.notify();
+    }
+
+    fn stop_debug_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(client) = self.debug_client.take() {
+            client.stop();
+        }
+        self.debug_status = DebugSessionStatus::Terminated;
+        self.debug_stack.clear();
+        self.debug_selected_frame = None;
+        self.debug_active_location = None;
+        self.apply_debug_line_highlight(None, window, cx);
         cx.notify();
     }
 
@@ -3162,26 +4985,62 @@ impl Render for OkureShell {
             .on_action(cx.listener(|this, _: &FocusSearchAction, window, cx| {
                 this.run_palette_command(PaletteCommandId::SearchWorkspace, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &FocusSearchReplaceAction, window, cx| {
+                    this.run_palette_command(PaletteCommandId::SearchReplace, window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &FocusGitAction, window, cx| {
                 this.run_palette_command(PaletteCommandId::OpenSourceControl, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusProblemsAction, window, cx| {
+                this.run_palette_command(PaletteCommandId::FocusProblems, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOutlineAction, window, cx| {
+                this.toggle_document_outline(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CodeActionsAction, window, cx| {
+                this.open_code_actions(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameSymbolAction, window, cx| {
+                this.open_rename_symbol(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindReferencesAction, window, cx| {
+                this.find_references_at_cursor(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatDocumentAction, window, cx| {
+                this.format_active_document(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBreakpointAction, _, cx| {
+                this.toggle_breakpoint_active_editor(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DebugActiveFileAction, window, cx| {
+                this.debug_active_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAutoSaveAction, _, cx| {
+                this.toggle_auto_save(cx);
             }))
             .on_action(cx.listener(|this, _: &RunActiveFileAction, window, cx| {
                 this.run_active_file(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleBottomDrawer, _, cx| {
                 this.drawer_open = !this.drawer_open;
+                this.persist_session();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebarAction, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
+                this.persist_session();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleInspectorAction, _, cx| {
                 this.inspector_visible = !this.inspector_visible;
+                this.persist_session();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSplitPaneAction, _, cx| {
                 this.split_visible = !this.split_visible;
+                this.persist_session();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewNotebookAction, window, cx| {
@@ -3225,30 +5084,114 @@ impl Render for OkureShell {
             }))
             .on_action(cx.listener(|this, _: &ClosePaletteAction, _, cx| {
                 let mut changed = false;
-                if this.palette_open {
-                    this.palette_open = false;
+                if this.palette_open
+                    || this.quick_open_open
+                    || this.outline_open
+                    || this.code_actions_open
+                    || this.rename_open
+                {
+                    this.close_all_modals();
                     changed = true;
                 }
-                if this.quick_open_open {
-                    this.quick_open_open = false;
+                if this.pending_confirm.take().is_some() {
                     changed = true;
                 }
-                if this.explorer_prompt.is_some() {
-                    this.explorer_prompt = None;
+                if this.explorer_prompt.take().is_some() {
                     changed = true;
                 }
                 if changed {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|_this, _: &QuitAction, _, cx| {
-                cx.quit();
+            .on_action(cx.listener(|this, _: &QuitAction, _, cx| {
+                this.request_quit(cx);
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.pending_confirm.is_some() && ev.keystroke.key.as_str() == "escape" {
+                    this.pending_confirm = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.explorer_prompt.is_some() && ev.keystroke.key.as_str() == "escape" {
                     this.explorer_prompt = None;
                     cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                if this.outline_open {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            this.outline_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "down" => {
+                            let len = this.filtered_outline_symbols(cx).len();
+                            if len > 0 {
+                                this.outline_selected = (this.outline_selected + 1) % len;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        "up" => {
+                            let len = this.filtered_outline_symbols(cx).len();
+                            if len > 0 {
+                                this.outline_selected = if this.outline_selected == 0 {
+                                    len - 1
+                                } else {
+                                    this.outline_selected - 1
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if this.code_actions_open {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            this.code_actions_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "down" => {
+                            let len = this.code_actions.len();
+                            if len > 0 {
+                                this.code_actions_selected = (this.code_actions_selected + 1) % len;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        "up" => {
+                            let len = this.code_actions.len();
+                            if len > 0 {
+                                this.code_actions_selected = if this.code_actions_selected == 0 {
+                                    len - 1
+                                } else {
+                                    this.code_actions_selected - 1
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        "enter" => {
+                            let idx = this.code_actions_selected;
+                            this.apply_code_action_at(idx, window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if this.rename_open {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.rename_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                     return;
                 }
                 if this.quick_open_open {
@@ -3359,6 +5302,18 @@ impl Render for OkureShell {
             })
             .when(self.quick_open_open, |root| {
                 root.child(self.render_quick_open(&theme, &palette, cx))
+            })
+            .when(self.outline_open, |root| {
+                root.child(self.render_outline_modal(&theme, &palette, cx))
+            })
+            .when(self.code_actions_open, |root| {
+                root.child(self.render_code_actions_modal(&theme, &palette, cx))
+            })
+            .when(self.rename_open, |root| {
+                root.child(self.render_rename_modal(&theme, &palette, cx))
+            })
+            .when(self.pending_confirm.is_some(), |root| {
+                root.child(self.render_unsaved_confirm_modal(&theme, &palette, cx))
             })
     }
 }
@@ -3757,6 +5712,7 @@ impl OkureShell {
                         (Icon::new(LucideIcon::FolderPlus), "New folder")
                     }
                     ExplorerPrompt::Rename(_) => (Icon::new(IconName::FileText), "Rename"),
+                    ExplorerPrompt::Move(_) => (Icon::new(LucideIcon::FolderInput), "Move to"),
                 };
                 col.child(
                     h_flex()
@@ -3900,6 +5856,8 @@ impl OkureShell {
                     let sh_nd = shell_entity.clone();
                     let p_ren = ctx_path.clone();
                     let sh_ren = shell_entity.clone();
+                    let p_mov = ctx_path.clone();
+                    let sh_mov = shell_entity.clone();
                     let p_del = ctx_path.clone();
                     let sh_del = shell_entity.clone();
                     return menu
@@ -3940,6 +5898,14 @@ impl OkureShell {
                                 });
                             }),
                         )
+                        .item(
+                            PopupMenuItem::new("Move to...").on_click(move |_, window, cx| {
+                                let p = p_mov.clone();
+                                sh_mov.update(cx, |this, cx| {
+                                    this.begin_explorer_prompt(ExplorerPrompt::Move(p), window, cx);
+                                });
+                            }),
+                        )
                         .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
                             let p = p_del.clone();
                             sh_del.update(cx, |this, cx| {
@@ -3953,6 +5919,8 @@ impl OkureShell {
                 let sh_right = shell_entity.clone();
                 let p_ren = ctx_path.clone();
                 let sh_ren = shell_entity.clone();
+                let p_mov = ctx_path.clone();
+                let sh_mov = shell_entity.clone();
                 let p_dup = ctx_path.clone();
                 let sh_dup = shell_entity.clone();
                 let p_del = ctx_path.clone();
@@ -3980,6 +5948,14 @@ impl OkureShell {
                             let p = p_ren.clone();
                             sh_ren.update(cx, |this, cx| {
                                 this.begin_explorer_prompt(ExplorerPrompt::Rename(p), window, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Move to...").on_click(move |_, window, cx| {
+                            let p = p_mov.clone();
+                            sh_mov.update(cx, |this, cx| {
+                                this.begin_explorer_prompt(ExplorerPrompt::Move(p), window, cx);
                             });
                         }),
                     )
@@ -4107,50 +6083,212 @@ impl OkureShell {
                     }),
             )
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
                     .px_2()
                     .py_1()
                     .gap_1()
-                    .items_center()
                     .border_b_1()
                     .border_color(theme.sidebar_border)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.search_input).xsmall()),
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("search-replace-toggle")
+                                    .xsmall()
+                                    .compact()
+                                    .ghost()
+                                    .icon(if self.search_replace_open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .tooltip("Toggle Replace")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_replace_open = !this.search_replace_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.search_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("search-run-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .loading(self.search_running)
+                                    .icon(IconName::Search)
+                                    .tooltip("Search Workspace (Enter)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_workspace_search(window, cx);
+                                    })),
+                            ),
                     )
-                    .child({
-                        let btn = Button::new("search-case-toggle")
-                            .xsmall()
-                            .label("Aa")
-                            .tooltip("Toggle Case Sensitive");
-                        let btn = if self.search_case_sensitive {
-                            btn.primary()
-                        } else {
-                            btn.ghost()
-                        };
-                        btn.on_click(cx.listener(|this, _, window, cx| {
-                            this.search_case_sensitive = !this.search_case_sensitive;
-                            if !this.search_input.read(cx).value().trim().is_empty() {
-                                this.run_workspace_search(window, cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }))
-                    })
                     .child(
-                        Button::new("search-run-btn")
-                            .xsmall()
-                            .ghost()
-                            .loading(self.search_running)
-                            .icon(IconName::Search)
-                            .tooltip("Search Workspace (Enter)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.run_workspace_search(window, cx);
-                            })),
-                    ),
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .gap(px(2.))
+                                    .items_center()
+                                    .child({
+                                        let btn = Button::new("search-regex-toggle")
+                                            .xsmall()
+                                            .compact()
+                                            .label(".*")
+                                            .tooltip("Use Regular Expression");
+                                        let btn = if self.search_use_regex {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, window, cx| {
+                                            this.search_use_regex = !this.search_use_regex;
+                                            if !this.search_input.read(cx).value().trim().is_empty()
+                                            {
+                                                this.run_workspace_search(window, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .child({
+                                        let btn = Button::new("search-word-toggle")
+                                            .xsmall()
+                                            .compact()
+                                            .label("Ab")
+                                            .tooltip("Match Whole Word");
+                                        let btn = if self.search_whole_word {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, window, cx| {
+                                            this.search_whole_word = !this.search_whole_word;
+                                            if !this.search_input.read(cx).value().trim().is_empty()
+                                            {
+                                                this.run_workspace_search(window, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    })
+                                    .child({
+                                        let btn = Button::new("search-case-toggle")
+                                            .xsmall()
+                                            .compact()
+                                            .label("Aa")
+                                            .tooltip("Toggle Case Sensitive");
+                                        let btn = if self.search_case_sensitive {
+                                            btn.primary()
+                                        } else {
+                                            btn.ghost()
+                                        };
+                                        btn.on_click(cx.listener(|this, _, window, cx| {
+                                            this.search_case_sensitive =
+                                                !this.search_case_sensitive;
+                                            if !this.search_input.read(cx).value().trim().is_empty()
+                                            {
+                                                this.run_workspace_search(window, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    }),
+                            )
+                            .child({
+                                let btn = Button::new("search-filters-toggle")
+                                    .xsmall()
+                                    .compact()
+                                    .label("Globs")
+                                    .tooltip("Include / Exclude file globs");
+                                let btn = if self.search_filters_open {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_filters_open = !this.search_filters_open;
+                                    cx.notify();
+                                }))
+                            }),
+                    )
+                    .when(self.search_replace_open, |col| {
+                        col.child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.search_replace_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new("search-replace-all-btn")
+                                        .xsmall()
+                                        .primary()
+                                        .icon(LucideIcon::Replace)
+                                        .label("All")
+                                        .loading(self.search_replace_running)
+                                        .tooltip("Replace All in Workspace")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_workspace_replace(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(self.search_filters_open, |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(theme.muted_foreground)
+                                                .child("Include globs"),
+                                        )
+                                        .child(Input::new(&self.search_include_input).xsmall()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(theme.muted_foreground)
+                                                .child("Exclude globs"),
+                                        )
+                                        .child(Input::new(&self.search_exclude_input).xsmall()),
+                                ),
+                        )
+                    })
+                    .when_some(self.search_error.as_ref(), |col, err| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .px_2()
+                                .py(px(3.))
+                                .rounded(px(3.))
+                                .bg(palette.badge_err_bg)
+                                .text_size(px(10.5))
+                                .text_color(palette.badge_err_fg)
+                                .child(err.clone()),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -4325,6 +6463,180 @@ impl OkureShell {
             })
             .when(self.git_snapshot.is_repo, |col| {
                 col.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py(px(4.))
+                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.sidebar_border)
+                        .child(
+                            h_flex()
+                                .gap(px(2.))
+                                .items_center()
+                                .child(
+                                    Button::new("git-branch-toggle")
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .icon(LucideIcon::GitBranch)
+                                        .label(if self.git_snapshot.branch.is_empty() {
+                                            "HEAD".to_string()
+                                        } else {
+                                            self.git_snapshot.branch.clone()
+                                        })
+                                        .tooltip("Switch Branch")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.git_branches_open = !this.git_branches_open;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("git-new-branch-toggle")
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .icon(IconName::Plus)
+                                        .tooltip("Create New Branch")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.git_new_branch_open = !this.git_new_branch_open;
+                                            if this.git_new_branch_open {
+                                                let f = this
+                                                    .git_new_branch_input
+                                                    .read(cx)
+                                                    .focus_handle(cx)
+                                                    .clone();
+                                                f.focus(window, cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(2.))
+                                .items_center()
+                                .child(
+                                    Button::new("git-fetch-btn")
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .icon(IconName::RefreshCw)
+                                        .disabled(self.git_remote_running)
+                                        .tooltip("Git Fetch")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_git_remote_op(GitRemoteOp::Fetch, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("git-pull-btn")
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .icon(LucideIcon::Download)
+                                        .disabled(self.git_remote_running)
+                                        .tooltip("Git Pull")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_git_remote_op(GitRemoteOp::Pull, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("git-push-btn")
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .icon(LucideIcon::Upload)
+                                        .disabled(self.git_remote_running)
+                                        .tooltip("Git Push")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_git_remote_op(GitRemoteOp::Push, window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when(self.git_new_branch_open, |col| {
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .gap_1()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme.sidebar_border)
+                            .bg(theme.sidebar_accent.opacity(0.4))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.git_new_branch_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("git-create-branch-confirm")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Create")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_git_branch(window, cx);
+                                    })),
+                            ),
+                    )
+                })
+                .when(self.git_branches_open, |col| {
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .max_h(px(120.))
+                            .overflow_y_scrollbar()
+                            .border_b_1()
+                            .border_color(theme.sidebar_border)
+                            .bg(palette.surface_card)
+                            .children(self.git_snapshot.branches.iter().enumerate().map(
+                                |(idx, br)| {
+                                    let bname = br.name.clone();
+                                    let is_cur = br.is_current;
+                                    h_flex()
+                                        .id(("git-branch-item", idx))
+                                        .w_full()
+                                        .h(px(22.))
+                                        .px_3()
+                                        .gap_2()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sidebar_accent))
+                                        .when(is_cur, |r| r.bg(theme.list_active))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if !is_cur {
+                                                this.checkout_git_branch(bname.clone(), window, cx);
+                                            }
+                                        }))
+                                        .child(
+                                            Icon::new(if is_cur {
+                                                LucideIcon::Check
+                                            } else {
+                                                LucideIcon::GitBranch
+                                            })
+                                            .size(px(11.))
+                                            .text_color(if is_cur {
+                                                palette.ochre_accent
+                                            } else {
+                                                theme.muted_foreground
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(br.name.clone()),
+                                        )
+                                },
+                            )),
+                    )
+                })
+                .child(
                     h_flex()
                         .w_full()
                         .px_2()
@@ -4590,6 +6902,156 @@ impl OkureShell {
                                                 ),
                                         )
                                 }),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(22.))
+                                .px_3()
+                                .mt_1()
+                                .justify_between()
+                                .items_center()
+                                .bg(theme.sidebar_accent.opacity(0.35))
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(theme.sidebar_border.opacity(0.6))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "STASHES ({})",
+                                            self.git_snapshot.stashes.len()
+                                        )),
+                                )
+                                .child(
+                                    Button::new("git-stash-push")
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .icon(LucideIcon::Archive)
+                                        .label("Stash")
+                                        .tooltip("Stash working tree changes")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.stash_git_push(window, cx);
+                                        })),
+                                ),
+                        )
+                        .children(self.git_snapshot.stashes.iter().map(|st| {
+                            let st_idx = st.index;
+                            h_flex()
+                                .id(("git-stash", st_idx))
+                                .w_full()
+                                .h(px(22.))
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .justify_between()
+                                .hover(|s| s.bg(theme.sidebar_accent))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_size(px(10.))
+                                                .text_color(palette.ochre_accent)
+                                                .child(st.reference.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(st.message.clone()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("git-stash-pop", st_idx))
+                                        .xsmall()
+                                        .compact()
+                                        .ghost()
+                                        .label("Pop")
+                                        .tooltip("Pop this stash")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.stash_git_pop(st_idx, window, cx);
+                                        })),
+                                )
+                        }))
+                        .when(!self.git_snapshot.recent_commits.is_empty(), |list| {
+                            list.child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(22.))
+                                    .px_3()
+                                    .mt_1()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(theme.sidebar_accent.opacity(0.35))
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(theme.sidebar_border.opacity(0.6))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.muted_foreground)
+                                            .child("RECENT COMMITS"),
+                                    ),
+                            )
+                            .children(
+                                self.git_snapshot
+                                    .recent_commits
+                                    .iter()
+                                    .take(10)
+                                    .enumerate()
+                                    .map(|(idx, c)| {
+                                        v_flex()
+                                            .id(("git-commit-row", idx))
+                                            .w_full()
+                                            .px_2()
+                                            .py(px(3.))
+                                            .gap(px(1.))
+                                            .border_b_1()
+                                            .border_color(theme.sidebar_border.opacity(0.4))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_size(px(10.))
+                                                            .text_color(palette.ochre_accent)
+                                                            .child(c.short_hash.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(c.message.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        c.author, c.relative_date
+                                                    )),
+                                            )
+                                    }),
                             )
                         }),
                 )
@@ -6791,9 +9253,21 @@ impl OkureShell {
             .filter(|l| l.level == LogLevel::Warn)
             .count();
 
+        let problems = self.lsp_manager.all_diagnostics();
+        let diag_err_count = problems
+            .iter()
+            .filter(|p| p.severity == DiagnosticSeverity::ERROR)
+            .count();
+        let diag_warn_count = problems
+            .iter()
+            .filter(|p| p.severity == DiagnosticSeverity::WARNING)
+            .count();
+
         let drawer_tabs = [
-            (BottomDrawerTab::Logs, "Logs & Errors"),
+            (BottomDrawerTab::Problems, "Problems"),
             (BottomDrawerTab::Terminal, "Terminal"),
+            (BottomDrawerTab::Debug, "Debug"),
+            (BottomDrawerTab::Logs, "Logs"),
             (BottomDrawerTab::Telemetry, "Telemetry"),
         ];
         v_flex()
@@ -6834,8 +9308,15 @@ impl OkureShell {
                                             .bg(palette.ochre_accent),
                                     )
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.drawer_tab = tab_kind;
+                                    if tab_kind == BottomDrawerTab::Terminal
+                                        && let Some(t) =
+                                            this.terminal_tabs.get(this.active_terminal_tab)
+                                    {
+                                        let tid = t.id;
+                                        this.ensure_terminal_session(tid, window, cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .child(
@@ -6847,6 +9328,33 @@ impl OkureShell {
                                             theme.muted_foreground
                                         })
                                         .child(label),
+                                )
+                                .when(
+                                    tab_kind == BottomDrawerTab::Problems
+                                        && (diag_err_count > 0 || diag_warn_count > 0),
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(if diag_err_count > 0 {
+                                                    palette.badge_err_bg
+                                                } else {
+                                                    palette.badge_warn_bg
+                                                })
+                                                .text_size(px(10.))
+                                                .text_color(if diag_err_count > 0 {
+                                                    palette.badge_err_fg
+                                                } else {
+                                                    palette.badge_warn_fg
+                                                })
+                                                .child(format!(
+                                                    "{}",
+                                                    diag_err_count + diag_warn_count
+                                                )),
+                                        )
+                                    },
                                 )
                                 .when(tab_kind == BottomDrawerTab::Logs && err_count > 0, |el| {
                                     el.child(
@@ -6921,70 +9429,283 @@ impl OkureShell {
             )
             .child(div().flex_1().min_h_0().w_full().map(|body| {
                 match self.drawer_tab {
-                    BottomDrawerTab::Terminal => body.child(
-                        v_flex()
-                            .size_full()
-                            .px_3()
-                            .py_2()
-                            .gap_1()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .w_full()
-                                    .overflow_y_scrollbar()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .gap(px(2.))
-                                    .children(self.terminal_lines.iter().map(|line| {
-                                        let spans = parse_ansi(&line.text);
-                                        div()
-                                            .when(line.is_stderr, |d| d.bg(palette.badge_err_bg))
-                                            .child(render_ansi_spans(
-                                                &spans,
-                                                theme,
-                                                palette.is_dark,
-                                            ))
-                                    })),
-                            )
-                            .child(
-                                h_flex()
-                                    .pt_1()
-                                    .border_t_1()
-                                    .border_color(theme.border)
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .max_w(px(160.))
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(shorten_path_for_display(
-                                                self.terminal_session.cwd(),
-                                                &self.workspace_root,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(palette.ochre_accent)
-                                            .child("$"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .capture_key_down(cx.listener(
-                                                |this, ev: &KeyDownEvent, window, cx| {
-                                                    match ev.keystroke.key.as_str() {
-                                                        "up" => {
-                                                            if let Some(cmd) =
-                                                                this.terminal_session.history_up()
+                    BottomDrawerTab::Terminal => {
+                        let active_tab_idx = self
+                            .active_terminal_tab
+                            .min(self.terminal_tabs.len().saturating_sub(1));
+                        let active_tab_ref = self.terminal_tabs.get(active_tab_idx);
+                        let is_pty = active_tab_ref
+                            .and_then(|t| t.session.as_ref())
+                            .is_some_and(|s| s.is_pty());
+                        let active_cwd = active_tab_ref
+                            .map(|t| t.cwd.as_path())
+                            .unwrap_or(self.workspace_root.as_path());
+                        let active_lines: Vec<String> = active_tab_ref
+                            .map(|t| t.lines.clone())
+                            .unwrap_or_default();
+                        let tab_count = self.terminal_tabs.len();
+
+                        body.child(
+                            v_flex()
+                                .size_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .gap_1()
+                                        .justify_between()
+                                        .items_center()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .bg(palette.surface_card)
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .overflow_hidden()
+                                                .children(self.terminal_tabs.iter().enumerate().map(
+                                                    |(idx, tab)| {
+                                                        let is_sel = idx == active_tab_idx;
+                                                        h_flex()
+                                                            .id(("term-tab-pill", tab.id))
+                                                            .h(px(19.))
+                                                            .px_2()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .rounded(px(3.))
+                                                            .bg(if is_sel {
+                                                                palette.ochre_soft_bg
+                                                            } else {
+                                                                theme.transparent
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(theme.accent.opacity(0.6))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.active_terminal_tab = idx;
+                                                                    if let Some(t) = this
+                                                                        .terminal_tabs
+                                                                        .get(idx)
+                                                                    {
+                                                                        let tid = t.id;
+                                                                        this.ensure_terminal_session(
+                                                                            tid, window, cx,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(LucideIcon::Terminal)
+                                                                    .size(px(10.))
+                                                                    .text_color(if is_sel {
+                                                                        palette.ochre_accent
+                                                                    } else {
+                                                                        theme.muted_foreground
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(if is_sel {
+                                                                        theme.foreground
+                                                                    } else {
+                                                                        theme.muted_foreground
+                                                                    })
+                                                                    .child(tab.title.clone()),
+                                                            )
+                                                            .when(tab_count > 1, |pill| {
+                                                                pill.child(
+                                                                    div()
+                                                                        .id(("term-tab-x", tab.id))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            |_, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                            },
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.close_terminal_tab(
+                                                                                    idx, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            Icon::new(
+                                                                                IconName::Close,
+                                                                            )
+                                                                            .size(px(9.))
+                                                                            .text_color(
+                                                                                theme
+                                                                                    .muted_foreground,
+                                                                            ),
+                                                                        ),
+                                                                )
+                                                            })
+                                                    },
+                                                ))
+                                                .child(
+                                                    Button::new("new-term-tab")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(IconName::Plus)
+                                                        .tooltip("New Interactive Terminal")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.spawn_terminal_tab(
+                                                                    true, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .when(is_pty, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(4.))
+                                                            .py(px(1.))
+                                                            .rounded(px(3.))
+                                                            .bg(palette.badge_ok_fg.opacity(0.18))
+                                                            .text_size(px(9.5))
+                                                            .text_color(palette.badge_ok_fg)
+                                                            .child("PTY"),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("term-ctrl-c")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .label("Ctrl+C")
+                                                        .tooltip("Send interrupt (\\x03) to shell")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.send_terminal_interrupt(cx);
+                                                        })),
+                                                )
+                                                .when(self.terminal_script_running, |row| {
+                                                    row.child(
+                                                        Button::new("term-stop")
+                                                            .xsmall()
+                                                            .compact()
+                                                            .ghost()
+                                                            .icon(IconName::Square)
+                                                            .label("Stop")
+                                                            .tooltip("Stop Running Script")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.stop_terminal_command(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("term-clear")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(IconName::Delete)
+                                                        .tooltip("Clear Active Terminal")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(tab) = this
+                                                                .terminal_tabs
+                                                                .get_mut(this.active_terminal_tab)
                                                             {
-                                                                let val = cmd.to_string();
+                                                                tab.clear();
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .px_3()
+                                        .py_1()
+                                        .overflow_y_scrollbar()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .gap(px(1.))
+                                        .children(active_lines.iter().map(|line| {
+                                            let spans = parse_ansi(line);
+                                            render_ansi_spans(&spans, theme, palette.is_dark)
+                                        })),
+                                )
+                                .child(
+                                    h_flex()
+                                        .px_3()
+                                        .py_1()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .max_w(px(160.))
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(shorten_path_for_display(
+                                                    active_cwd,
+                                                    &self.workspace_root,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(palette.ochre_accent)
+                                                .child("$"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .capture_key_down(cx.listener(
+                                                    |this, ev: &KeyDownEvent, window, cx| {
+                                                        match ev.keystroke.key.as_str() {
+                                                            "up" => {
+                                                                let val = this
+                                                                    .terminal_tabs
+                                                                    .get_mut(
+                                                                        this.active_terminal_tab,
+                                                                    )
+                                                                    .and_then(|t| t.history_up())
+                                                                    .map(str::to_string);
+                                                                if let Some(cmd) = val {
+                                                                    this.terminal_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                cmd, window, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.stop_propagation();
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                            "down" => {
+                                                                let val = this
+                                                                    .terminal_tabs
+                                                                    .get_mut(
+                                                                        this.active_terminal_tab,
+                                                                    )
+                                                                    .and_then(|t| t.history_down())
+                                                                    .unwrap_or("")
+                                                                    .to_string();
                                                                 this.terminal_input.update(
                                                                     cx,
                                                                     |s, cx| {
@@ -6996,65 +9717,603 @@ impl OkureShell {
                                                                 cx.stop_propagation();
                                                                 cx.notify();
                                                             }
+                                                            _ => {}
                                                         }
-                                                        "down" => {
-                                                            let val = this
-                                                                .terminal_session
-                                                                .history_down()
-                                                                .unwrap_or("")
-                                                                .to_string();
-                                                            this.terminal_input.update(
-                                                                cx,
-                                                                |s, cx| {
-                                                                    s.set_value(val, window, cx);
-                                                                },
-                                                            );
-                                                            cx.stop_propagation();
-                                                            cx.notify();
-                                                        }
-                                                        _ => {}
-                                                    }
-                                                },
-                                            ))
-                                            .child(Input::new(&self.terminal_input).xsmall()),
-                                    )
-                                    .when(self.terminal_running, |row| {
-                                        row.child(
-                                            Button::new("term-stop")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Square)
-                                                .tooltip("Stop Running Process")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.stop_terminal_command(cx);
-                                                })),
+                                                    },
+                                                ))
+                                                .child(Input::new(&self.terminal_input).xsmall()),
                                         )
-                                    })
-                                    .when(!self.terminal_running, |row| {
-                                        row.child(
-                                            Button::new("term-run")
+                                        .child(
+                                            Button::new("term-send")
                                                 .xsmall()
                                                 .ghost()
                                                 .icon(IconName::Play)
-                                                .tooltip("Run Command")
+                                                .tooltip("Send Input (Enter)")
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.run_terminal_command(window, cx);
                                                 })),
+                                        ),
+                                ),
+                        )
+                    }
+                    BottomDrawerTab::Problems => body.child(
+                        v_flex()
+                            .size_full()
+                            .p_2()
+                            .gap(px(2.))
+                            .overflow_y_scrollbar()
+                            .when(problems.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No problems detected in workspace."),
+                                )
+                            })
+                            .children(problems.into_iter().enumerate().map(|(idx, prob)| {
+                                let is_err = prob.severity == DiagnosticSeverity::ERROR;
+                                let is_warn = prob.severity == DiagnosticSeverity::WARNING;
+                                let color = if is_err {
+                                    palette.badge_err_fg
+                                } else if is_warn {
+                                    palette.badge_warn_fg
+                                } else {
+                                    theme.muted_foreground
+                                };
+                                let icon = if is_err {
+                                    LucideIcon::CircleAlert
+                                } else {
+                                    LucideIcon::TriangleAlert
+                                };
+                                let loc_label = format!(
+                                    "{}:{}:{}",
+                                    shorten_path_for_display(&prob.path, &self.workspace_root),
+                                    prob.line,
+                                    prob.col
+                                );
+                                let p_path = prob.path.clone();
+                                let p_line = prob.line;
+                                let p_col = prob.col;
+                                h_flex()
+                                    .id(("prob-row", idx))
+                                    .w_full()
+                                    .px_2()
+                                    .py(px(3.))
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent.opacity(0.6)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_file_at_location(
+                                            p_path.clone(),
+                                            p_line,
+                                            p_col,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(Icon::new(icon).size(px(12.)).text_color(color))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(prob.message),
+                                    )
+                                    .when_some(prob.source, |r, src| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(theme.muted_foreground)
+                                                .child(src),
                                         )
                                     })
                                     .child(
-                                        Button::new("term-clear")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Delete)
-                                            .tooltip("Clear Terminal")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.terminal_lines.clear();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(palette.ochre_accent)
+                                            .child(loc_label),
+                                    )
+                            })),
                     ),
+                    BottomDrawerTab::Debug => {
+                        let (status_label, status_bg, status_fg, stopped_tid, is_active) =
+                            match &self.debug_status {
+                                DebugSessionStatus::Idle => (
+                                    "Idle".to_string(),
+                                    palette.badge_info_bg,
+                                    theme.muted_foreground,
+                                    None,
+                                    false,
+                                ),
+                                DebugSessionStatus::Launching => (
+                                    "Launching".to_string(),
+                                    palette.badge_warn_bg,
+                                    palette.badge_warn_fg,
+                                    None,
+                                    true,
+                                ),
+                                DebugSessionStatus::Running => (
+                                    "Running".to_string(),
+                                    palette.badge_ok_fg.opacity(0.18),
+                                    palette.badge_ok_fg,
+                                    None,
+                                    true,
+                                ),
+                                DebugSessionStatus::Stopped { thread_id, reason } => (
+                                    format!("Stopped ({reason})"),
+                                    palette.badge_warn_bg,
+                                    palette.badge_warn_fg,
+                                    Some(*thread_id),
+                                    true,
+                                ),
+                                DebugSessionStatus::Terminated => (
+                                    "Terminated".to_string(),
+                                    palette.badge_info_bg,
+                                    theme.muted_foreground,
+                                    None,
+                                    false,
+                                ),
+                            };
+                        let is_stopped = stopped_tid.is_some();
+
+                        body.child(
+                            v_flex()
+                                .size_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(26.))
+                                        .px_2()
+                                        .gap_1()
+                                        .justify_between()
+                                        .items_center()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .bg(palette.surface_card)
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("dbg-launch")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(LucideIcon::Bug)
+                                                        .label("Debug File")
+                                                        .tooltip("Debug Active File (Ctrl+F5)")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.debug_active_file(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dbg-continue")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(IconName::Play)
+                                                        .disabled(!is_stopped)
+                                                        .tooltip("Continue")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let (Some(cl), Some(tid)) = (
+                                                                    this.debug_client.as_ref(),
+                                                                    stopped_tid,
+                                                                ) {
+                                                                    cl.continue_exec(tid);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dbg-pause")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(LucideIcon::Pause)
+                                                        .disabled(
+                                                            !matches!(
+                                                                self.debug_status,
+                                                                DebugSessionStatus::Running
+                                                            ),
+                                                        )
+                                                        .tooltip("Pause")
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                if let Some(ref cl) =
+                                                                    this.debug_client
+                                                                {
+                                                                    cl.pause(1);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dbg-step-over")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(LucideIcon::StepForward)
+                                                        .disabled(!is_stopped)
+                                                        .tooltip("Step Over")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let (Some(cl), Some(tid)) = (
+                                                                    this.debug_client.as_ref(),
+                                                                    stopped_tid,
+                                                                ) {
+                                                                    cl.step_over(tid);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dbg-step-into")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(LucideIcon::SkipForward)
+                                                        .disabled(!is_stopped)
+                                                        .tooltip("Step Into")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let (Some(cl), Some(tid)) = (
+                                                                    this.debug_client.as_ref(),
+                                                                    stopped_tid,
+                                                                ) {
+                                                                    cl.step_into(tid);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dbg-step-out")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(LucideIcon::Undo2)
+                                                        .disabled(!is_stopped)
+                                                        .tooltip("Step Out")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let (Some(cl), Some(tid)) = (
+                                                                    this.debug_client.as_ref(),
+                                                                    stopped_tid,
+                                                                ) {
+                                                                    cl.step_out(tid);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("dbg-stop")
+                                                        .xsmall()
+                                                        .compact()
+                                                        .ghost()
+                                                        .icon(IconName::Square)
+                                                        .disabled(!is_active)
+                                                        .tooltip("Stop Debug Session")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.stop_debug_session(window, cx);
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(status_bg)
+                                                .text_size(px(10.5))
+                                                .text_color(status_fg)
+                                                .child(status_label),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(
+                                            // Call Stack + Breakpoints column
+                                            v_flex()
+                                                .w(px(230.))
+                                                .h_full()
+                                                .border_r_1()
+                                                .border_color(theme.border)
+                                                .overflow_y_scrollbar()
+                                                .p_2()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("CALL STACK"),
+                                                )
+                                                .when(self.debug_stack.is_empty(), |c| {
+                                                    c.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("(not stopped)"),
+                                                    )
+                                                })
+                                                .children(self.debug_stack.iter().enumerate().map(
+                                                    |(idx, fr)| {
+                                                        let fid = fr.id;
+                                                        let fpath = fr.path.clone();
+                                                        let fline = fr.line;
+                                                        let fcol = fr.col.max(1);
+                                                        let is_sel =
+                                                            self.debug_selected_frame == Some(fid);
+                                                        v_flex()
+                                                            .id(("dbg-frame", idx))
+                                                            .px_1()
+                                                            .py(px(2.))
+                                                            .rounded(px(2.))
+                                                            .when(is_sel, |r| {
+                                                                r.bg(theme.list_active)
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.accent))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.debug_selected_frame =
+                                                                        Some(fid);
+                                                                    if let Some(ref cl) =
+                                                                        this.debug_client
+                                                                    {
+                                                                        cl.select_frame_variables(
+                                                                            fid,
+                                                                        );
+                                                                    }
+                                                                    if let Some(ref p) = fpath {
+                                                                        this.open_file_at_location(
+                                                                            p.clone(),
+                                                                            fline,
+                                                                            fcol,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(theme.foreground)
+                                                                    .truncate()
+                                                                    .child(fr.name.clone()),
+                                                            )
+                                                            .when_some(fr.path.as_ref(), |col, p| {
+                                                                col.child(
+                                                                    div()
+                                                                        .text_size(px(10.))
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(format!(
+                                                                            "{}:{}",
+                                                                            shorten_path_for_display(
+                                                                                p,
+                                                                                &self
+                                                                                    .workspace_root
+                                                                            ),
+                                                                            fline
+                                                                        )),
+                                                                )
+                                                            })
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .pt_2()
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "BREAKPOINTS ({})",
+                                                            self.debug_breakpoints.len()
+                                                        )),
+                                                )
+                                                .children(
+                                                    self.debug_breakpoints.iter().enumerate().map(
+                                                        |(idx, bp)| {
+                                                            let bp_path = bp.path.clone();
+                                                            let bp_path_rm = bp.path.clone();
+                                                            let bp_line = bp.line;
+                                                            h_flex()
+                                                                .id(("dbg-bp", idx))
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .px_1()
+                                                                .rounded(px(2.))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(theme.accent))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.open_file_at_location(
+                                                                            bp_path.clone(),
+                                                                            bp_line,
+                                                                            1,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(
+                                                                            theme
+                                                                                .mono_font_family
+                                                                                .clone(),
+                                                                        )
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(
+                                                                            theme.foreground,
+                                                                        )
+                                                                        .truncate()
+                                                                        .child(format!(
+                                                                            "{}:{}",
+                                                                            shorten_path_for_display(
+                                                                                &bp.path,
+                                                                                &self
+                                                                                    .workspace_root
+                                                                            ),
+                                                                            bp_line
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new(("dbg-bp-rm", idx))
+                                                                        .xsmall()
+                                                                        .compact()
+                                                                        .ghost()
+                                                                        .icon(IconName::Close)
+                                                                        .tooltip(
+                                                                            "Remove Breakpoint",
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.remove_breakpoint_entry(
+                                                                                    bp_path_rm
+                                                                                        .clone(),
+                                                                                    bp_line,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                )
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            // Variables + Watch column
+                                            v_flex()
+                                                .w(px(260.))
+                                                .h_full()
+                                                .border_r_1()
+                                                .border_color(theme.border)
+                                                .p_2()
+                                                .gap_1()
+                                                .overflow_y_scrollbar()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("VARIABLES"),
+                                                )
+                                                .children(self.debug_variables.iter().map(|v| {
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_size(px(10.5))
+                                                        .child(
+                                                            div()
+                                                                .text_color(palette.ochre_accent)
+                                                                .child(format!("{}:", v.name)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_color(theme.foreground)
+                                                                .truncate()
+                                                                .child(v.value.clone()),
+                                                        )
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .pt_2()
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("WATCH"),
+                                                )
+                                                .child(Input::new(&self.debug_watch_input).xsmall())
+                                                .children(self.debug_watches.iter().map(
+                                                    |(expr, res)| {
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .text_size(px(10.5))
+                                                            .child(
+                                                                div()
+                                                                    .text_color(
+                                                                        palette.ochre_accent,
+                                                                    )
+                                                                    .child(format!("{expr} =")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_color(theme.foreground)
+                                                                    .truncate()
+                                                                    .child(res.clone()),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            // Debug output log
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .p_2()
+                                                .gap(px(1.))
+                                                .overflow_y_scrollbar()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("DEBUG OUTPUT"),
+                                                )
+                                                .children(self.debug_output.iter().map(
+                                                    |(cat, text)| {
+                                                        let col = if cat == "stderr"
+                                                            || cat == "error"
+                                                        {
+                                                            palette.badge_err_fg
+                                                        } else {
+                                                            theme.foreground
+                                                        };
+                                                        div()
+                                                            .text_color(col)
+                                                            .child(text.trim_end().to_string())
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                    }
                     BottomDrawerTab::Telemetry => body.child(
                         v_flex()
                             .size_full()
@@ -7418,6 +10677,485 @@ impl OkureShell {
                                             .child(m.relative_path),
                                     )
                             })),
+                    ),
+            )
+    }
+
+    fn render_outline_modal(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let symbols = self.filtered_outline_symbols(cx);
+        div()
+            .id("outline-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(46.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.outline_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("outline-box")
+                    .w(px(500.))
+                    .max_h(px(360.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .p(px(6.))
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                Icon::new(LucideIcon::ListTree)
+                                    .size(px(13.))
+                                    .text_color(palette.ochre_accent),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.outline_input).xsmall()),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .py_1()
+                            .when(self.outline_loading, |list| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Loading document symbols..."),
+                                )
+                            })
+                            .when_some(self.outline_error.as_ref(), |list, err| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(palette.badge_err_fg)
+                                        .child(err.clone()),
+                                )
+                            })
+                            .when(
+                                !self.outline_loading
+                                    && self.outline_error.is_none()
+                                    && symbols.is_empty(),
+                                |list| {
+                                    list.child(
+                                        div()
+                                            .px_3()
+                                            .py_3()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No symbols found"),
+                                    )
+                                },
+                            )
+                            .children(symbols.into_iter().enumerate().map(|(idx, sym)| {
+                                let is_sel = idx == self.outline_selected;
+                                let line = sym.line;
+                                let col = sym.col;
+                                let indent = px((sym.depth as f32) * 12.0);
+                                h_flex()
+                                    .id(("outline-sym", idx))
+                                    .w_full()
+                                    .h(px(24.))
+                                    .pl(px(12.) + indent)
+                                    .pr_3()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(if is_sel {
+                                        palette.ochre_soft_bg
+                                    } else {
+                                        theme.popover
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.outline_open = false;
+                                            if let Some(TabKind::Editor(ed)) =
+                                                this.active_tab().map(|t| t.kind.clone())
+                                            {
+                                                ed.update(cx, |v, cx| {
+                                                    v.jump_to_line_col(line, col, window, cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(palette.ochre_accent)
+                                                    .child(sym.kind),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(sym.name),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(":{line}")),
+                                    )
+                            })),
+                    ),
+            )
+    }
+
+    fn render_code_actions_modal(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("code-actions-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(46.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.code_actions_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("code-actions-box")
+                    .w(px(480.))
+                    .max_h(px(300.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                Icon::new(LucideIcon::Sparkles)
+                                    .size(px(13.))
+                                    .text_color(palette.ochre_accent),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Code Actions / Quick Fix"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .py_1()
+                            .when(self.code_actions_loading, |list| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Fetching code actions..."),
+                                )
+                            })
+                            .when_some(self.code_actions_error.as_ref(), |list, err| {
+                                list.child(
+                                    div()
+                                        .px_3()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(palette.badge_err_fg)
+                                        .child(err.clone()),
+                                )
+                            })
+                            .when(
+                                !self.code_actions_loading
+                                    && self.code_actions_error.is_none()
+                                    && self.code_actions.is_empty(),
+                                |list| {
+                                    list.child(
+                                        div()
+                                            .px_3()
+                                            .py_3()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No code actions available at cursor"),
+                                    )
+                                },
+                            )
+                            .children(self.code_actions.iter().enumerate().map(|(idx, act)| {
+                                let is_sel = idx == self.code_actions_selected;
+                                h_flex()
+                                    .id(("ca-item", idx))
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px_3()
+                                    .justify_between()
+                                    .items_center()
+                                    .bg(if is_sel {
+                                        palette.ochre_soft_bg
+                                    } else {
+                                        theme.popover
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.apply_code_action_at(idx, window, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(act.title.clone()),
+                                    )
+                                    .when_some(act.kind.clone(), |r, kind| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(theme.muted_foreground)
+                                                .child(kind),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+    }
+
+    fn render_rename_modal(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("rename-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .pt(px(90.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.rename_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("rename-box")
+                    .w(px(380.))
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Rename Symbol"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.rename_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("rename-confirm")
+                                    .xsmall()
+                                    .primary()
+                                    .loading(self.rename_running)
+                                    .label("Rename")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_rename_symbol(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(self.rename_error.as_ref(), |col, err| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.badge_err_fg)
+                                .child(err.clone()),
+                        )
+                    }),
+            )
+    }
+
+    fn render_unsaved_confirm_modal(
+        &self,
+        theme: &gpui_kit::component::theme::Theme,
+        palette: &OkurePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let message = match &self.pending_confirm {
+            Some(PendingUnsavedAction::CloseTab { pane, idx }) => {
+                let title = match pane {
+                    PaneTarget::Left => self.left_tabs.get(*idx),
+                    PaneTarget::Right => self.right_tabs.get(*idx),
+                }
+                .map(|t| t.title.to_string())
+                .unwrap_or_else(|| "this tab".to_string());
+                format!("Do you want to save changes to '{title}' before closing?")
+            }
+            Some(PendingUnsavedAction::CloseOtherTabs { .. }) => {
+                "One or more other tabs have unsaved changes. Save them before closing?".to_string()
+            }
+            Some(PendingUnsavedAction::Quit) => {
+                "One or more open tabs have unsaved changes. Save them before quitting?".to_string()
+            }
+            None => String::new(),
+        };
+
+        div()
+            .id("unsaved-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(theme.overlay)
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pending_confirm = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("unsaved-box")
+                    .w(px(400.))
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .size(px(15.))
+                                    .text_color(palette.badge_warn_fg),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Unsaved Changes"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(message),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("unsaved-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_confirm = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("unsaved-discard")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Don't Save")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_pending_unsaved(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("unsaved-save")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Save")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_pending_unsaved(true, cx);
+                                    })),
+                            ),
                     ),
             )
     }
