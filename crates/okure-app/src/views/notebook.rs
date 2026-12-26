@@ -1768,99 +1768,113 @@ impl Render for NotebookView {
                             entity.update(cx, |this, cx| {
                                 if item_ix == 0 {
                                     // Editorial document title & metadata rule
-                                    div()
+                                    h_flex()
                                         .w_full()
-                                        .max_w(px(880.))
-                                        .mx_auto()
-                                        .px_6()
-                                        .pt_5()
-                                        .pb(px(14.))
+                                        .justify_center()
                                         .child(
-                                            v_flex()
+                                            div()
                                                 .w_full()
-                                                .pl(px(48.))
-                                                .pb_3()
-                                                .gap(px(4.))
-                                                .border_b_1()
-                                                .border_color(theme_for_list.border.opacity(0.45))
+                                                .max_w(px(880.))
+                                                .px_6()
+                                                .pt_5()
+                                                .pb(px(14.))
                                                 .child(
-                                                    div()
-                                                        .text_lg()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme_for_list.foreground)
-                                                        .child(doc_title_for_list.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme_for_list.muted_foreground)
-                                                        .child(doc_meta_for_list.clone()),
+                                                    v_flex()
+                                                        .w_full()
+                                                        .pl(px(48.))
+                                                        .pb_3()
+                                                        .gap(px(4.))
+                                                        .border_b_1()
+                                                        .border_color(
+                                                            theme_for_list.border.opacity(0.45),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_lg()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(
+                                                                    theme_for_list.foreground,
+                                                                )
+                                                                .child(doc_title_for_list.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    theme_for_list.muted_foreground,
+                                                                )
+                                                                .child(doc_meta_for_list.clone()),
+                                                        ),
                                                 ),
                                         )
                                         .into_any_element()
                                 } else if item_ix <= this.cells.len() {
                                     let cell_idx = item_ix - 1;
-                                    div()
+                                    h_flex()
                                         .w_full()
-                                        .max_w(px(880.))
-                                        .mx_auto()
-                                        .px_6()
-                                        .pb(px(14.))
-                                        .child(this.render_cell_card(
-                                            cell_idx,
-                                            &theme_for_list,
-                                            &palette_for_list,
-                                            cx,
-                                        ))
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .max_w(px(880.))
+                                                .px_6()
+                                                .pb(px(14.))
+                                                .child(this.render_cell_card(
+                                                    cell_idx,
+                                                    &theme_for_list,
+                                                    &palette_for_list,
+                                                    cx,
+                                                )),
+                                        )
                                         .into_any_element()
                                 } else {
                                     // Quiet bottom cell-insert strip
-                                    div()
+                                    h_flex()
                                         .w_full()
-                                        .max_w(px(880.))
-                                        .mx_auto()
-                                        .px_6()
+                                        .justify_center()
                                         .child(
-                                            h_flex()
-                                                .w_full()
-                                                .flex_none()
-                                                .pl(px(48.))
-                                                .pt_1()
-                                                .pb_8()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    Button::new("nb-bottom-add-code")
-                                                        .small()
-                                                        .ghost()
-                                                        .icon(IconName::Plus)
-                                                        .label("Code")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.add_cell_at_end(
-                                                                    CellKind::Code,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("nb-bottom-add-md")
-                                                        .small()
-                                                        .ghost()
-                                                        .icon(IconName::Plus)
-                                                        .label("Markdown")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.add_cell_at_end(
-                                                                    CellKind::Markdown,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
+                                            div().w_full().max_w(px(880.)).px_6().child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .flex_none()
+                                                    .pl(px(48.))
+                                                    .pt_1()
+                                                    .pb_8()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        Button::new("nb-bottom-add-code")
+                                                            .small()
+                                                            .ghost()
+                                                            .icon(IconName::Plus)
+                                                            .label("Code")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_cell_at_end(
+                                                                        CellKind::Code,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("nb-bottom-add-md")
+                                                            .small()
+                                                            .ghost()
+                                                            .icon(IconName::Plus)
+                                                            .label("Markdown")
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_cell_at_end(
+                                                                        CellKind::Markdown,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
                                         )
                                         .into_any_element()
                                 }

@@ -946,15 +946,16 @@ impl EditorView {
     ) -> gpui_kit::AnyElement {
         let block_count = self.parsed_markdown.blocks.len();
         if block_count == 0 {
-            return div()
+            return h_flex()
                 .size_full()
                 .min_h_0()
+                .justify_center()
+                .items_start()
                 .bg(theme.background)
                 .child(
                     div()
                         .w_full()
                         .max_w(px(if is_split { 720. } else { 780. }))
-                        .mx_auto()
                         .px_6()
                         .py_5()
                         .text_sm()
@@ -990,24 +991,28 @@ impl EditorView {
                     let Some(block) = parsed.blocks.get(ix) else {
                         return div().into_any_element();
                     };
-                    div()
+                    h_flex()
                         .w_full()
-                        .max_w(px(max_col_w))
-                        .mx_auto()
-                        .px_6()
-                        .when(ix == 0, |d| d.pt_5())
-                        .pb(if ix + 1 == block_count {
-                            px(32.)
-                        } else {
-                            px(8.)
-                        })
-                        .child(render_cached_markdown_block(
-                            ("ed-md-preview", preview_id),
-                            ix,
-                            block,
-                            &theme_for_list,
-                            &palette_for_list,
-                        ))
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(max_col_w))
+                                .px_6()
+                                .when(ix == 0, |d| d.pt_5())
+                                .pb(if ix + 1 == block_count {
+                                    px(32.)
+                                } else {
+                                    px(8.)
+                                })
+                                .child(render_cached_markdown_block(
+                                    ("ed-md-preview", preview_id),
+                                    ix,
+                                    block,
+                                    &theme_for_list,
+                                    &palette_for_list,
+                                )),
+                        )
                         .into_any_element()
                 })
                 .size_full(),
