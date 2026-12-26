@@ -480,6 +480,7 @@ impl LspClientHandle {
 struct ManagerState {
     workspace_root: PathBuf,
     servers: HashMap<ServerKey, Arc<LspClientHandle>>,
+    detected_labels: HashMap<ServerKey, String>,
 }
 
 /// Thread-safe manager that lazily spawns and supervises per-language LSP servers.
@@ -496,6 +497,7 @@ impl LspManager {
             state: Mutex::new(ManagerState {
                 workspace_root,
                 servers: HashMap::new(),
+                detected_labels: HashMap::new(),
             }),
             diagnostics_subs: Arc::new(Mutex::new(Vec::new())),
             diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
@@ -510,6 +512,7 @@ impl LspManager {
         }
         state.workspace_root = root;
         state.servers.clear();
+        state.detected_labels.clear();
         drop(state);
         let mut store = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         store.clear();
@@ -521,20 +524,49 @@ impl LspManager {
         collect_sorted_diagnostics(&self.diagnostics)
     }
 
+    /// Counts workspace `(errors, warnings)` in place without cloning or sorting diagnostics.
+    pub fn diagnostics_counts(&self) -> (usize, usize) {
+        let store = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        let mut errors = 0_usize;
+        let mut warnings = 0_usize;
+        for diags in store.values() {
+            for diag in diags {
+                match diag.severity {
+                    lsp_types::DiagnosticSeverity::ERROR => {
+                        errors = errors.saturating_add(1);
+                    }
+                    lsp_types::DiagnosticSeverity::WARNING => {
+                        warnings = warnings.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
     /// Returns the active or detected LSP server name for `lang`, falling back to `"built-in"`.
+    ///
+    /// Caches binary detection per `(lang, workspace_root)` so render passes never touch `$PATH`
+    /// or the filesystem.
     pub fn server_status_label(&self, lang: LspLanguage) -> Option<String> {
-        let workspace_root = {
+        let (key, workspace_root) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let key = (lang, state.workspace_root.clone());
             if let Some(handle) = state.servers.get(&key).filter(|handle| handle.is_alive()) {
                 return Some(handle.spec.display_name.clone());
             }
-            state.workspace_root.clone()
+            if let Some(cached) = state.detected_labels.get(&key) {
+                return Some(cached.clone());
+            }
+            (key, state.workspace_root.clone())
         };
-        if let Some(spec) = detect_lsp_server(lang, &workspace_root) {
-            return Some(spec.display_name);
-        }
-        Some("built-in".to_string())
+        let label = detect_lsp_server(lang, &workspace_root)
+            .map(|spec| spec.display_name)
+            .unwrap_or_else(|| "built-in".to_string());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.detected_labels.insert(key, label.clone());
+        Some(label)
     }
 
     /// Sends `textDocument/didOpen`, lazily starting the matching server if installed.

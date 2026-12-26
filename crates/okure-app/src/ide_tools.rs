@@ -1634,14 +1634,42 @@ mod tests {
         assert_eq!(all[0].message, "second commit");
         assert_eq!(all[1].message, "first commit");
 
+        fn stable_fields(commits: &[GitCommitEntry]) -> Vec<(&str, &str, &str, &str)> {
+            commits
+                .iter()
+                .map(|c| {
+                    (
+                        c.hash.as_str(),
+                        c.short_hash.as_str(),
+                        c.author.as_str(),
+                        c.message.as_str(),
+                    )
+                })
+                .collect()
+        }
+
         let snap = git_status_snapshot(&repo.path);
-        assert_eq!(snap.recent_commits, all);
+        assert_eq!(stable_fields(&snap.recent_commits), stable_fields(&all));
+        assert!(
+            snap.recent_commits
+                .iter()
+                .all(|c| !c.relative_date.is_empty())
+        );
 
         let async_snap = git_status_snapshot_channel(repo.path.clone())
             .unwrap()
             .recv_blocking()
             .unwrap();
-        assert_eq!(async_snap.recent_commits, all);
+        assert_eq!(
+            stable_fields(&async_snap.recent_commits),
+            stable_fields(&all)
+        );
+        assert!(
+            async_snap
+                .recent_commits
+                .iter()
+                .all(|c| !c.relative_date.is_empty())
+        );
     }
 
     #[test]

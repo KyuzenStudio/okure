@@ -27,8 +27,9 @@ use crate::shell::{
     OpenDirectoryAction, OpenFileAction, OpenSettingsAction, OpenWelcomeAction, QuitAction,
     RefreshWorkspaceAction, RenameSymbolAction, RunActiveFileAction, SaveActiveTabAction,
     ToggleBottomDrawer, ToggleBreakpointAction, ToggleCommandPalette, ToggleInspectorAction,
-    ToggleOutlineAction, ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction,
-    ToggleThemeAction, ZoomInAction, ZoomOutAction, ZoomResetAction,
+    ToggleMarkdownPreviewAction, ToggleMarkdownSplitAction, ToggleOutlineAction,
+    ToggleQuickOpenAction, ToggleSidebarAction, ToggleSplitPaneAction, ToggleThemeAction,
+    ZoomInAction, ZoomOutAction, ZoomResetAction,
 };
 
 fn main() {
@@ -57,6 +58,24 @@ fn main() {
                 KeyBinding::new("f2", RenameSymbolAction, Some("OkureShell")),
                 KeyBinding::new("shift-f12", FindReferencesAction, Some("OkureShell")),
                 KeyBinding::new("shift-alt-f", FormatDocumentAction, Some("OkureShell")),
+                KeyBinding::new(
+                    "ctrl-shift-v",
+                    ToggleMarkdownPreviewAction,
+                    Some("OkureShell"),
+                ),
+                KeyBinding::new(
+                    "cmd-shift-v",
+                    ToggleMarkdownPreviewAction,
+                    Some("OkureShell"),
+                ),
+                KeyBinding::new("ctrl-k v", ToggleMarkdownSplitAction, Some("OkureShell")),
+                KeyBinding::new(
+                    "ctrl-k ctrl-v",
+                    ToggleMarkdownSplitAction,
+                    Some("OkureShell"),
+                ),
+                KeyBinding::new("cmd-k v", ToggleMarkdownSplitAction, Some("OkureShell")),
+                KeyBinding::new("cmd-k cmd-v", ToggleMarkdownSplitAction, Some("OkureShell")),
                 KeyBinding::new("ctrl-shift-m", FocusProblemsAction, Some("OkureShell")),
                 KeyBinding::new("cmd-shift-m", FocusProblemsAction, Some("OkureShell")),
                 KeyBinding::new("f9", ToggleBreakpointAction, Some("OkureShell")),

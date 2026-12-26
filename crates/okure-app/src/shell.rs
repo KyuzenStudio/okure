@@ -58,7 +58,8 @@ use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem, MouseButton, OwnedMenu,
     ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, actions, div, prelude::FluentBuilder, px, rems,
+    Subscription, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, rems,
+    uniform_list,
 };
 use lsp_types::DiagnosticSeverity;
 use okure_canvas::{
@@ -91,6 +92,8 @@ actions!(
         RenameSymbolAction,
         FindReferencesAction,
         FormatDocumentAction,
+        ToggleMarkdownPreviewAction,
+        ToggleMarkdownSplitAction,
         ToggleBreakpointAction,
         DebugActiveFileAction,
         RunActiveFileAction,
@@ -157,6 +160,8 @@ fn build_app_menus() -> Vec<OwnedMenu> {
                 MenuItem::action("Rename Symbol...", RenameSymbolAction),
                 MenuItem::action("Find All References", FindReferencesAction),
                 MenuItem::action("Format Document", FormatDocumentAction),
+                MenuItem::action("Toggle Markdown Preview", ToggleMarkdownPreviewAction),
+                MenuItem::action("Toggle Markdown Split Preview", ToggleMarkdownSplitAction),
                 MenuItem::separator(),
                 MenuItem::action("Toggle Left Sidebar", ToggleSidebarAction),
                 MenuItem::action("Toggle Right Inspector", ToggleInspectorAction),
@@ -191,30 +196,44 @@ fn build_app_menus() -> Vec<OwnedMenu> {
     ]
 }
 
+/// Returns indices into `nodes` for entries whose ancestor folders are all expanded.
+pub fn visible_workspace_node_indices(
+    nodes: &[WorkspaceNode],
+    root: &Path,
+    expanded: &BTreeSet<PathBuf>,
+) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, node)| {
+            if !node.path.starts_with(root) {
+                return None;
+            }
+            let mut cur = node.path.parent();
+            while let Some(dir) = cur {
+                if dir == root {
+                    return Some(idx);
+                }
+                if !expanded.contains(dir) {
+                    return None;
+                }
+                cur = dir.parent();
+            }
+            None
+        })
+        .collect()
+}
+
 /// Filters flattened [`WorkspaceNode`] entries so children are only shown when every ancestor folder is expanded.
+#[cfg(test)]
 pub fn visible_workspace_nodes<'a>(
     nodes: &'a [WorkspaceNode],
     root: &Path,
     expanded: &BTreeSet<PathBuf>,
 ) -> Vec<&'a WorkspaceNode> {
-    nodes
-        .iter()
-        .filter(|node| {
-            if !node.path.starts_with(root) {
-                return false;
-            }
-            let mut cur = node.path.parent();
-            while let Some(dir) = cur {
-                if dir == root {
-                    return true;
-                }
-                if !expanded.contains(dir) {
-                    return false;
-                }
-                cur = dir.parent();
-            }
-            false
-        })
+    visible_workspace_node_indices(nodes, root, expanded)
+        .into_iter()
+        .filter_map(|idx| nodes.get(idx))
         .collect()
 }
 
@@ -858,6 +877,8 @@ pub struct OkureShell {
     settings: AppSettings,
     workspace_root: PathBuf,
     workspace_scan: WorkspaceScan,
+    visible_file_indices: Vec<usize>,
+    files_scroll_handle: UniformListScrollHandle,
     recent_workspaces: Vec<okure_core::settings::WorkspaceRecord>,
     expanded_dirs: BTreeSet<PathBuf>,
     explorer_prompt: Option<ExplorerPrompt>,
@@ -887,6 +908,7 @@ pub struct OkureShell {
     search_running: bool,
     search_replace_running: bool,
     search_results: Vec<SearchMatch>,
+    search_scroll_handle: UniformListScrollHandle,
     search_generation: u64,
     active_sidebar: SidebarSection,
     sidebar_visible: bool,
@@ -1196,6 +1218,9 @@ impl OkureShell {
 
         let git_map = BTreeMap::new();
         let workspace_scan = scan_workspace_tree(&workspace_root, &git_map, 4);
+        let expanded_dirs = BTreeSet::new();
+        let visible_file_indices =
+            visible_workspace_node_indices(&workspace_scan.nodes, &workspace_root, &expanded_dirs);
         let ssh_tunnels = settings
             .ssh_profiles
             .iter()
@@ -1259,8 +1284,10 @@ impl OkureShell {
             settings,
             workspace_root,
             workspace_scan,
+            visible_file_indices,
+            files_scroll_handle: UniformListScrollHandle::new(),
             recent_workspaces,
-            expanded_dirs: BTreeSet::new(),
+            expanded_dirs,
             explorer_prompt: None,
             explorer_prompt_input,
             node_search_input,
@@ -1291,6 +1318,7 @@ impl OkureShell {
             search_running: false,
             search_replace_running: false,
             search_results: Vec::new(),
+            search_scroll_handle: UniformListScrollHandle::new(),
             search_generation: 0,
             active_sidebar: SidebarSection::Files,
             sidebar_visible,
@@ -1509,8 +1537,7 @@ impl OkureShell {
                             continue;
                         }
                         let updated = entity.update_in(cx, |shell, window, cx| {
-                            shell.workspace_scan =
-                                scan_workspace_tree(&shell.workspace_root, &shell.git_map, 4);
+                            shell.rescan_workspace_tree();
                             shell.reload_clean_editors_for_paths(&changed_paths, window, cx);
                             shell.refresh_git_status(window, cx);
                             cx.notify();
@@ -1682,7 +1709,7 @@ impl OkureShell {
         for cv in canvas_tabs {
             cv.update(cx, |v, _| v.set_workspace_root(new_root.clone()));
         }
-        self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+        self.rescan_workspace_tree();
         self.refresh_welcome_tabs(cx);
         self.status_message = format!("Workspace: {}", self.workspace_root.display());
         self.push_log(format!(
@@ -1696,8 +1723,21 @@ impl OkureShell {
         cx.notify();
     }
 
-    fn refresh_workspace_and_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rebuild_visible_file_indices(&mut self) {
+        self.visible_file_indices = visible_workspace_node_indices(
+            &self.workspace_scan.nodes,
+            &self.workspace_root,
+            &self.expanded_dirs,
+        );
+    }
+
+    fn rescan_workspace_tree(&mut self) {
         self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+        self.rebuild_visible_file_indices();
+    }
+
+    fn refresh_workspace_and_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rescan_workspace_tree();
         self.refresh_git_status(window, cx);
         self.discover_kernels(window, cx);
         cx.notify();
@@ -1709,8 +1749,7 @@ impl OkureShell {
                 if let Ok(map) = rx.recv().await {
                     let _ = entity.update(cx, |shell, cx| {
                         shell.git_map = map;
-                        shell.workspace_scan =
-                            scan_workspace_tree(&shell.workspace_root, &shell.git_map, 4);
+                        shell.rescan_workspace_tree();
                         cx.notify();
                     });
                 }
@@ -1799,8 +1838,7 @@ impl OkureShell {
                             self.expanded_dirs.insert(parent);
                         }
                         self.selected_file = Some(created.clone());
-                        self.workspace_scan =
-                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.rescan_workspace_tree();
                         self.status_message = format!("Created file {name}");
                         self.push_log_entry(
                             LogLevel::Info,
@@ -1826,8 +1864,7 @@ impl OkureShell {
                             self.expanded_dirs.insert(parent);
                         }
                         self.expanded_dirs.insert(created.clone());
-                        self.workspace_scan =
-                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.rescan_workspace_tree();
                         self.status_message = format!("Created folder {name}");
                         self.push_log_entry(
                             LogLevel::Info,
@@ -1865,8 +1902,7 @@ impl OkureShell {
                                 tab.title = new_title.clone().into();
                             }
                         }
-                        self.workspace_scan =
-                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.rescan_workspace_tree();
                         self.status_message = format!("Renamed to {name}");
                         self.push_log_entry(
                             LogLevel::Info,
@@ -1923,8 +1959,7 @@ impl OkureShell {
                                 }
                             }
                         }
-                        self.workspace_scan =
-                            scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                        self.rescan_workspace_tree();
                         self.status_message = format!(
                             "Moved to {}",
                             shorten_path_for_display(&new_path, &self.workspace_root)
@@ -1965,7 +2000,7 @@ impl OkureShell {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                self.rescan_workspace_tree();
                 self.status_message = format!("Deleted {label}");
                 self.push_log_entry(
                     LogLevel::Info,
@@ -1997,7 +2032,7 @@ impl OkureShell {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| dup_path.display().to_string());
                 self.selected_file = Some(dup_path.clone());
-                self.workspace_scan = scan_workspace_tree(&self.workspace_root, &self.git_map, 4);
+                self.rescan_workspace_tree();
                 self.status_message = format!("Duplicated as {label}");
                 self.push_log_entry(
                     LogLevel::Info,
@@ -2124,8 +2159,7 @@ impl OkureShell {
                                 );
                                 shell.status_message = msg.clone();
                                 shell.push_log_entry(LogLevel::Info, "Search", msg);
-                                shell.workspace_scan =
-                                    scan_workspace_tree(&shell.workspace_root, &shell.git_map, 4);
+                                shell.rescan_workspace_tree();
                                 shell.reload_all_clean_editors(window, cx);
                                 shell.refresh_git_status(window, cx);
                                 shell.run_workspace_search(window, cx);
@@ -2958,8 +2992,7 @@ impl OkureShell {
                             tab.dirty = false;
                         }
                     }
-                    this.workspace_scan =
-                        scan_workspace_tree(&this.workspace_root, &this.git_map, 4);
+                    this.rescan_workspace_tree();
                     this.status_message = format!("Saved {}", p.display());
                     this.refresh_git_status(window, cx);
                     this.persist_session();
@@ -3225,8 +3258,7 @@ impl OkureShell {
                     }
                     NodeStatus::Done => {
                         if matches!(ev.kind.as_str(), "SaveDit" | "SaveAdapterNode") {
-                            this.workspace_scan =
-                                scan_workspace_tree(&this.workspace_root, &this.git_map, 4);
+                            this.rescan_workspace_tree();
                             if let Some(NodePreview::ModelSummary { details, .. }) = &ev.preview
                                 && let Some(saved_path) = details.get("path")
                             {
@@ -4019,6 +4051,33 @@ impl OkureShell {
         cx.notify();
     }
 
+    fn toggle_active_markdown_mode(&mut self, split: bool, cx: &mut Context<Self>) {
+        let Some(TabKind::Editor(ed)) = self.active_tab().map(|t| t.kind.clone()) else {
+            self.status_message = "Open a Markdown (.md) file to toggle preview".to_string();
+            cx.notify();
+            return;
+        };
+        if !ed.read(cx).is_markdown() {
+            self.status_message = "Open a Markdown (.md) file to toggle preview".to_string();
+            cx.notify();
+            return;
+        }
+        let next = ed.update(cx, |view, cx| {
+            if split {
+                view.toggle_markdown_split(cx)
+            } else {
+                view.toggle_markdown_preview(cx)
+            }
+        });
+        let label = match next {
+            crate::views::editor::MarkdownViewMode::Edit => "Edit",
+            crate::views::editor::MarkdownViewMode::Split => "Split",
+            crate::views::editor::MarkdownViewMode::Preview => "Preview",
+        };
+        self.status_message = format!("Markdown: {label}");
+        cx.notify();
+    }
+
     fn format_active_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ed, path, _, _)) = self.active_editor_location(cx) else {
             self.status_message = "Focus a saved editor tab to format".to_string();
@@ -4392,8 +4451,7 @@ impl OkureShell {
                                     dest_dir.display()
                                 );
                                 shell.push_log(shell.status_message.clone());
-                                shell.workspace_scan =
-                                    scan_workspace_tree(&shell.workspace_root, &shell.git_map, 4);
+                                shell.rescan_workspace_tree();
                             }
                             Err(err) => {
                                 shell.status_message = format!("Pull artifacts failed: {err}");
@@ -5367,6 +5425,12 @@ impl Render for OkureShell {
             .on_action(cx.listener(|this, _: &FormatDocumentAction, window, cx| {
                 this.format_active_document(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreviewAction, _, cx| {
+                this.toggle_active_markdown_mode(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownSplitAction, _, cx| {
+                this.toggle_active_markdown_mode(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleBreakpointAction, _, cx| {
                 this.toggle_breakpoint_active_editor(cx);
             }))
@@ -6173,28 +6237,45 @@ impl OkureShell {
                         ),
                 )
             })
-            .child(
+            .child({
+                let visible_count = self.visible_file_indices.len();
+                let theme_for_list = theme.clone();
+                let palette_for_list = *palette;
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .child({
-                        let visible = visible_workspace_nodes(
-                            &self.workspace_scan.nodes,
-                            &self.workspace_root,
-                            &self.expanded_dirs,
-                        );
-                        let mut file_rows: Vec<AnyElement> = Vec::with_capacity(visible.len());
-                        for (idx, node) in visible.into_iter().enumerate() {
-                            file_rows.push(
-                                self.render_file_row(idx, node, theme, palette, cx)
-                                    .into_any_element(),
-                            );
-                        }
-                        v_flex().w_full().py_1().children(file_rows)
-                    }),
-            )
+                    .relative()
+                    .child(
+                        uniform_list(
+                            "ws-files-list",
+                            visible_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .filter_map(|visible_idx| {
+                                        let node_idx =
+                                            *this.visible_file_indices.get(visible_idx)?;
+                                        let node = this.workspace_scan.nodes.get(node_idx)?;
+                                        Some(
+                                            this.render_file_row(
+                                                node_idx,
+                                                node,
+                                                &theme_for_list,
+                                                &palette_for_list,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        )
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .size_full()
+                        .py_1()
+                        .track_scroll(&self.files_scroll_handle),
+                    )
+                    .vertical_scrollbar(&self.files_scroll_handle)
+            })
     }
 
     fn render_file_row(
@@ -6264,6 +6345,7 @@ impl OkureShell {
                         } else {
                             this.expanded_dirs.insert(path.clone());
                         }
+                        this.rebuild_visible_file_indices();
                         cx.notify();
                     } else {
                         this.selected_file = Some(path.clone());
@@ -6712,83 +6794,126 @@ impl OkureShell {
                         )
                     }),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .when(self.search_running, |col| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Searching..."),
+            .child({
+                if self.search_running {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Searching...")
+                        .into_any_element()
+                } else if self.search_results.is_empty() {
+                    let has_query = !self.search_input.read(cx).value().trim().is_empty();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(if has_query {
+                            "No results found."
+                        } else {
+                            "Enter a query and press Enter."
+                        })
+                        .into_any_element()
+                } else {
+                    let theme_for_search = theme.clone();
+                    let palette_for_search = *palette;
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .child(
+                            uniform_list(
+                                "ws-search-list",
+                                count,
+                                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                    range
+                                        .filter_map(|idx| {
+                                            let m = this.search_results.get(idx)?;
+                                            let target_path = m.path.clone();
+                                            let line = m.line;
+                                            let col = m.column;
+                                            let snippet = m.line_text.trim().to_string();
+                                            let loc = format!("{}:{}", m.relative_path, m.line);
+                                            Some(
+                                                v_flex()
+                                                    .id(("search-hit", idx))
+                                                    .w_full()
+                                                    .h(px(40.))
+                                                    .px_3()
+                                                    .py(px(4.))
+                                                    .gap(px(1.))
+                                                    .justify_center()
+                                                    .border_b_1()
+                                                    .border_color(
+                                                        theme_for_search
+                                                            .sidebar_border
+                                                            .opacity(0.5),
+                                                    )
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme_for_search.sidebar_accent)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_file_at_location(
+                                                                target_path.clone(),
+                                                                line,
+                                                                col,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .text_color(
+                                                                        palette_for_search
+                                                                            .ochre_accent,
+                                                                    )
+                                                                    .truncate()
+                                                                    .child(loc),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(
+                                                                theme_for_search
+                                                                    .mono_font_family
+                                                                    .clone(),
+                                                            )
+                                                            .text_size(px(11.))
+                                                            .text_color(theme_for_search.foreground)
+                                                            .truncate()
+                                                            .child(snippet),
+                                                    )
+                                                    .into_any_element(),
+                                            )
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .size_full()
+                            .track_scroll(&self.search_scroll_handle),
                         )
-                    })
-                    .when(
-                        !self.search_running && self.search_results.is_empty(),
-                        |col| {
-                            let has_query = !self.search_input.read(cx).value().trim().is_empty();
-                            col.child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(if has_query {
-                                        "No results found."
-                                    } else {
-                                        "Enter a query and press Enter."
-                                    }),
-                            )
-                        },
-                    )
-                    .children(self.search_results.iter().enumerate().map(|(idx, m)| {
-                        let target_path = m.path.clone();
-                        let line = m.line;
-                        let col = m.column;
-                        let snippet = m.line_text.trim().to_string();
-                        v_flex()
-                            .id(("search-hit", idx))
-                            .w_full()
-                            .px_3()
-                            .py(px(4.))
-                            .gap(px(1.))
-                            .border_b_1()
-                            .border_color(theme.sidebar_border.opacity(0.5))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.sidebar_accent))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_file_at_location(
-                                    target_path.clone(),
-                                    line,
-                                    col,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                h_flex().gap_1().items_center().min_w_0().child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(palette.ochre_accent)
-                                        .truncate()
-                                        .child(format!("{}:{}", m.relative_path, m.line)),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_size(px(11.))
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(snippet),
-                            )
-                    })),
-            )
+                        .vertical_scrollbar(&self.search_scroll_handle)
+                        .into_any_element()
+                }
+            })
     }
 
     fn render_git_sidebar(
@@ -10030,15 +10155,7 @@ impl OkureShell {
             .filter(|l| l.level == LogLevel::Warn)
             .count();
 
-        let problems = self.lsp_manager.all_diagnostics();
-        let diag_err_count = problems
-            .iter()
-            .filter(|p| p.severity == DiagnosticSeverity::ERROR)
-            .count();
-        let diag_warn_count = problems
-            .iter()
-            .filter(|p| p.severity == DiagnosticSeverity::WARNING)
-            .count();
+        let (diag_err_count, diag_warn_count) = self.lsp_manager.diagnostics_counts();
 
         let drawer_tabs = [
             (BottomDrawerTab::Problems, "Problems"),
@@ -10523,7 +10640,9 @@ impl OkureShell {
                                 }),
                         )
                     }
-                    BottomDrawerTab::Problems => body.child(
+                    BottomDrawerTab::Problems => {
+                        let problems = self.lsp_manager.all_diagnostics();
+                        body.child(
                         v_flex()
                             .size_full()
                             .p_2()
@@ -10608,7 +10727,8 @@ impl OkureShell {
                                             .child(loc_label),
                                     )
                             })),
-                    ),
+                    )
+                    }
                     BottomDrawerTab::Debug => {
                         let (status_label, status_bg, status_fg, stopped_tid, is_active) =
                             match &self.debug_status {
