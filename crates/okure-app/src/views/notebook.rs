@@ -16,11 +16,11 @@ use gpui_kit::component::input::{
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, ObjectFit,
-    ParentElement, Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Subscription, Task, Window, div, img, point, prelude::FluentBuilder, px,
-    rems,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Image,
+    ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    MouseDownEvent, ObjectFit, ParentElement, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, div, img, list,
+    prelude::FluentBuilder, px, rems,
 };
 use lsp_types::DiagnosticSeverity;
 use okure_core::notebook::{Cell, CellKind, CellOutput, NotebookDoc, ScriptLanguage};
@@ -37,16 +37,38 @@ use crate::lsp_client::{
 use crate::runtime::spawn_tokio_channel;
 use crate::state::KernelEntry;
 use crate::theme::{OkurePalette, ansi_color_to_hsla};
-use crate::views::rich_markdown::{render_display_math, render_rich_markdown};
+use crate::views::rich_markdown::{
+    ParsedRichMarkdown, parse_rich_markdown, render_display_math, render_parsed_rich_markdown,
+    render_rich_markdown,
+};
 use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
 };
+
+const NB_LSP_SYNC_DEBOUNCE: Duration = Duration::from_millis(180);
+const MAX_RENDERED_ANSI_LINES: usize = 400;
 
 struct CachedPlotImage {
     fingerprint: u64,
     image: Arc<Image>,
     width: f32,
     height: f32,
+}
+
+struct CachedAnsiLines {
+    fingerprint: (u64, usize),
+    lines: Arc<Vec<Vec<AnsiSpan>>>,
+}
+
+struct CachedMarkdown {
+    fingerprint: (u64, usize),
+    parsed: Arc<ParsedRichMarkdown>,
+}
+
+fn content_fingerprint(text: &str) -> (u64, usize) {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    (hasher.finish(), text.len())
 }
 
 static VIRTUAL_NB_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -76,6 +98,7 @@ struct CellEntry {
     execution_count: Option<u32>,
     outputs: Vec<CellOutput>,
     editor: Entity<EditorState>,
+    last_editor_height: f32,
     markdown_editing: bool,
     running: bool,
     queued: bool,
@@ -113,13 +136,16 @@ pub struct NotebookView {
     status_message: Option<String>,
     copied_cell: Option<(CellKind, String)>,
     pending_chord: Option<(char, Instant)>,
-    scroll_handle: ScrollHandle,
+    cell_list_state: ListState,
     smooth_scroll: SmoothScrollAnimator,
     plot_cache: RefCell<HashMap<(String, usize), CachedPlotImage>>,
+    markdown_cache: RefCell<HashMap<String, CachedMarkdown>>,
+    ansi_cache: RefCell<HashMap<(String, usize), CachedAnsiLines>>,
     lsp_manager: Option<Arc<LspManager>>,
     virtual_doc: Option<Arc<Mutex<NotebookVirtualDoc>>>,
     workspace_root: PathBuf,
     _diag_task: Option<Task<()>>,
+    _lsp_sync_task: Option<Task<()>>,
 }
 
 impl EventEmitter<NotebookViewEvent> for NotebookView {}
@@ -169,6 +195,7 @@ impl NotebookView {
 
         let selected_kernel_idx =
             pick_matching_kernel(&available_kernels, script_language.kernel_language());
+        let cell_list_state = ListState::new(cells.len() + 2, ListAlignment::Top, px(280.));
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -189,13 +216,16 @@ impl NotebookView {
             status_message: None,
             copied_cell: None,
             pending_chord: None,
-            scroll_handle: ScrollHandle::new(),
+            cell_list_state,
             smooth_scroll: SmoothScrollAnimator::new(),
             plot_cache: RefCell::new(HashMap::new()),
+            markdown_cache: RefCell::new(HashMap::new()),
+            ansi_cache: RefCell::new(HashMap::new()),
             lsp_manager: None,
             virtual_doc: None,
             workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             _diag_task: None,
+            _lsp_sync_task: None,
         }
     }
 
@@ -449,17 +479,41 @@ impl NotebookView {
                 .scroll_beyond_last_line(Some(0))
                 .default_value(source)
         });
+        let initial_height = compute_cell_editor_height(editor.read(cx));
         let cell_id = cell.id.clone();
-        let sub = cx.subscribe_in(&editor, window, move |this, _, event, _window, cx| {
+        let cell_id_for_sub = cell_id.clone();
+        let sub = cx.subscribe_in(&editor, window, move |this, state, event, window, cx| {
             if matches!(event, InputEvent::Change) {
+                let mut needs_notify = false;
                 if !this.dirty {
                     this.dirty = true;
                     cx.emit(NotebookViewEvent::DirtyChanged(true));
+                    needs_notify = true;
                 }
-                if is_code {
-                    this.sync_virtual_lsp_doc(cx);
+                let new_height = compute_cell_editor_height(state.read(cx));
+                if let Some((cell_idx, entry)) = this
+                    .cells
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, c)| c.id == cell_id_for_sub)
+                    && (entry.last_editor_height - new_height).abs() > 0.5
+                {
+                    entry.last_editor_height = new_height;
+                    this.cell_list_state
+                        .remeasure_items((cell_idx + 1)..(cell_idx + 2));
+                    needs_notify = true;
                 }
-                cx.notify();
+                if is_code && this.lsp_manager.is_some() {
+                    this._lsp_sync_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                        cx.background_executor().timer(NB_LSP_SYNC_DEBOUNCE).await;
+                        let _ = weak.update(cx, |nb, cx| {
+                            nb.sync_virtual_lsp_doc(cx);
+                        });
+                    }));
+                }
+                if needs_notify {
+                    cx.notify();
+                }
             }
         });
         CellEntry {
@@ -468,6 +522,7 @@ impl NotebookView {
             execution_count: cell.execution_count,
             outputs: cell.outputs,
             editor,
+            last_editor_height: initial_height,
             markdown_editing,
             running: false,
             queued: false,
@@ -602,7 +657,9 @@ impl NotebookView {
         let editor_focus = entry.editor.read(cx).focus_handle(cx);
         let idx = insert_idx.min(self.cells.len());
         self.cells.insert(idx, entry);
+        self.cell_list_state.splice((idx + 1)..(idx + 1), 1);
         self.selected_cell = idx;
+        self.cell_list_state.scroll_to_reveal_item(idx + 1);
         self.dirty = true;
         if kind == CellKind::Code {
             self.sync_virtual_lsp_doc(cx);
@@ -623,6 +680,10 @@ impl NotebookView {
             self.plot_cache
                 .borrow_mut()
                 .retain(|(cid, _), _| cid != &cell_id);
+            self.ansi_cache
+                .borrow_mut()
+                .retain(|(cid, _), _| cid != &cell_id);
+            self.cell_list_state.remeasure_items((idx + 1)..(idx + 2));
             self.dirty = true;
             cx.emit(NotebookViewEvent::DirtyChanged(true));
             cx.notify();
@@ -644,6 +705,8 @@ impl NotebookView {
         }
         if changed {
             self.plot_cache.borrow_mut().clear();
+            self.ansi_cache.borrow_mut().clear();
+            self.cell_list_state.remeasure();
             self.dirty = true;
             cx.emit(NotebookViewEvent::DirtyChanged(true));
             cx.notify();
@@ -657,9 +720,14 @@ impl NotebookView {
         let removed_id = self.cells[idx].id.clone();
         let removed_code = self.cells[idx].kind == CellKind::Code;
         self.cells.remove(idx);
+        self.cell_list_state.splice((idx + 1)..(idx + 2), 0);
         self.plot_cache
             .borrow_mut()
             .retain(|(cid, _), _| cid != &removed_id);
+        self.ansi_cache
+            .borrow_mut()
+            .retain(|(cid, _), _| cid != &removed_id);
+        self.markdown_cache.borrow_mut().remove(&removed_id);
         if self.selected_cell >= self.cells.len() {
             self.selected_cell = self.cells.len() - 1;
         }
@@ -681,7 +749,11 @@ impl NotebookView {
         }
         let target = target as usize;
         self.cells.swap(idx, target);
+        let lo = idx.min(target) + 1;
+        let hi = idx.max(target) + 2;
+        self.cell_list_state.remeasure_items(lo..hi);
         self.selected_cell = target;
+        self.cell_list_state.scroll_to_reveal_item(target + 1);
         self.sync_virtual_lsp_doc(cx);
         self.dirty = true;
         cx.emit(NotebookViewEvent::DirtyChanged(true));
@@ -874,7 +946,10 @@ impl NotebookView {
             self.attach_lsp_to_cell_editor(&entry.editor, entry.id.clone(), cx);
         }
         self.cells.insert(insert_idx, entry);
+        self.cell_list_state
+            .splice((insert_idx + 1)..(insert_idx + 1), 1);
         self.selected_cell = insert_idx;
+        self.cell_list_state.scroll_to_reveal_item(insert_idx + 1);
         if kind == CellKind::Code {
             self.sync_virtual_lsp_doc(cx);
         }
@@ -908,12 +983,16 @@ impl NotebookView {
         } else {
             let entry = Self::build_cell_entry(Cell::code(""), self.script_language, window, cx);
             self.attach_lsp_to_cell_editor(&entry.editor, entry.id.clone(), cx);
+            let old_len = self.cells.len();
             self.cells.push(entry);
+            self.cell_list_state.splice((old_len + 1)..(old_len + 1), 1);
             self.selected_cell = self.cells.len() - 1;
             self.sync_virtual_lsp_doc(cx);
             self.dirty = true;
             cx.emit(NotebookViewEvent::DirtyChanged(true));
         }
+        self.cell_list_state
+            .scroll_to_reveal_item(self.selected_cell + 1);
 
         if let Some(next_cell) = self.cells.get(self.selected_cell) {
             if next_cell.kind == CellKind::Code || next_cell.markdown_editing {
@@ -1116,6 +1195,11 @@ impl NotebookView {
         self.plot_cache
             .borrow_mut()
             .retain(|(cid, _), _| cid != &cell_id);
+        self.ansi_cache
+            .borrow_mut()
+            .retain(|(cid, _), _| cid != &cell_id);
+        self.cell_list_state
+            .remeasure_items((cell_idx + 1)..(cell_idx + 2));
         self.is_executing = true;
         self.active_cell_idx = Some(cell_idx);
         self.active_run_started = Some(Instant::now());
@@ -1471,13 +1555,11 @@ impl Render for NotebookView {
         )
         .into();
 
-        let mut cell_cards: Vec<AnyElement> = Vec::with_capacity(self.cells.len());
-        for idx in 0..self.cells.len() {
-            cell_cards.push(
-                self.render_cell_card(idx, &theme, &palette, cx)
-                    .into_any_element(),
-            );
-        }
+        let entity = cx.entity();
+        let theme_for_list = theme.clone();
+        let palette_for_list = palette;
+        let doc_title_for_list = doc_title.clone();
+        let doc_meta_for_list = doc_meta.clone();
 
         v_flex()
             .id("notebook-view-root")
@@ -1674,113 +1756,122 @@ impl Render for NotebookView {
                     ),
             )
             .child(
-                // Smooth-scrollable cell stack
+                // Virtualized smooth-scrollable cell stack
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .relative()
-                    .overflow_y_hidden()
-                    .child(
-                        div()
-                            .id("nb-scroll-area")
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .track_scroll(&self.scroll_handle)
-                            .overflow_y_scroll()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .flex_none()
-                                    .h_auto()
-                                    .min_h_full()
-                                    .items_center()
-                                    .on_scroll(cx.listener(
-                                        |this, event: &ScrollEvent, window, cx| {
-                                            this.handle_notebook_smooth_scroll(event, window, cx);
-                                        },
-                                    ))
-                                    .child(
-                                        // Centered Research Paper reading column
-                                        v_flex()
-                                            .w_full()
-                                            .max_w(px(880.))
-                                            .mx_auto()
-                                            .px_6()
-                                            .py_5()
-                                            .gap(px(14.))
-                                            .child(
-                                                // Editorial document title & metadata rule
-                                                v_flex()
-                                                    .w_full()
-                                                    .pl(px(48.))
-                                                    .pb_3()
-                                                    .gap(px(4.))
-                                                    .border_b_1()
-                                                    .border_color(theme.border.opacity(0.45))
-                                                    .child(
-                                                        div()
-                                                            .text_lg()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme.foreground)
-                                                            .child(doc_title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(doc_meta),
-                                                    ),
-                                            )
-                                            .children(cell_cards)
-                                            .child(
-                                                // Quiet bottom cell-insert strip
-                                                h_flex()
-                                                    .w_full()
-                                                    .flex_none()
-                                                    .pl(px(48.))
-                                                    .pt_1()
-                                                    .pb_8()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        Button::new("nb-bottom-add-code")
-                                                            .small()
-                                                            .ghost()
-                                                            .icon(IconName::Plus)
-                                                            .label("Code")
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.add_cell_at_end(
-                                                                        CellKind::Code,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("nb-bottom-add-md")
-                                                            .small()
-                                                            .ghost()
-                                                            .icon(IconName::Plus)
-                                                            .label("Markdown")
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.add_cell_at_end(
-                                                                        CellKind::Markdown,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    ),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .vertical_scrollbar(&self.scroll_handle),
+                    .overflow_hidden()
+                    .child(SmoothScrollCapture::new(
+                        list(self.cell_list_state.clone(), move |item_ix, _window, cx| {
+                            entity.update(cx, |this, cx| {
+                                if item_ix == 0 {
+                                    // Editorial document title & metadata rule
+                                    div()
+                                        .w_full()
+                                        .max_w(px(880.))
+                                        .mx_auto()
+                                        .px_6()
+                                        .pt_5()
+                                        .pb(px(14.))
+                                        .child(
+                                            v_flex()
+                                                .w_full()
+                                                .pl(px(48.))
+                                                .pb_3()
+                                                .gap(px(4.))
+                                                .border_b_1()
+                                                .border_color(theme_for_list.border.opacity(0.45))
+                                                .child(
+                                                    div()
+                                                        .text_lg()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme_for_list.foreground)
+                                                        .child(doc_title_for_list.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme_for_list.muted_foreground)
+                                                        .child(doc_meta_for_list.clone()),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else if item_ix <= this.cells.len() {
+                                    let cell_idx = item_ix - 1;
+                                    div()
+                                        .w_full()
+                                        .max_w(px(880.))
+                                        .mx_auto()
+                                        .px_6()
+                                        .pb(px(14.))
+                                        .child(this.render_cell_card(
+                                            cell_idx,
+                                            &theme_for_list,
+                                            &palette_for_list,
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    // Quiet bottom cell-insert strip
+                                    div()
+                                        .w_full()
+                                        .max_w(px(880.))
+                                        .mx_auto()
+                                        .px_6()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .flex_none()
+                                                .pl(px(48.))
+                                                .pt_1()
+                                                .pb_8()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("nb-bottom-add-code")
+                                                        .small()
+                                                        .ghost()
+                                                        .icon(IconName::Plus)
+                                                        .label("Code")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.add_cell_at_end(
+                                                                    CellKind::Code,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("nb-bottom-add-md")
+                                                        .small()
+                                                        .ghost()
+                                                        .icon(IconName::Plus)
+                                                        .label("Markdown")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.add_cell_at_end(
+                                                                    CellKind::Markdown,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                }
+                            })
+                        })
+                        .size_full(),
+                        cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            this.handle_notebook_smooth_scroll(event, window, cx);
+                        }),
+                    ))
+                    .vertical_scrollbar(&self.cell_list_state),
             )
     }
 }
@@ -1828,20 +1919,37 @@ impl NotebookView {
             return;
         }
 
-        let current = self.scroll_handle.offset();
-        let max_offset = self.scroll_handle.max_offset();
-        let next_y = (current.y + px(step_y as f32)).clamp(-max_offset.y, px(0.));
+        let before_y = self.cell_list_state.scroll_px_offset_for_scrollbar().y;
+        self.cell_list_state.scroll_by(px(-step_y as f32));
+        let after_y = self.cell_list_state.scroll_px_offset_for_scrollbar().y;
 
-        if (next_y - current.y).abs() < px(0.01) {
+        if (after_y - before_y).abs() < px(0.01) {
             self.smooth_scroll.clear_y();
         } else {
-            self.scroll_handle.set_offset(point(current.x, next_y));
             cx.notify();
         }
 
         if self.smooth_scroll.has_remaining() {
             self.schedule_notebook_smooth_scroll(window, cx);
         }
+    }
+
+    fn cached_markdown(&self, cell_id: &str, text: &str) -> Arc<ParsedRichMarkdown> {
+        let fp = content_fingerprint(text);
+        if let Some(entry) = self.markdown_cache.borrow().get(cell_id)
+            && entry.fingerprint == fp
+        {
+            return entry.parsed.clone();
+        }
+        let parsed = Arc::new(parse_rich_markdown(text));
+        self.markdown_cache.borrow_mut().insert(
+            cell_id.to_string(),
+            CachedMarkdown {
+                fingerprint: fp,
+                parsed: parsed.clone(),
+            },
+        );
+        parsed
     }
 
     fn render_cell_card(
@@ -2034,7 +2142,8 @@ impl NotebookView {
                             .child("Empty Markdown cell (double-click or press Enter to edit)")
                             .into_any_element()
                     } else {
-                        render_rich_markdown(("nb-md-view", idx), &md_text, theme, palette)
+                        let parsed = self.cached_markdown(&cell.id, &md_text);
+                        render_parsed_rich_markdown(("nb-md-view", idx), &parsed, theme, palette)
                     };
                     row.child(
                         div()
@@ -2328,6 +2437,7 @@ impl NotebookView {
                                     idx,
                                     out_ix,
                                     Some(&self.plot_cache),
+                                    Some(&self.ansi_cache),
                                     theme,
                                     palette,
                                 )
@@ -2598,19 +2708,48 @@ fn render_plot_frame(
         .into_any_element()
 }
 
+fn cached_ansi_lines(
+    ansi_cache: Option<&RefCell<HashMap<(String, usize), CachedAnsiLines>>>,
+    cell_id: &str,
+    out_idx: usize,
+    text: &str,
+) -> Arc<Vec<Vec<AnsiSpan>>> {
+    let fp = content_fingerprint(text);
+    if let Some(cache) = ansi_cache
+        && let Some(entry) = cache.borrow().get(&(cell_id.to_string(), out_idx))
+        && entry.fingerprint == fp
+    {
+        return entry.lines.clone();
+    }
+    let spans = parse_ansi(text);
+    let lines = Arc::new(split_ansi_spans_by_line(&spans));
+    if let Some(cache) = ansi_cache {
+        cache.borrow_mut().insert(
+            (cell_id.to_string(), out_idx),
+            CachedAnsiLines {
+                fingerprint: fp,
+                lines: lines.clone(),
+            },
+        );
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_cell_output(
     output: &CellOutput,
     cell_id: &str,
     cell_idx: usize,
     out_idx: usize,
     plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
+    ansi_cache: Option<&RefCell<HashMap<(String, usize), CachedAnsiLines>>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
     match output {
         CellOutput::Stream { name, text } => {
             let is_err = name == "stderr";
-            let spans = parse_ansi(text);
+            let lines = cached_ansi_lines(ansi_cache, cell_id, out_idx, text);
             div()
                 .w_full()
                 .flex_none()
@@ -2619,11 +2758,13 @@ fn render_cell_output(
                 .when(is_err, |d| d.bg(palette.badge_err_bg).rounded(px(4.)))
                 .font_family(theme.mono_font_family.clone())
                 .text_xs()
-                .child(render_ansi_spans(&spans, theme, palette.is_dark))
+                .child(render_ansi_lines(&lines, theme, palette.is_dark))
                 .into_any_element()
         }
         CellOutput::DisplayData { data, .. } | CellOutput::ExecuteResult { data, .. } => {
-            render_mime_bundle(data, cell_id, cell_idx, out_idx, plot_cache, theme, palette)
+            render_mime_bundle(
+                data, cell_id, cell_idx, out_idx, plot_cache, ansi_cache, theme, palette,
+            )
         }
         CellOutput::Error {
             ename,
@@ -2631,7 +2772,7 @@ fn render_cell_output(
             traceback,
         } => {
             let tb_text = traceback.join("\n");
-            let tb_spans = parse_ansi(&tb_text);
+            let tb_lines = cached_ansi_lines(ansi_cache, cell_id, out_idx, &tb_text);
             v_flex()
                 .w_full()
                 .flex_none()
@@ -2653,7 +2794,7 @@ fn render_cell_output(
                         div()
                             .font_family(theme.mono_font_family.clone())
                             .text_xs()
-                            .child(render_ansi_spans(&tb_spans, theme, palette.is_dark)),
+                            .child(render_ansi_lines(&tb_lines, theme, palette.is_dark)),
                     )
                 })
                 .into_any_element()
@@ -2661,12 +2802,14 @@ fn render_cell_output(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_mime_bundle(
     data: &serde_json::Map<String, Value>,
     cell_id: &str,
     cell_idx: usize,
     out_idx: usize,
     plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
+    ansi_cache: Option<&RefCell<HashMap<(String, usize), CachedAnsiLines>>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
@@ -2740,7 +2883,7 @@ fn render_mime_bundle(
     }
 
     if let Some(plain) = data.get("text/plain").and_then(Value::as_str) {
-        let spans = parse_ansi(plain);
+        let lines = cached_ansi_lines(ansi_cache, cell_id, out_idx, plain);
         return div()
             .w_full()
             .flex_none()
@@ -2749,7 +2892,7 @@ fn render_mime_bundle(
             .bg(palette.surface_elevated)
             .font_family(theme.mono_font_family.clone())
             .text_xs()
-            .child(render_ansi_spans(&spans, theme, palette.is_dark))
+            .child(render_ansi_lines(&lines, theme, palette.is_dark))
             .into_any_element();
     }
 
@@ -2848,24 +2991,23 @@ fn split_ansi_spans_by_line(spans: &[AnsiSpan]) -> Vec<Vec<AnsiSpan>> {
     lines
 }
 
-/// Renders parsed ANSI spans cleanly as line-by-line wrapped styled runs.
-pub fn render_ansi_spans(
-    spans: &[AnsiSpan],
+fn render_ansi_lines(
+    lines: &[Vec<AnsiSpan>],
     theme: &gpui_kit::component::theme::Theme,
     is_dark: bool,
 ) -> gpui_kit::AnyElement {
-    let lines = split_ansi_spans_by_line(spans);
+    let truncated = lines.len().saturating_sub(MAX_RENDERED_ANSI_LINES);
     v_flex()
         .w_full()
         .gap(px(1.))
-        .children(lines.into_iter().map(|line| {
+        .children(lines.iter().take(MAX_RENDERED_ANSI_LINES).map(|line| {
             if line.is_empty() {
                 div().h(px(14.)).child(" ").into_any_element()
             } else {
                 h_flex()
                     .w_full()
                     .flex_wrap()
-                    .children(line.into_iter().map(|span| {
+                    .children(line.iter().map(|span| {
                         let fg = span
                             .style
                             .fg
@@ -2877,11 +3019,19 @@ pub fn render_ansi_spans(
                         if let Some(bg) = span.style.bg {
                             el = el.bg(ansi_color_to_hsla(bg, is_dark));
                         }
-                        el.child(span.text)
+                        el.child(span.text.clone())
                     }))
                     .into_any_element()
             }
         }))
+        .when(truncated > 0, |col| {
+            col.child(
+                div()
+                    .pt_1()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("... ({truncated} more output lines omitted)")),
+            )
+        })
         .into_any_element()
 }
 

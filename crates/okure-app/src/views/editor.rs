@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,10 +18,9 @@ use gpui_kit::component::input::{
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext, Context, EventEmitter, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, ScrollEvent, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, point,
-    prelude::FluentBuilder, px, rems,
+    App, AppContext, Context, EventEmitter, InteractiveElement, IntoElement, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, ParentElement, Render, ScrollEvent, SharedString,
+    Styled, Subscription, Task, Window, div, list, point, prelude::FluentBuilder, px, rems,
 };
 use okure_core::notebook::ScriptLanguage;
 
@@ -29,13 +30,24 @@ use crate::lsp_client::{
     lsp_uri_to_path, okure_completion_highlighter,
 };
 use crate::theme::OkurePalette;
-use crate::views::rich_markdown::render_rich_markdown;
+use crate::views::rich_markdown::{
+    ParsedRichMarkdown, parse_rich_markdown_chunked, render_cached_markdown_block,
+};
 use crate::views::smooth_scroll::{
     SmoothScrollAnimator, SmoothScrollCapture, discrete_wheel_pixel_delta,
 };
 
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+const LSP_DID_CHANGE_DEBOUNCE: Duration = Duration::from_millis(150);
+const PREVIEW_REFRESH_DEBOUNCE: Duration = Duration::from_millis(120);
+const MARKDOWN_CHUNK_LINES: usize = 16;
 static EDITOR_PREVIEW_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+fn text_fingerprint(text: &str) -> (u64, usize) {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    (hasher.finish(), text.len())
+}
 
 /// Display mode for Markdown files inside [`EditorView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,11 +252,13 @@ pub struct EditorView {
     is_markdown: bool,
     markdown_mode: MarkdownViewMode,
     preview_id: usize,
+    parsed_markdown: Arc<ParsedRichMarkdown>,
+    parsed_markdown_fp: (u64, usize),
     editor_state: gpui_kit::Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     debug_line_decorations: RangeDecorationCollection,
     smooth_scroll: SmoothScrollAnimator,
-    preview_scroll_handle: ScrollHandle,
+    preview_list_state: ListState,
     preview_smooth_scroll: SmoothScrollAnimator,
     lsp_manager: Option<Arc<LspManager>>,
     lsp_language: Option<LspLanguage>,
@@ -258,6 +272,8 @@ pub struct EditorView {
     _sub: Subscription,
     _diag_task: Option<Task<()>>,
     _auto_save_task: Option<Task<()>>,
+    _lsp_sync_task: Option<Task<()>>,
+    _preview_refresh_task: Option<Task<()>>,
 }
 
 impl EventEmitter<EditorViewEvent> for EditorView {}
@@ -282,6 +298,17 @@ impl EditorView {
         let is_markdown = is_markdown_path(file_path.as_deref());
         let markdown_mode = default_markdown_mode(is_markdown, &content);
         let preview_id = EDITOR_PREVIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let (parsed_markdown, parsed_markdown_fp) = if is_markdown {
+            let fp = text_fingerprint(&content);
+            (
+                Arc::new(parse_rich_markdown_chunked(&content, MARKDOWN_CHUNK_LINES)),
+                fp,
+            )
+        } else {
+            (Arc::new(ParsedRichMarkdown::default()), (0, 0))
+        };
+        let preview_list_state =
+            ListState::new(parsed_markdown.blocks.len(), ListAlignment::Top, px(240.));
         let script_language = file_path
             .as_deref()
             .and_then(|p| p.extension())
@@ -302,19 +329,39 @@ impl EditorView {
             )
         });
 
-        let sub = cx.subscribe_in(&editor_state, window, |this, state, event, window, cx| {
+        let sub = cx.subscribe_in(&editor_state, window, |this, _state, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                if let (Some(lsp), Some(path)) = (&this.lsp_manager, &this.file_path) {
-                    let text = state.read(cx).value().to_string();
-                    lsp.did_change(path, text);
+                if this.lsp_manager.is_some() && this.file_path.is_some() {
+                    this._lsp_sync_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(LSP_DID_CHANGE_DEBOUNCE)
+                            .await;
+                        let _ = weak.update(cx, |view, cx| {
+                            if let (Some(lsp), Some(path)) = (&view.lsp_manager, &view.file_path) {
+                                let text = view.editor_state.read(cx).value().to_string();
+                                lsp.did_change(path, text);
+                            }
+                        });
+                    }));
                 }
-                let live_preview = this.is_markdown && this.markdown_mode != MarkdownViewMode::Edit;
                 if !this.dirty {
                     this.dirty = true;
                     cx.emit(EditorViewEvent::DirtyChanged(true));
                     cx.notify();
-                } else if live_preview {
-                    cx.notify();
+                }
+                if this.is_markdown && this.markdown_mode != MarkdownViewMode::Edit {
+                    this._preview_refresh_task =
+                        Some(cx.spawn_in(window, async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(PREVIEW_REFRESH_DEBOUNCE)
+                                .await;
+                            let _ = weak.update(cx, |view, cx| {
+                                let text = view.editor_state.read(cx).value();
+                                if view.refresh_parsed_markdown(&text) {
+                                    cx.notify();
+                                }
+                            });
+                        }));
                 }
                 if this.auto_save && this.file_path.is_some() {
                     this._auto_save_task = Some(cx.spawn_in(window, async move |weak, cx| {
@@ -336,11 +383,13 @@ impl EditorView {
             is_markdown,
             markdown_mode,
             preview_id,
+            parsed_markdown,
+            parsed_markdown_fp,
             editor_state,
             gutter_decorations,
             debug_line_decorations,
             smooth_scroll: SmoothScrollAnimator::new(),
-            preview_scroll_handle: ScrollHandle::new(),
+            preview_list_state,
             preview_smooth_scroll: SmoothScrollAnimator::new(),
             lsp_manager: None,
             lsp_language: None,
@@ -354,6 +403,8 @@ impl EditorView {
             _sub: sub,
             _diag_task: None,
             _auto_save_task: None,
+            _lsp_sync_task: None,
+            _preview_refresh_task: None,
         }
     }
 
@@ -379,9 +430,33 @@ impl EditorView {
         }
         if mode == MarkdownViewMode::Edit {
             self.preview_smooth_scroll.cancel();
+        } else {
+            let text = self.editor_state.read(cx).value();
+            self.refresh_parsed_markdown(&text);
         }
         self.markdown_mode = mode;
         cx.notify();
+    }
+
+    fn refresh_parsed_markdown(&mut self, text: &str) -> bool {
+        if !self.is_markdown {
+            return false;
+        }
+        let fp = text_fingerprint(text);
+        if fp == self.parsed_markdown_fp {
+            return false;
+        }
+        let old_len = self.parsed_markdown.blocks.len();
+        let parsed = Arc::new(parse_rich_markdown_chunked(text, MARKDOWN_CHUNK_LINES));
+        let new_len = parsed.blocks.len();
+        self.parsed_markdown = parsed;
+        self.parsed_markdown_fp = fp;
+        if old_len != new_len {
+            self.preview_list_state.reset(new_len);
+        } else {
+            self.preview_list_state.remeasure();
+        }
+        true
     }
 
     /// Toggles between full Preview and Edit mode, returning the new mode.
@@ -706,6 +781,9 @@ impl EditorView {
                 if let Some(lsp) = &self.lsp_manager {
                     lsp.did_change(path, content.clone());
                 }
+                if self.is_markdown {
+                    self.refresh_parsed_markdown(&content);
+                }
                 self.editor_state.update(cx, |state, cx| {
                     state.set_value(content, window, cx);
                 });
@@ -844,15 +922,13 @@ impl EditorView {
             return;
         }
 
-        let current = self.preview_scroll_handle.offset();
-        let max_offset = self.preview_scroll_handle.max_offset();
-        let next_y = (current.y + px(step_y as f32)).clamp(-max_offset.y, px(0.));
+        let before_y = self.preview_list_state.scroll_px_offset_for_scrollbar().y;
+        self.preview_list_state.scroll_by(px(-step_y as f32));
+        let after_y = self.preview_list_state.scroll_px_offset_for_scrollbar().y;
 
-        if (next_y - current.y).abs() < px(0.01) {
+        if (after_y - before_y).abs() < px(0.01) {
             self.preview_smooth_scroll.clear_y();
         } else {
-            self.preview_scroll_handle
-                .set_offset(point(current.x, next_y));
             cx.notify();
         }
 
@@ -868,25 +944,39 @@ impl EditorView {
         is_split: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let md_text = self.editor_state.read(cx).value();
-        let preview_content = if md_text.trim().is_empty() {
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Empty Markdown file — switch to Split or Edit to start writing")
-                .into_any_element()
-        } else {
-            render_rich_markdown(("ed-md-preview", self.preview_id), &md_text, theme, palette)
-        };
+        let block_count = self.parsed_markdown.blocks.len();
+        if block_count == 0 {
+            return div()
+                .size_full()
+                .min_h_0()
+                .bg(theme.background)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(if is_split { 720. } else { 780. }))
+                        .mx_auto()
+                        .px_6()
+                        .py_5()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Empty Markdown file — switch to Split or Edit to start writing"),
+                )
+                .into_any_element();
+        }
 
-        let reading_col = div()
-            .w_full()
-            .max_w(px(if is_split { 720. } else { 780. }))
-            .mx_auto()
-            .px_6()
-            .py_5()
-            .when(!is_split, |col| {
-                col.on_mouse_down(
+        let parsed = self.parsed_markdown.clone();
+        let preview_id = self.preview_id;
+        let theme_for_list = theme.clone();
+        let palette_for_list = *palette;
+        let max_col_w = if is_split { 720. } else { 780. };
+
+        div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .bg(theme.background)
+            .when(!is_split, |container| {
+                container.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                         if ev.click_count >= 2 {
@@ -895,25 +985,37 @@ impl EditorView {
                     }),
                 )
             })
-            .child(preview_content);
-
-        div()
-            .relative()
-            .size_full()
-            .min_h_0()
-            .bg(theme.background)
             .child(SmoothScrollCapture::new(
-                div()
-                    .id(("ed-md-scroll", self.preview_id))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.preview_scroll_handle)
-                    .child(reading_col),
+                list(self.preview_list_state.clone(), move |ix, _window, _cx| {
+                    let Some(block) = parsed.blocks.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    div()
+                        .w_full()
+                        .max_w(px(max_col_w))
+                        .mx_auto()
+                        .px_6()
+                        .when(ix == 0, |d| d.pt_5())
+                        .pb(if ix + 1 == block_count {
+                            px(32.)
+                        } else {
+                            px(8.)
+                        })
+                        .child(render_cached_markdown_block(
+                            ("ed-md-preview", preview_id),
+                            ix,
+                            block,
+                            &theme_for_list,
+                            &palette_for_list,
+                        ))
+                        .into_any_element()
+                })
+                .size_full(),
                 cx.listener(|this, event: &ScrollEvent, window, cx| {
                     this.handle_preview_smooth_scroll(event, window, cx);
                 }),
             ))
-            .vertical_scrollbar(&self.preview_scroll_handle)
+            .vertical_scrollbar(&self.preview_list_state)
             .into_any_element()
     }
 }

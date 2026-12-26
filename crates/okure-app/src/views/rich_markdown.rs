@@ -2,8 +2,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, StyleRefinement, Styled, div,
-    prelude::FluentBuilder, px,
+    AnyElement, FontWeight, Hsla, IntoElement, ParentElement, SharedString, StyleRefinement,
+    Styled, div, prelude::FluentBuilder, px,
 };
 
 use crate::theme::OkurePalette;
@@ -1332,24 +1332,178 @@ fn lookup_greek_or_symbol(cmd: &str) -> Option<&'static str> {
     })
 }
 
-/// Renders a rich Markdown string with native 2D LaTeX display math, callouts, and inline math.
-pub fn render_rich_markdown(
-    id_prefix: (&'static str, usize),
-    md: &str,
-    theme: &Theme,
-    palette: &OkurePalette,
-) -> AnyElement {
-    render_rich_markdown_inner(id_prefix, md, theme, palette, 0)
+/// Pre-parsed rich Markdown block with stable `SharedString` allocations and 2D math ASTs.
+///
+/// Retaining these across frames lets `TextView::markdown` hit its O(1) pointer-identity check
+/// (`current.as_ptr() == text.as_ptr()`) and avoids re-running Markdown/LaTeX parsing on hover
+/// or scroll frames.
+#[derive(Debug, Clone)]
+pub enum CachedMarkdownBlock {
+    Markdown(SharedString),
+    DisplayMath(Vec<Vec<MathNode>>),
+    Callout {
+        kind: CalloutKind,
+        title: SharedString,
+        body_blocks: Vec<CachedMarkdownBlock>,
+    },
+    HorizontalRule,
 }
 
-fn render_rich_markdown_inner(
-    id_prefix: (&'static str, usize),
+/// Cached rich Markdown document ready for fast per-frame or virtualized rendering.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedRichMarkdown {
+    pub blocks: Vec<CachedMarkdownBlock>,
+}
+
+/// Parses Markdown once into cached blocks with stable `SharedString` prose and 2D math ASTs.
+pub fn parse_rich_markdown(md: &str) -> ParsedRichMarkdown {
+    ParsedRichMarkdown {
+        blocks: parse_cached_blocks_inner(md, 0, None),
+    }
+}
+
+/// Parses Markdown into chunked cached blocks so long documents can be virtualized in `gpui::list`.
+///
+/// Long prose blocks are split at blank-line or heading boundaries (never inside fenced code
+/// blocks or contiguous tables) into chunks of roughly `max_lines_per_chunk` lines.
+pub fn parse_rich_markdown_chunked(md: &str, max_lines_per_chunk: usize) -> ParsedRichMarkdown {
+    ParsedRichMarkdown {
+        blocks: parse_cached_blocks_inner(md, 0, Some(max_lines_per_chunk.max(6))),
+    }
+}
+
+fn parse_cached_blocks_inner(
     md: &str,
+    depth: usize,
+    max_lines_per_chunk: Option<usize>,
+) -> Vec<CachedMarkdownBlock> {
+    let raw_blocks = parse_markdown_blocks(md);
+    let mut out = Vec::with_capacity(raw_blocks.len());
+    for block in raw_blocks {
+        match block {
+            MarkdownBlock::Markdown(text) => {
+                if let Some(limit) = max_lines_per_chunk {
+                    for chunk in split_markdown_into_chunks(&text, limit) {
+                        let processed = preprocess_inline_math(&chunk);
+                        out.push(CachedMarkdownBlock::Markdown(processed.into()));
+                    }
+                } else {
+                    let processed = preprocess_inline_math(&text);
+                    out.push(CachedMarkdownBlock::Markdown(processed.into()));
+                }
+            }
+            MarkdownBlock::DisplayMath(expr) => {
+                out.push(CachedMarkdownBlock::DisplayMath(parse_display_math_lines(
+                    &expr,
+                )));
+            }
+            MarkdownBlock::Callout { kind, title, body } => {
+                let body_blocks = if body.is_empty() {
+                    Vec::new()
+                } else if depth < MAX_CALLOUT_DEPTH {
+                    parse_cached_blocks_inner(&body, depth + 1, None)
+                } else {
+                    vec![CachedMarkdownBlock::Markdown(
+                        preprocess_inline_math(&body).into(),
+                    )]
+                };
+                out.push(CachedMarkdownBlock::Callout {
+                    kind,
+                    title: title.into(),
+                    body_blocks,
+                });
+            }
+            MarkdownBlock::HorizontalRule => out.push(CachedMarkdownBlock::HorizontalRule),
+        }
+    }
+    out
+}
+
+fn parse_display_math_lines(expr: &str) -> Vec<Vec<MathNode>> {
+    let trimmed = expr.trim();
+    let lines: Vec<&str> = if trimmed.contains("\\\\") && !trimmed.contains("\\begin{") {
+        trimmed.split("\\\\").map(str::trim).collect()
+    } else {
+        vec![trimmed]
+    };
+    lines.into_iter().map(parse_latex_math).collect()
+}
+
+fn split_markdown_into_chunks(md: &str, max_lines: usize) -> Vec<String> {
+    let lines: Vec<&str> = md.lines().collect();
+    if lines.len() <= max_lines {
+        return vec![md.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for (ix, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let in_fence_before = fence.is_some();
+
+        if let Some((fch, flen)) = fence {
+            cur.push(line);
+            if is_closing_fence(line, fch, flen) {
+                fence = None;
+            }
+            continue;
+        }
+
+        if let Some((fch, flen)) = parse_opening_fence(line) {
+            if !cur.is_empty() && cur.len() >= max_lines / 2 {
+                push_trimmed_chunk(&mut cur, &mut chunks);
+            }
+            fence = Some((fch, flen));
+            cur.push(line);
+            continue;
+        }
+
+        // Start a new chunk cleanly before headings when current chunk already has content.
+        let is_heading = trimmed.starts_with('#')
+            && trimmed
+                .trim_start_matches('#')
+                .starts_with(char::is_whitespace);
+        if !in_fence_before && is_heading && !cur.is_empty() && cur.len() >= 4 {
+            push_trimmed_chunk(&mut cur, &mut chunks);
+        }
+
+        cur.push(line);
+
+        // Split on blank line once chunk reaches target size, avoiding splitting mid-table.
+        let next_is_table = lines
+            .get(ix + 1)
+            .is_some_and(|next| next.trim_start().starts_with('|'));
+        if trimmed.is_empty() && cur.len() >= max_lines && !next_is_table {
+            push_trimmed_chunk(&mut cur, &mut chunks);
+        }
+    }
+
+    push_trimmed_chunk(&mut cur, &mut chunks);
+    if chunks.is_empty() {
+        chunks.push(md.to_string());
+    }
+    chunks
+}
+
+fn push_trimmed_chunk(cur: &mut Vec<&str>, chunks: &mut Vec<String>) {
+    while cur.first().is_some_and(|l| l.trim().is_empty()) {
+        cur.remove(0);
+    }
+    while cur.last().is_some_and(|l| l.trim().is_empty()) {
+        cur.pop();
+    }
+    if !cur.is_empty() {
+        chunks.push(cur.join("\n"));
+        cur.clear();
+    }
+}
+
+fn rich_markdown_styles(
     theme: &Theme,
     palette: &OkurePalette,
-    depth: usize,
-) -> AnyElement {
-    let blocks = parse_markdown_blocks(md);
+) -> (StyleRefinement, StyleRefinement, StyleRefinement) {
     let inline_code_style = StyleRefinement::default()
         .bg(palette.surface_elevated)
         .border_1()
@@ -1366,92 +1520,182 @@ fn render_rich_markdown_inner(
         .pl(px(12.))
         .py(px(6.));
     let list_style = StyleRefinement::default().text_color(palette.ochre_accent);
+    (inline_code_style, blockquote_style, list_style)
+}
 
+/// Renders a rich Markdown string with native 2D LaTeX display math, callouts, and inline math.
+pub fn render_rich_markdown(
+    id_prefix: (&'static str, usize),
+    md: &str,
+    theme: &Theme,
+    palette: &OkurePalette,
+) -> AnyElement {
+    let parsed = parse_rich_markdown(md);
+    render_parsed_rich_markdown(id_prefix, &parsed, theme, palette)
+}
+
+/// Renders a pre-parsed [`ParsedRichMarkdown`] without re-running block/math parsing.
+pub fn render_parsed_rich_markdown(
+    id_prefix: (&'static str, usize),
+    parsed: &ParsedRichMarkdown,
+    theme: &Theme,
+    palette: &OkurePalette,
+) -> AnyElement {
+    let (inline_code_style, blockquote_style, list_style) = rich_markdown_styles(theme, palette);
+    render_cached_blocks_list(
+        id_prefix,
+        &parsed.blocks,
+        theme,
+        palette,
+        &inline_code_style,
+        &blockquote_style,
+        &list_style,
+        0,
+    )
+}
+
+/// Renders a single block from a [`ParsedRichMarkdown`], ideal for virtualized `gpui::list` items.
+pub fn render_cached_markdown_block(
+    id_prefix: (&'static str, usize),
+    block_ix: usize,
+    block: &CachedMarkdownBlock,
+    theme: &Theme,
+    palette: &OkurePalette,
+) -> AnyElement {
+    let (inline_code_style, blockquote_style, list_style) = rich_markdown_styles(theme, palette);
+    render_cached_block_inner(
+        id_prefix,
+        block_ix,
+        block,
+        theme,
+        palette,
+        &inline_code_style,
+        &blockquote_style,
+        &list_style,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cached_blocks_list(
+    id_prefix: (&'static str, usize),
+    blocks: &[CachedMarkdownBlock],
+    theme: &Theme,
+    palette: &OkurePalette,
+    inline_code_style: &StyleRefinement,
+    blockquote_style: &StyleRefinement,
+    list_style: &StyleRefinement,
+    depth: usize,
+) -> AnyElement {
     v_flex()
         .w_full()
         .flex_none()
         .gap(px(8.))
-        .children(blocks.into_iter().enumerate().map(|(block_ix, block)| {
-            let view_id = (id_prefix.0, id_prefix.1 * 1024 + block_ix);
-            match block {
-                MarkdownBlock::Markdown(text) => {
-                    let processed = preprocess_inline_math(&text);
-                    TextView::markdown(view_id, processed)
-                        .selectable(true)
-                        .inline_code_style(inline_code_style.clone())
-                        .blockquote_style(blockquote_style.clone())
-                        .list_style(list_style.clone())
-                        .into_any_element()
-                }
-                MarkdownBlock::DisplayMath(expr) => render_display_math(&expr, theme, palette),
-                MarkdownBlock::Callout { kind, title, body } => {
-                    let (fg, bg) = kind.colors(palette);
-                    v_flex()
-                        .w_full()
-                        .flex_none()
-                        .my_1()
-                        .px_3()
-                        .py_2()
-                        .gap(px(6.))
-                        .rounded(px(6.))
-                        .bg(bg)
-                        .border_l_2()
-                        .border_color(fg)
-                        .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(Icon::new(kind.icon()).size(px(14.)).text_color(fg))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(title),
-                                ),
-                        )
-                        .when(!body.is_empty(), |card| {
-                            if depth < MAX_CALLOUT_DEPTH {
-                                card.child(render_rich_markdown_inner(
-                                    ("nb-md-callout", id_prefix.1 * 64 + block_ix + depth * 17),
-                                    &body,
-                                    theme,
-                                    palette,
-                                    depth + 1,
-                                ))
-                            } else {
-                                let processed = preprocess_inline_math(&body);
-                                card.child(
-                                    TextView::markdown(view_id, processed)
-                                        .selectable(true)
-                                        .inline_code_style(inline_code_style.clone()),
-                                )
-                            }
-                        })
-                        .into_any_element()
-                }
-                MarkdownBlock::HorizontalRule => div()
-                    .w_full()
-                    .flex_none()
-                    .my_2()
-                    .h(px(1.))
-                    .bg(theme.border.opacity(0.65))
-                    .into_any_element(),
-            }
+        .children(blocks.iter().enumerate().map(|(block_ix, block)| {
+            render_cached_block_inner(
+                id_prefix,
+                block_ix,
+                block,
+                theme,
+                palette,
+                inline_code_style,
+                blockquote_style,
+                list_style,
+                depth,
+            )
         }))
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_cached_block_inner(
+    id_prefix: (&'static str, usize),
+    block_ix: usize,
+    block: &CachedMarkdownBlock,
+    theme: &Theme,
+    palette: &OkurePalette,
+    inline_code_style: &StyleRefinement,
+    blockquote_style: &StyleRefinement,
+    list_style: &StyleRefinement,
+    depth: usize,
+) -> AnyElement {
+    let view_id = (id_prefix.0, id_prefix.1 * 1024 + block_ix);
+    match block {
+        CachedMarkdownBlock::Markdown(processed) => TextView::markdown(view_id, processed.clone())
+            .selectable(true)
+            .inline_code_style(inline_code_style.clone())
+            .blockquote_style(blockquote_style.clone())
+            .list_style(list_style.clone())
+            .into_any_element(),
+        CachedMarkdownBlock::DisplayMath(lines) => {
+            render_parsed_display_math(lines, theme, palette)
+        }
+        CachedMarkdownBlock::Callout {
+            kind,
+            title,
+            body_blocks,
+        } => {
+            let (fg, bg) = kind.colors(palette);
+            v_flex()
+                .w_full()
+                .flex_none()
+                .my_1()
+                .px_3()
+                .py_2()
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(bg)
+                .border_l_2()
+                .border_color(fg)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(Icon::new(kind.icon()).size(px(14.)).text_color(fg))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(title.clone()),
+                        ),
+                )
+                .when(!body_blocks.is_empty(), |card| {
+                    card.child(render_cached_blocks_list(
+                        ("nb-md-callout", id_prefix.1 * 64 + block_ix + depth * 17),
+                        body_blocks,
+                        theme,
+                        palette,
+                        inline_code_style,
+                        blockquote_style,
+                        list_style,
+                        depth + 1,
+                    ))
+                })
+                .into_any_element()
+        }
+        CachedMarkdownBlock::HorizontalRule => div()
+            .w_full()
+            .flex_none()
+            .my_2()
+            .h(px(1.))
+            .bg(theme.border.opacity(0.65))
+            .into_any_element(),
+    }
+}
+
 /// Renders a standalone display LaTeX formula inside a Warm Editorial card.
 pub fn render_display_math(expr: &str, theme: &Theme, palette: &OkurePalette) -> AnyElement {
-    let trimmed = expr.trim();
-    let lines: Vec<&str> = if trimmed.contains("\\\\") && !trimmed.contains("\\begin{") {
-        trimmed.split("\\\\").map(str::trim).collect()
-    } else {
-        vec![trimmed]
-    };
+    let lines = parse_display_math_lines(expr);
+    render_parsed_display_math(&lines, theme, palette)
+}
 
+fn render_parsed_display_math(
+    lines: &[Vec<MathNode>],
+    theme: &Theme,
+    palette: &OkurePalette,
+) -> AnyElement {
     v_flex()
         .w_full()
         .flex_none()
@@ -1464,15 +1708,14 @@ pub fn render_display_math(expr: &str, theme: &Theme, palette: &OkurePalette) ->
         .border_l_2()
         .border_color(palette.ochre_accent.opacity(0.65))
         .overflow_hidden()
-        .children(lines.into_iter().map(|line| {
-            let nodes = parse_latex_math(line);
+        .children(lines.iter().map(|nodes| {
             h_flex()
                 .w_full()
                 .justify_center()
                 .items_center()
                 .flex_wrap()
                 .gap(px(1.))
-                .child(render_math_seq(&nodes, 1.0, theme, palette))
+                .child(render_math_seq(nodes, 1.0, theme, palette))
         }))
         .into_any_element()
 }
@@ -1839,5 +2082,33 @@ x = "$$not math$$"
         assert!(output.contains("ℝ²"));
         assert!(output.contains("$100"));
         assert!(output.contains("`$x^2$`"));
+    }
+
+    #[test]
+    fn parse_rich_markdown_chunked_splits_long_prose_without_breaking_code_fences() {
+        let mut md = String::from("# Intro\n\n");
+        for i in 0..10 {
+            md.push_str(&format!("Paragraph {i} line A.\nParagraph {i} line B.\n\n"));
+        }
+        md.push_str("```python\n");
+        for i in 0..12 {
+            md.push_str(&format!("x_{i} = {i}\n"));
+        }
+        md.push_str("```\n\n# Outro\n\nClosing notes.\n");
+
+        let parsed = parse_rich_markdown_chunked(&md, 8);
+        assert!(parsed.blocks.len() >= 3);
+        let fence_blocks: Vec<&str> = parsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                CachedMarkdownBlock::Markdown(s) if s.contains("```python") => Some(s.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fence_blocks.len(), 1);
+        assert!(fence_blocks[0].contains("x_0 = 0"));
+        assert!(fence_blocks[0].contains("x_11 = 11"));
+        assert!(fence_blocks[0].ends_with("```"));
     }
 }
