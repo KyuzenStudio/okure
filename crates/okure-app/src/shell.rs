@@ -13,10 +13,11 @@ use crate::ide_terminal::{
     keystroke_to_pty_bytes,
 };
 use crate::ide_tools::{
-    GitRemoteOp, GitRepoSnapshot, ProcessStreamEvent, git_checkout_branch, git_commit,
-    git_create_branch, git_diff_file, git_discard_file, git_remote_op_channel, git_stage_file,
-    git_stash_pop, git_stash_push, git_status_snapshot, git_status_snapshot_channel,
-    git_unstage_file, is_runnable_script, resolve_script_command, spawn_streaming_command,
+    GitGraphRow, GitRemoteOp, GitRepoSnapshot, ProcessStreamEvent, compute_git_graph_layout,
+    git_checkout_branch, git_commit, git_create_branch, git_diff_file, git_discard_file,
+    git_remote_op_channel, git_stage_file, git_stash_pop, git_stash_push, git_status_snapshot,
+    git_status_snapshot_channel, git_unstage_file, is_runnable_script, resolve_script_command,
+    spawn_streaming_command,
 };
 use crate::ide_workspace::{
     SearchMatch, SearchOptions, create_file, create_folder, delete_entry, duplicate_file,
@@ -55,11 +56,11 @@ use gpui_kit::component::{
     resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem, MouseButton, OwnedMenu,
-    ParentElement, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, rems,
-    uniform_list,
+    AnyElement, AppContext, Bounds, Context, Corners, Edges, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem,
+    MouseButton, OwnedMenu, ParentElement, PathBuilder, PathPromptOptions, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, actions,
+    canvas, div, hsla, point, prelude::FluentBuilder, px, quad, rems, size, uniform_list,
 };
 use lsp_types::DiagnosticSeverity;
 use okure_canvas::{
@@ -885,6 +886,8 @@ pub struct OkureShell {
     explorer_prompt_input: Entity<InputState>,
     node_search_input: Entity<InputState>,
     expanded_node_groups: BTreeSet<String>,
+    starters_open: bool,
+    compute_remote_open: bool,
     selected_file: Option<PathBuf>,
     git_map: BTreeMap<String, GitFileStatus>,
     git_snapshot: GitRepoSnapshot,
@@ -910,6 +913,7 @@ pub struct OkureShell {
     search_results: Vec<SearchMatch>,
     search_scroll_handle: UniformListScrollHandle,
     search_generation: u64,
+    search_executed_query: String,
     active_sidebar: SidebarSection,
     sidebar_visible: bool,
     inspector_visible: bool,
@@ -1071,8 +1075,12 @@ impl OkureShell {
         let inspector_param_key = cx.new(|cx| InputState::new(window, cx).placeholder("param key"));
         let inspector_param_val =
             cx.new(|cx| InputState::new(window, cx).placeholder("JSON value"));
-        let node_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search 74 nodes..."));
+        let node_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(format!(
+                "Search {} nodes...",
+                okure_canvas::NodeCatalog::builtin().all().len()
+            ))
+        });
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -1143,11 +1151,15 @@ impl OkureShell {
             },
         ));
         subscriptions.push(
-            cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.run_workspace_search(window, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.run_workspace_search(window, cx),
+                    InputEvent::Change => this.schedule_workspace_search(window, cx),
+                    _ => {}
+                },
+            ),
         );
         subscriptions.push(cx.subscribe_in(
             &search_replace_input,
@@ -1161,19 +1173,19 @@ impl OkureShell {
         subscriptions.push(cx.subscribe_in(
             &search_include_input,
             window,
-            |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.run_workspace_search(window, cx);
-                }
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.run_workspace_search(window, cx),
+                InputEvent::Change => this.schedule_workspace_search(window, cx),
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
             &search_exclude_input,
             window,
-            |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.run_workspace_search(window, cx);
-                }
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.run_workspace_search(window, cx),
+                InputEvent::Change => this.schedule_workspace_search(window, cx),
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -1291,10 +1303,9 @@ impl OkureShell {
             explorer_prompt: None,
             explorer_prompt_input,
             node_search_input,
-            expanded_node_groups: BTreeSet::from([
-                "Data, Split & Eval".to_string(),
-                "Linear, Sparse & GLM".to_string(),
-            ]),
+            expanded_node_groups: BTreeSet::from(["Data, Split & Eval".to_string()]),
+            starters_open: false,
+            compute_remote_open: false,
             selected_file: None,
             git_map,
             git_snapshot: GitRepoSnapshot::default(),
@@ -1320,6 +1331,7 @@ impl OkureShell {
             search_results: Vec::new(),
             search_scroll_handle: UniformListScrollHandle::new(),
             search_generation: 0,
+            search_executed_query: String::new(),
             active_sidebar: SidebarSection::Files,
             sidebar_visible,
             inspector_visible,
@@ -2072,12 +2084,41 @@ impl OkureShell {
         }
     }
 
+    fn schedule_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().to_string();
+        if query.trim().is_empty() {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search_results.clear();
+            self.search_executed_query.clear();
+            self.search_running = false;
+            self.search_error = None;
+            cx.notify();
+            return;
+        }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        self.search_running = true;
+        cx.spawn_in(window, async move |entity, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            let _ = entity.update_in(cx, |shell, window, cx| {
+                if shell.search_generation == generation {
+                    shell.run_workspace_search(window, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn run_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().to_string();
         let trimmed = query.trim();
         if trimmed.is_empty() {
             self.search_generation = self.search_generation.wrapping_add(1);
             self.search_results.clear();
+            self.search_executed_query.clear();
             self.search_running = false;
             self.search_error = None;
             cx.notify();
@@ -2093,8 +2134,9 @@ impl OkureShell {
         self.search_error = None;
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
+        let query_owned = trimmed.to_string();
         self.search_running = true;
-        match search_workspace_channel(self.workspace_root.clone(), trimmed.to_string(), opts) {
+        match search_workspace_channel(self.workspace_root.clone(), query_owned.clone(), opts) {
             Ok(rx) => {
                 cx.spawn_in(window, async move |entity, cx| {
                     if let Ok(results) = rx.recv().await {
@@ -2103,6 +2145,7 @@ impl OkureShell {
                                 return;
                             }
                             shell.search_results = results;
+                            shell.search_executed_query = query_owned;
                             shell.search_running = false;
                             cx.notify();
                         });
@@ -2469,22 +2512,34 @@ impl OkureShell {
                             Ok(report) => {
                                 shell.workspace_python_envs = report.workspace_envs;
 
-                                // Preserve active sessions already started.
-                                let active_sessions: BTreeMap<String, KernelEntry> = shell
+                                // Preserve active sessions already started and avoid duplicating
+                                // entries when a running session matches a newly discovered spec.
+                                let mut active_sessions: Vec<KernelEntry> = shell
                                     .kernels
                                     .iter()
                                     .filter(|k| k.session.is_some())
-                                    .map(|k| (k.id.clone(), k.clone()))
+                                    .cloned()
                                     .collect();
                                 let mut next = Vec::new();
                                 for spec in report.specs {
-                                    if let Some(existing) = active_sessions.get(&spec.id) {
-                                        next.push(existing.clone());
+                                    let endpoint_label =
+                                        format_kernel_endpoint_label(&spec, &shell.workspace_root);
+                                    let matched_idx = active_sessions.iter().position(|existing| {
+                                        existing.id == spec.id
+                                            || (existing.display_name == spec.display_name
+                                                && existing.endpoint_label.as_deref()
+                                                    == Some(endpoint_label.as_str()))
+                                            || existing
+                                                .spec
+                                                .as_ref()
+                                                .is_some_and(|s| s.argv == spec.argv)
+                                    });
+                                    if let Some(pos) = matched_idx {
+                                        let mut existing = active_sessions.remove(pos);
+                                        existing.spec = Some(spec);
+                                        existing.endpoint_label = Some(endpoint_label);
+                                        next.push(existing);
                                     } else {
-                                        let endpoint_label = format_kernel_endpoint_label(
-                                            &spec,
-                                            &shell.workspace_root,
-                                        );
                                         next.push(KernelEntry {
                                             id: spec.id.clone(),
                                             display_name: spec.display_name.clone(),
@@ -2496,8 +2551,8 @@ impl OkureShell {
                                         });
                                     }
                                 }
-                                for (id, entry) in active_sessions {
-                                    if !next.iter().any(|k| k.id == id) {
+                                for entry in active_sessions {
+                                    if !next.iter().any(|k| k.id == entry.id) {
                                         next.push(entry);
                                     }
                                 }
@@ -6152,31 +6207,45 @@ impl OkureShell {
         palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let workspace_name = self
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| shorten_home_path(&self.workspace_root));
+
         v_flex()
             .size_full()
+            .px_2()
+            .pt_2()
+            .pb_2()
+            .gap(px(2.))
             .child(
                 h_flex()
                     .w_full()
-                    .h(rems(2.0))
-                    .px_3()
+                    .h(px(28.))
+                    .px_2()
+                    .gap_2()
                     .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("PROJECT FILES"),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(workspace_name),
                     )
                     .child(
                         h_flex()
-                            .gap(px(2.))
+                            .gap(px(1.))
                             .items_center()
                             .child(
                                 Button::new("files-new-file")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .icon(LucideIcon::FilePlus)
                                     .tooltip("New File")
@@ -6191,7 +6260,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("files-new-folder")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .icon(LucideIcon::FolderPlus)
                                     .tooltip("New Folder")
@@ -6206,7 +6275,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("files-open-dir")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .icon(IconName::FolderOpen)
                                     .tooltip("Open Directory... (Ctrl+K Ctrl+O)")
@@ -6216,7 +6285,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("files-refresh")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .icon(IconName::RefreshCw)
                                     .tooltip("Refresh Tree & Git Status")
@@ -6225,18 +6294,6 @@ impl OkureShell {
                                     })),
                             ),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py(px(4.))
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .border_b_1()
-                    .border_color(theme.sidebar_border.opacity(0.6))
-                    .truncate()
-                    .child(shorten_home_path(&self.workspace_root)),
             )
             .when_some(self.explorer_prompt.clone(), |col, prompt| {
                 let (icon, label) = match prompt {
@@ -6254,9 +6311,8 @@ impl OkureShell {
                         .py(px(4.))
                         .gap_1()
                         .items_center()
-                        .bg(theme.sidebar_accent.opacity(0.5))
-                        .border_b_1()
-                        .border_color(theme.sidebar_border)
+                        .rounded(px(5.))
+                        .bg(theme.sidebar_accent.opacity(0.6))
                         .child(icon.size(px(12.)).text_color(palette.ochre_accent))
                         .child(
                             div()
@@ -6272,7 +6328,7 @@ impl OkureShell {
                         )
                         .child(
                             Button::new("files-prompt-cancel")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .icon(IconName::Close)
                                 .tooltip("Cancel (Esc)")
@@ -6317,7 +6373,6 @@ impl OkureShell {
                             }),
                         )
                         .size_full()
-                        .py_1()
                         .track_scroll(&self.files_scroll_handle),
                     )
                     .vertical_scrollbar(&self.files_scroll_handle)
@@ -6373,12 +6428,13 @@ impl OkureShell {
         h_flex()
             .id(("ws-file", idx))
             .w_full()
-            .h(px(21.))
+            .h(px(24.))
             .pl(indent)
             .pr_2()
             .gap_2()
             .items_center()
             .justify_between()
+            .rounded(px(5.))
             .when(is_selected, |row| row.bg(theme.list_active))
             .cursor_pointer()
             .hover(|s| s.bg(theme.sidebar_accent))
@@ -6608,27 +6664,30 @@ impl OkureShell {
         let count = self.search_results.len();
         v_flex()
             .size_full()
+            .px_2()
+            .pt_2()
+            .pb_2()
+            .gap(px(4.))
             .child(
                 h_flex()
                     .w_full()
-                    .h(rems(2.0))
-                    .px_3()
+                    .h(px(28.))
+                    .px_2()
                     .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("SEARCH"),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Search"),
                     )
                     .when(count > 0 && !self.search_running, |row| {
                         row.child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground.opacity(0.75))
                                 .child(format!("{count}")),
                         )
                     }),
@@ -6636,11 +6695,8 @@ impl OkureShell {
             .child(
                 v_flex()
                     .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
+                    .gap(px(6.))
+                    .pb_1()
                     .child(
                         h_flex()
                             .w_full()
@@ -6648,7 +6704,7 @@ impl OkureShell {
                             .items_center()
                             .child(
                                 Button::new("search-replace-toggle")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .icon(if self.search_replace_open {
                                         IconName::ChevronDown
@@ -6669,7 +6725,7 @@ impl OkureShell {
                             )
                             .child(
                                 Button::new("search-run-btn")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .loading(self.search_running)
                                     .icon(IconName::Search)
@@ -6682,6 +6738,7 @@ impl OkureShell {
                     .child(
                         h_flex()
                             .w_full()
+                            .pl(px(22.))
                             .gap_1()
                             .items_center()
                             .justify_between()
@@ -6691,7 +6748,7 @@ impl OkureShell {
                                     .items_center()
                                     .child({
                                         let btn = Button::new("search-regex-toggle")
-                                            .small()
+                                            .xsmall()
                                             .compact()
                                             .label(".*")
                                             .tooltip("Use Regular Expression");
@@ -6712,7 +6769,7 @@ impl OkureShell {
                                     })
                                     .child({
                                         let btn = Button::new("search-word-toggle")
-                                            .small()
+                                            .xsmall()
                                             .compact()
                                             .label("Ab")
                                             .tooltip("Match Whole Word");
@@ -6733,7 +6790,7 @@ impl OkureShell {
                                     })
                                     .child({
                                         let btn = Button::new("search-case-toggle")
-                                            .small()
+                                            .xsmall()
                                             .compact()
                                             .label("Aa")
                                             .tooltip("Toggle Case Sensitive");
@@ -6756,7 +6813,7 @@ impl OkureShell {
                             )
                             .child({
                                 let btn = Button::new("search-filters-toggle")
-                                    .small()
+                                    .xsmall()
                                     .compact()
                                     .label("Globs")
                                     .tooltip("Include / Exclude file globs");
@@ -6775,6 +6832,7 @@ impl OkureShell {
                         col.child(
                             h_flex()
                                 .w_full()
+                                .pl(px(22.))
                                 .gap_1()
                                 .items_center()
                                 .child(
@@ -6786,7 +6844,7 @@ impl OkureShell {
                                 .child(
                                     Button::new("search-replace-all-btn")
                                         .xsmall()
-                                        .primary()
+                                        .ghost()
                                         .icon(LucideIcon::Replace)
                                         .label("All")
                                         .loading(self.search_replace_running)
@@ -6801,15 +6859,16 @@ impl OkureShell {
                         col.child(
                             v_flex()
                                 .w_full()
-                                .gap_1()
+                                .pl(px(22.))
+                                .gap(px(6.))
                                 .child(
                                     v_flex()
                                         .gap(px(2.))
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(px(10.5))
                                                 .text_color(theme.muted_foreground)
-                                                .child("Include globs"),
+                                                .child("Include"),
                                         )
                                         .child(Input::new(&self.search_include_input).xsmall()),
                                 )
@@ -6818,9 +6877,9 @@ impl OkureShell {
                                         .gap(px(2.))
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(px(10.5))
                                                 .text_color(theme.muted_foreground)
-                                                .child("Exclude globs"),
+                                                .child("Exclude"),
                                         )
                                         .child(Input::new(&self.search_exclude_input).xsmall()),
                                 ),
@@ -6831,10 +6890,10 @@ impl OkureShell {
                             div()
                                 .w_full()
                                 .px_2()
-                                .py(px(3.))
-                                .rounded(px(3.))
+                                .py(px(4.))
+                                .rounded(px(5.))
                                 .bg(palette.badge_err_bg)
-                                .text_size(px(10.5))
+                                .text_size(px(11.))
                                 .text_color(palette.badge_err_fg)
                                 .child(err.clone()),
                         )
@@ -6846,26 +6905,30 @@ impl OkureShell {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .px_3()
+                        .px_2()
                         .py_2()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Searching...")
+                        .child("Searching…")
                         .into_any_element()
                 } else if self.search_results.is_empty() {
-                    let has_query = !self.search_input.read(cx).value().trim().is_empty();
+                    let trimmed = self.search_input.read(cx).value().trim().to_string();
+                    let searched_current =
+                        !trimmed.is_empty() && self.search_executed_query == trimmed;
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .px_3()
+                        .px_2()
                         .py_2()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(if has_query {
-                            "No results found."
+                        .child(if searched_current {
+                            "No matches in workspace."
+                        } else if !trimmed.is_empty() {
+                            "Press Enter to search."
                         } else {
-                            "Enter a query and press Enter."
+                            "Type to search across files."
                         })
                         .into_any_element()
                 } else {
@@ -6894,16 +6957,11 @@ impl OkureShell {
                                                     .id(("search-hit", idx))
                                                     .w_full()
                                                     .h(px(40.))
-                                                    .px_3()
+                                                    .px_2()
                                                     .py(px(4.))
                                                     .gap(px(1.))
                                                     .justify_center()
-                                                    .border_b_1()
-                                                    .border_color(
-                                                        theme_for_search
-                                                            .sidebar_border
-                                                            .opacity(0.5),
-                                                    )
+                                                    .rounded(px(5.))
                                                     .cursor_pointer()
                                                     .hover(|s| {
                                                         s.bg(theme_for_search.sidebar_accent)
@@ -6920,20 +6978,13 @@ impl OkureShell {
                                                         },
                                                     ))
                                                     .child(
-                                                        h_flex()
-                                                            .gap_1()
-                                                            .items_center()
-                                                            .min_w_0()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.))
-                                                                    .text_color(
-                                                                        palette_for_search
-                                                                            .ochre_accent,
-                                                                    )
-                                                                    .truncate()
-                                                                    .child(loc),
-                                                            ),
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(
+                                                                palette_for_search.ochre_accent,
+                                                            )
+                                                            .truncate()
+                                                            .child(loc),
                                                     )
                                                     .child(
                                                         div()
@@ -6968,6 +7019,7 @@ impl OkureShell {
         palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_dark = theme.is_dark();
         let staged_entries: Vec<(usize, &crate::ide_tools::GitChangeEntry)> = self
             .git_snapshot
             .changes
@@ -6982,73 +7034,94 @@ impl OkureShell {
             .enumerate()
             .filter(|(_, e)| e.unstaged.is_some())
             .collect();
+        let graph_layout = compute_git_graph_layout(&self.git_snapshot.recent_commits);
+        let graph_lane_count = graph_layout.max_lanes.clamp(1, 6);
+        let graph_col_w = (graph_lane_count as f32) * 12.0 + 10.0;
+        let branch_label = if self.git_snapshot.branch.is_empty() {
+            "HEAD".to_string()
+        } else {
+            self.git_snapshot.branch.clone()
+        };
 
         v_flex()
             .size_full()
+            .px_2()
+            .pt_2()
+            .pb_2()
+            .gap(px(4.))
             .child(
                 h_flex()
                     .w_full()
-                    .h(rems(2.0))
-                    .px_3()
+                    .h(px(28.))
+                    .px_2()
                     .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child("SOURCE CONTROL"),
-                            )
-                            .when(
-                                self.git_snapshot.is_repo && !self.git_snapshot.branch.is_empty(),
-                                |row| {
-                                    row.child(
-                                        h_flex()
-                                            .gap(px(3.))
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(3.))
-                                            .bg(palette.badge_info_bg)
-                                            .items_center()
-                                            .child(
-                                                Icon::new(LucideIcon::GitBranch)
-                                                    .size(px(10.))
-                                                    .text_color(palette.badge_info_fg),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(palette.badge_info_fg)
-                                                    .truncate()
-                                                    .child(self.git_snapshot.branch.clone()),
-                                            ),
-                                    )
-                                },
-                            ),
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Source Control"),
                     )
                     .child(
-                        Button::new("git-refresh")
-                            .small()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("Refresh Git Status")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.refresh_git_status(window, cx);
-                            })),
+                        h_flex()
+                            .gap(px(1.))
+                            .items_center()
+                            .when(self.git_snapshot.is_repo, |row| {
+                                row.child(
+                                    Button::new("git-pull-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(LucideIcon::Download)
+                                        .disabled(self.git_remote_running)
+                                        .tooltip("Pull")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_git_remote_op(GitRemoteOp::Pull, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("git-push-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(LucideIcon::Upload)
+                                        .disabled(self.git_remote_running)
+                                        .tooltip("Push")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_git_remote_op(GitRemoteOp::Push, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("git-fetch-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::RefreshCw)
+                                        .disabled(self.git_remote_running)
+                                        .tooltip("Fetch & Refresh")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.run_git_remote_op(GitRemoteOp::Fetch, window, cx);
+                                            this.refresh_git_status(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(!self.git_snapshot.is_repo, |row| {
+                                row.child(
+                                    Button::new("git-refresh")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip("Refresh")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.refresh_git_status(window, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
             .when(!self.git_snapshot.is_repo, |col| {
                 col.child(
                     div()
-                        .px_3()
-                        .py_3()
+                        .px_2()
+                        .py_2()
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("Not a Git repository."),
@@ -7058,27 +7131,20 @@ impl OkureShell {
                 col.child(
                     h_flex()
                         .w_full()
-                        .px_2()
-                        .py(px(4.))
-                        .gap_1()
-                        .items_center()
+                        .px_1()
                         .justify_between()
-                        .border_b_1()
-                        .border_color(theme.sidebar_border)
+                        .items_center()
                         .child(
                             h_flex()
                                 .gap(px(2.))
                                 .items_center()
+                                .min_w_0()
                                 .child(
                                     Button::new("git-branch-toggle")
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .icon(LucideIcon::GitBranch)
-                                        .label(if self.git_snapshot.branch.is_empty() {
-                                            "HEAD".to_string()
-                                        } else {
-                                            self.git_snapshot.branch.clone()
-                                        })
+                                        .label(branch_label)
                                         .tooltip("Switch Branch")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.git_branches_open = !this.git_branches_open;
@@ -7087,10 +7153,10 @@ impl OkureShell {
                                 )
                                 .child(
                                     Button::new("git-new-branch-toggle")
-                                        .small()
+                                        .xsmall()
                                         .ghost()
                                         .icon(IconName::Plus)
-                                        .tooltip("Create New Branch")
+                                        .tooltip("New Branch")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.git_new_branch_open = !this.git_new_branch_open;
                                             if this.git_new_branch_open {
@@ -7106,55 +7172,23 @@ impl OkureShell {
                                 ),
                         )
                         .child(
-                            h_flex()
-                                .gap(px(2.))
-                                .items_center()
-                                .child(
-                                    Button::new("git-fetch-btn")
-                                        .small()
-                                        .ghost()
-                                        .icon(IconName::RefreshCw)
-                                        .disabled(self.git_remote_running)
-                                        .tooltip("Git Fetch")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.run_git_remote_op(GitRemoteOp::Fetch, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("git-pull-btn")
-                                        .small()
-                                        .ghost()
-                                        .icon(LucideIcon::Download)
-                                        .disabled(self.git_remote_running)
-                                        .tooltip("Git Pull")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.run_git_remote_op(GitRemoteOp::Pull, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("git-push-btn")
-                                        .small()
-                                        .ghost()
-                                        .icon(LucideIcon::Upload)
-                                        .disabled(self.git_remote_running)
-                                        .tooltip("Git Push")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.run_git_remote_op(GitRemoteOp::Push, window, cx);
-                                        })),
-                                ),
+                            Button::new("git-stash-push")
+                                .xsmall()
+                                .ghost()
+                                .icon(LucideIcon::Archive)
+                                .tooltip("Stash changes")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.stash_git_push(window, cx);
+                                })),
                         ),
                 )
                 .when(self.git_new_branch_open, |col| {
                     col.child(
                         h_flex()
                             .w_full()
-                            .px_2()
-                            .py_1()
+                            .px_1()
                             .gap_1()
                             .items_center()
-                            .border_b_1()
-                            .border_color(theme.sidebar_border)
-                            .bg(theme.sidebar_accent.opacity(0.4))
                             .child(
                                 div()
                                     .flex_1()
@@ -7164,7 +7198,7 @@ impl OkureShell {
                             .child(
                                 Button::new("git-create-branch-confirm")
                                     .xsmall()
-                                    .primary()
+                                    .ghost()
                                     .label("Create")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.create_git_branch(window, cx);
@@ -7177,9 +7211,9 @@ impl OkureShell {
                         v_flex()
                             .w_full()
                             .max_h(px(120.))
+                            .p(px(2.))
+                            .rounded(px(6.))
                             .overflow_y_scrollbar()
-                            .border_b_1()
-                            .border_color(theme.sidebar_border)
                             .bg(palette.surface_card)
                             .children(self.git_snapshot.branches.iter().enumerate().map(
                                 |(idx, br)| {
@@ -7188,10 +7222,11 @@ impl OkureShell {
                                     h_flex()
                                         .id(("git-branch-item", idx))
                                         .w_full()
-                                        .h(px(22.))
-                                        .px_3()
+                                        .h(px(24.))
+                                        .px_2()
                                         .gap_2()
                                         .items_center()
+                                        .rounded(px(4.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.sidebar_accent))
                                         .when(is_cur, |r| r.bg(theme.list_active))
@@ -7227,12 +7262,10 @@ impl OkureShell {
                 .child(
                     h_flex()
                         .w_full()
-                        .px_2()
-                        .py_2()
+                        .px_1()
+                        .pb_1()
                         .gap_1()
                         .items_center()
-                        .border_b_1()
-                        .border_color(theme.sidebar_border)
                         .child(
                             div()
                                 .flex_1()
@@ -7243,7 +7276,6 @@ impl OkureShell {
                             Button::new("git-commit-btn")
                                 .xsmall()
                                 .primary()
-                                .icon(IconName::Check)
                                 .label("Commit")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.commit_git_changes(window, cx);
@@ -7255,17 +7287,18 @@ impl OkureShell {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .gap(px(2.))
                         .overflow_y_scrollbar()
                         .when(
                             staged_entries.is_empty() && unstaged_entries.is_empty(),
                             |list| {
                                 list.child(
                                     div()
-                                        .px_3()
-                                        .py_3()
+                                        .px_2()
+                                        .py_1()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Working tree clean."),
+                                        .child("Working tree clean"),
                                 )
                             },
                         )
@@ -7273,24 +7306,22 @@ impl OkureShell {
                             list.child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(22.))
-                                    .px_3()
+                                    .h(px(24.))
+                                    .px_2()
                                     .justify_between()
                                     .items_center()
-                                    .bg(theme.sidebar_accent.opacity(0.35))
-                                    .border_b_1()
-                                    .border_color(theme.sidebar_border.opacity(0.6))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.muted_foreground)
-                                            .child("STAGED"),
+                                            .child("Staged"),
                                     )
                                     .child(
                                         div()
+                                            .font_family(theme.mono_font_family.clone())
                                             .text_size(px(10.5))
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(theme.muted_foreground.opacity(0.75))
                                             .child(format!("{}", staged_entries.len())),
                                     ),
                             )
@@ -7311,11 +7342,12 @@ impl OkureShell {
                                 h_flex()
                                     .id(("git-staged", idx))
                                     .w_full()
-                                    .h(px(22.))
+                                    .h(px(24.))
                                     .px_2()
                                     .gap_1()
                                     .items_center()
                                     .justify_between()
+                                    .rounded(px(5.))
                                     .when(is_selected, |r| r.bg(theme.list_active))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.sidebar_accent))
@@ -7374,24 +7406,23 @@ impl OkureShell {
                             list.child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(22.))
-                                    .px_3()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .mt_1()
                                     .justify_between()
                                     .items_center()
-                                    .bg(theme.sidebar_accent.opacity(0.35))
-                                    .border_b_1()
-                                    .border_color(theme.sidebar_border.opacity(0.6))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.muted_foreground)
-                                            .child("CHANGES"),
+                                            .child("Changes"),
                                     )
                                     .child(
                                         div()
+                                            .font_family(theme.mono_font_family.clone())
                                             .text_size(px(10.5))
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(theme.muted_foreground.opacity(0.75))
                                             .child(format!("{}", unstaged_entries.len())),
                                     ),
                             )
@@ -7414,11 +7445,12 @@ impl OkureShell {
                                     h_flex()
                                         .id(("git-change", idx))
                                         .w_full()
-                                        .h(px(22.))
+                                        .h(px(24.))
                                         .px_2()
                                         .gap_1()
                                         .items_center()
                                         .justify_between()
+                                        .rounded(px(5.))
                                         .when(is_selected, |r| r.bg(theme.list_active))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.sidebar_accent))
@@ -7492,154 +7524,171 @@ impl OkureShell {
                                 }),
                             )
                         })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h(px(22.))
-                                .px_3()
-                                .mt_1()
-                                .justify_between()
-                                .items_center()
-                                .bg(theme.sidebar_accent.opacity(0.35))
-                                .border_t_1()
-                                .border_b_1()
-                                .border_color(theme.sidebar_border.opacity(0.6))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "STASHES ({})",
-                                            self.git_snapshot.stashes.len()
-                                        )),
-                                )
-                                .child(
-                                    Button::new("git-stash-push")
-                                        .xsmall()
-                                        .compact()
-                                        .ghost()
-                                        .icon(LucideIcon::Archive)
-                                        .label("Stash")
-                                        .tooltip("Stash working tree changes")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.stash_git_push(window, cx);
-                                        })),
-                                ),
-                        )
-                        .children(self.git_snapshot.stashes.iter().map(|st| {
-                            let st_idx = st.index;
-                            h_flex()
-                                .id(("git-stash", st_idx))
-                                .w_full()
-                                .h(px(22.))
-                                .px_2()
-                                .gap_1()
-                                .items_center()
-                                .justify_between()
-                                .hover(|s| s.bg(theme.sidebar_accent))
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .text_size(px(10.))
-                                                .text_color(palette.ochre_accent)
-                                                .child(st.reference.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .child(st.message.clone()),
-                                        ),
-                                )
-                                .child(
-                                    Button::new(("git-stash-pop", st_idx))
-                                        .xsmall()
-                                        .compact()
-                                        .ghost()
-                                        .label("Pop")
-                                        .tooltip("Pop this stash")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.stash_git_pop(st_idx, window, cx);
-                                        })),
-                                )
-                        }))
-                        .when(!self.git_snapshot.recent_commits.is_empty(), |list| {
+                        .when(!self.git_snapshot.stashes.is_empty(), |list| {
                             list.child(
                                 h_flex()
                                     .w_full()
-                                    .h(px(22.))
-                                    .px_3()
+                                    .h(px(24.))
+                                    .px_2()
                                     .mt_1()
                                     .justify_between()
                                     .items_center()
-                                    .bg(theme.sidebar_accent.opacity(0.35))
-                                    .border_t_1()
-                                    .border_b_1()
-                                    .border_color(theme.sidebar_border.opacity(0.6))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.muted_foreground)
-                                            .child("RECENT COMMITS"),
+                                            .child("Stashes"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground.opacity(0.75))
+                                            .child(format!("{}", self.git_snapshot.stashes.len())),
                                     ),
                             )
                             .children(
-                                self.git_snapshot
-                                    .recent_commits
-                                    .iter()
-                                    .take(10)
-                                    .enumerate()
-                                    .map(|(idx, c)| {
-                                        v_flex()
+                                self.git_snapshot.stashes.iter().map(|st| {
+                                    let st_idx = st.index;
+                                    h_flex()
+                                        .id(("git-stash", st_idx))
+                                        .w_full()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .gap_1()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(5.))
+                                        .hover(|s| s.bg(theme.sidebar_accent))
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .text_size(px(10.))
+                                                        .text_color(palette.ochre_accent)
+                                                        .child(st.reference.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(st.message.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("git-stash-pop", st_idx))
+                                                .xsmall()
+                                                .compact()
+                                                .ghost()
+                                                .label("Pop")
+                                                .tooltip("Pop this stash")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.stash_git_pop(st_idx, window, cx);
+                                                    },
+                                                )),
+                                        )
+                                }),
+                            )
+                        })
+                        .when(!self.git_snapshot.recent_commits.is_empty(), |list| {
+                            let commits = &self.git_snapshot.recent_commits;
+                            let surface_bg = theme.sidebar;
+                            list.child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(24.))
+                                    .px_2()
+                                    .mt_2()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.muted_foreground)
+                                            .child("Graph"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground.opacity(0.75))
+                                            .child(format!("{}", commits.len())),
+                                    ),
+                            )
+                            .children(
+                                commits.iter().zip(graph_layout.rows).enumerate().map(
+                                    |(idx, (c, row))| {
+                                        let ref_badge = short_git_ref_label(&c.refs);
+                                        let lane_color =
+                                            git_graph_lane_color(row.color_idx, is_dark);
+                                        let msg_color = if row.is_merge {
+                                            theme.muted_foreground
+                                        } else {
+                                            theme.foreground
+                                        };
+                                        h_flex()
                                             .id(("git-commit-row", idx))
                                             .w_full()
-                                            .px_2()
-                                            .py(px(3.))
-                                            .gap(px(1.))
-                                            .border_b_1()
-                                            .border_color(theme.sidebar_border.opacity(0.4))
+                                            .h(px(26.))
+                                            .pr_2()
+                                            .gap(px(4.))
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .hover(|s| s.bg(theme.sidebar_accent))
+                                            .child(render_git_graph_cell(
+                                                row,
+                                                graph_col_w,
+                                                26.0,
+                                                is_dark,
+                                                surface_bg,
+                                            ))
                                             .child(
                                                 h_flex()
-                                                    .gap_1()
-                                                    .items_center()
+                                                    .flex_1()
                                                     .min_w_0()
+                                                    .gap(px(5.))
+                                                    .items_center()
+                                                    .when_some(ref_badge, |r, badge| {
+                                                        r.child(
+                                                            div()
+                                                                .px(px(4.))
+                                                                .py(px(1.))
+                                                                .rounded(px(3.))
+                                                                .bg(lane_color.opacity(0.18))
+                                                                .text_size(px(10.))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(lane_color)
+                                                                .child(badge),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
-                                                            .font_family(
-                                                                theme.mono_font_family.clone(),
-                                                            )
-                                                            .text_size(px(10.))
-                                                            .text_color(palette.ochre_accent)
-                                                            .child(c.short_hash.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(theme.foreground)
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(11.5))
+                                                            .text_color(msg_color)
                                                             .truncate()
                                                             .child(c.message.clone()),
                                                     ),
                                             )
                                             .child(
                                                 div()
+                                                    .font_family(theme.mono_font_family.clone())
                                                     .text_size(px(10.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .truncate()
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        c.author, c.relative_date
-                                                    )),
+                                                    .text_color(theme.muted_foreground.opacity(0.7))
+                                                    .child(c.short_hash.clone()),
                                             )
-                                    }),
+                                    },
+                                ),
                             )
                         }),
                 )
@@ -7734,49 +7783,70 @@ impl OkureShell {
         palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let workspace_name = self
+            .workspace_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let running_count = self.kernels.iter().filter(|k| k.session.is_some()).count();
+        let remote_active_count = self.ssh_tunnels.iter().filter(|t| t.is_running).count()
+            + self.jobs.iter().filter(|j| !j.status.is_terminal()).count()
+            + usize::from(matches!(
+                self.colab_state,
+                ColabConnectionState::Connected { .. }
+            ));
+        let remote_open = self.compute_remote_open || remote_active_count > 0;
+
         v_flex()
             .size_full()
+            .px_2()
+            .pt_2()
+            .pb_3()
+            .gap(px(2.))
             .overflow_y_scrollbar()
             .child(
                 h_flex()
                     .w_full()
-                    .h(rems(2.0))
-                    .px_3()
+                    .h(px(28.))
+                    .px_2()
                     .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("KERNELS"),
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child("Kernels"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground.opacity(0.75))
+                                    .truncate()
+                                    .child(if running_count > 0 {
+                                        format!("{workspace_name} · {running_count} active")
+                                    } else {
+                                        workspace_name
+                                    }),
+                            ),
                     )
                     .child(
                         Button::new("compute-scan-kernels")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .icon(IconName::RefreshCw)
+                            .tooltip("Rescan Kernels")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.discover_kernels(window, cx);
                             })),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py(px(4.))
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .border_b_1()
-                    .border_color(theme.sidebar_border.opacity(0.6))
-                    .truncate()
-                    .child(format!(
-                        "Workspace: {}",
-                        shorten_home_path(&self.workspace_root)
-                    )),
             )
             .children(
                 self.workspace_python_envs
@@ -7793,13 +7863,12 @@ impl OkureShell {
                             shorten_path_for_display(&env.python_exe, &self.workspace_root);
                         h_flex()
                             .w_full()
-                            .px_3()
-                            .py(px(5.))
+                            .px_2()
+                            .py(px(6.))
                             .gap_2()
                             .justify_between()
                             .items_center()
-                            .border_b_1()
-                            .border_color(theme.sidebar_border.opacity(0.6))
+                            .rounded(px(5.))
                             .hover(|s| s.bg(theme.sidebar_accent))
                             .child(
                                 h_flex()
@@ -7818,40 +7887,24 @@ impl OkureShell {
                                         v_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .px(px(4.))
-                                                            .py(px(1.))
-                                                            .rounded(px(2.))
-                                                            .bg(palette.badge_info_bg)
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(palette.badge_info_fg)
-                                                            .child("LOCAL"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.foreground)
-                                                            .truncate()
-                                                            .child(format!(
-                                                                "Python 3 ({}: {})",
-                                                                env.kind, env.label
-                                                            )),
-                                                    ),
-                                            )
+                                            .gap(px(1.))
                                             .child(
                                                 div()
                                                     .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "Python 3 ({}: {})",
+                                                        env.kind, env.label
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
                                                     .text_color(theme.muted_foreground)
                                                     .truncate()
                                                     .child(format!(
-                                                        "{rel_python} | Missing ipykernel"
+                                                        "missing ipykernel · {rel_python}"
                                                     )),
                                             ),
                                     ),
@@ -7862,9 +7915,9 @@ impl OkureShell {
                                     .ghost()
                                     .disabled(installing)
                                     .label(if installing {
-                                        "Installing..."
+                                        "Installing…"
                                     } else {
-                                        "Install ipykernel"
+                                        "Install"
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.install_ipykernel_for_env(
@@ -7876,21 +7929,51 @@ impl OkureShell {
                             )
                     }),
             )
+            .when(
+                self.kernels.is_empty()
+                    && self
+                        .workspace_python_envs
+                        .iter()
+                        .all(|env| env.has_ipykernel),
+                |col| {
+                    col.child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("No local kernels detected."),
+                    )
+                },
+            )
             .children(self.kernels.iter().enumerate().map(|(idx, k)| {
                 let running = k.session.is_some();
                 let is_local = k
                     .spec
                     .as_ref()
                     .is_some_and(|s| is_spec_in_workspace(s, &self.workspace_root));
+                let endpoint = k.endpoint_label.as_deref().unwrap_or("local");
+                let lang = k.language.label();
+                let subtitle = if is_local {
+                    format!("local · {endpoint}")
+                } else if k
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains(&lang.to_ascii_lowercase())
+                {
+                    endpoint.to_string()
+                } else {
+                    format!("{lang} · {endpoint}")
+                };
+
                 h_flex()
                     .w_full()
-                    .px_3()
-                    .py(px(5.))
+                    .px_2()
+                    .py(px(6.))
                     .gap_2()
                     .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border.opacity(0.6))
+                    .rounded(px(5.))
                     .hover(|s| s.bg(theme.sidebar_accent))
                     .child(
                         h_flex()
@@ -7900,53 +7983,48 @@ impl OkureShell {
                             .min_w_0()
                             .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(if running {
                                 palette.badge_ok_fg
+                            } else if is_local {
+                                theme.primary.opacity(0.85)
                             } else {
-                                theme.muted_foreground
+                                theme.muted_foreground.opacity(0.55)
                             }))
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .min_w_0()
-                                            .when(is_local, |row| {
-                                                row.child(
-                                                    div()
-                                                        .px(px(4.))
-                                                        .py(px(1.))
-                                                        .rounded(px(2.))
-                                                        .bg(palette.badge_info_bg)
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(palette.badge_info_fg)
-                                                        .child("LOCAL"),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .truncate()
-                                                    .child(k.display_name.clone()),
-                                            ),
-                                    )
+                                    .gap(px(1.))
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_weight(if running {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(k.display_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .truncate()
-                                            .child(format!(
-                                                "{} | {}",
-                                                k.language.label(),
-                                                k.endpoint_label.as_deref().unwrap_or("Local")
-                                            )),
+                                            .child(subtitle),
                                     ),
                             ),
                     )
-                    .when(k.session.is_none() && k.spec.is_some(), |r| {
+                    .when(running, |r| {
+                        r.child(
+                            div()
+                                .px_1()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(palette.badge_ok_fg)
+                                .child("Active"),
+                        )
+                    })
+                    .when(!running && k.spec.is_some(), |r| {
                         r.child(
                             Button::new(("k-start", idx))
                                 .xsmall()
@@ -7960,274 +8038,391 @@ impl OkureShell {
             }))
             .child(
                 h_flex()
+                    .id("compute-remote-toggle")
                     .w_full()
+                    .mt_2()
                     .h(px(28.))
-                    .px_3()
+                    .px_2()
+                    .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("GOOGLE COLAB"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(self.colab_status.clone()),
-                    )
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.sidebar_accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.compute_remote_open = !this.compute_remote_open;
+                        cx.notify();
+                    }))
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(
-                                Button::new("colab-t4")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("T4")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.assign_colab_runtime(Accelerator::GpuT4x2, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("colab-a100")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("A100")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.assign_colab_runtime(Accelerator::GpuA100, window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(28.))
-                    .px_3()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("SSH GPU TUNNELS"),
-                    ),
-            )
-            .when(self.ssh_tunnels.is_empty(), |c| {
-                c.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(theme.sidebar_border)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Configure Campus/RunPod/Vast in Settings"),
-                )
-            })
-            .children(self.ssh_tunnels.iter().enumerate().map(|(idx, t)| {
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .py(px(5.))
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border.opacity(0.6))
-                    .child(
-                        v_flex()
+                            .items_center()
                             .min_w_0()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child(t.profile.name.clone()),
+                                Icon::new(if remote_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(12.))
+                                .text_color(theme.muted_foreground),
                             )
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child(t.status_message.clone()),
+                                    .child("Remote & Cloud"),
                             ),
                     )
-                    .child(
-                        Button::new(("ssh-conn", idx))
-                            .xsmall()
-                            .ghost()
-                            .label(if t.is_running { "Active" } else { "Connect" })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.connect_ssh_tunnel(idx, window, cx);
-                            })),
-                    )
-            }))
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(28.))
-                    .px_3()
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("KAGGLE OVERNIGHT"),
-                    )
-                    .child(
-                        Button::new("kaggle-poll")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("Poll Kaggle Jobs")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.poll_kaggle_jobs(window, cx);
-                            })),
-                    ),
+                    .when(remote_active_count > 0, |row| {
+                        row.child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(palette.badge_ok_fg)
+                                .child(format!("{remote_active_count}")),
+                        )
+                    }),
             )
-            .when(self.jobs.is_empty(), |c| {
-                c.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("No overnight Kaggle jobs yet."),
+            .when(remote_open, |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .pl(px(12.))
+                        .pr_1()
+                        .pt_1()
+                        .gap_2()
+                        // Google Colab
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py(px(4.))
+                                .justify_between()
+                                .items_center()
+                                .rounded(px(5.))
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child("Google Colab"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(self.colab_status.clone()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            Button::new("colab-t4")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("T4")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.assign_colab_runtime(
+                                                        Accelerator::GpuT4x2,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("colab-a100")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("A100")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.assign_colab_runtime(
+                                                        Accelerator::GpuA100,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                        // SSH GPU Tunnels
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child("SSH Tunnels"),
+                                        )
+                                        .when(self.ssh_tunnels.is_empty(), |row| {
+                                            row.child(
+                                                Button::new("ssh-open-settings")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Configure")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.open_settings_tab(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .children(self.ssh_tunnels.iter().enumerate().map(|(idx, t)| {
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .py(px(4.))
+                                        .justify_between()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .hover(|s| s.bg(theme.sidebar_accent))
+                                        .child(
+                                            v_flex()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(t.profile.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(theme.muted_foreground)
+                                                        .truncate()
+                                                        .child(t.status_message.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("ssh-conn", idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(if t.is_running {
+                                                    "Active"
+                                                } else {
+                                                    "Connect"
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.connect_ssh_tunnel(idx, window, cx);
+                                                    },
+                                                )),
+                                        )
+                                })),
+                        )
+                        // Kaggle Overnight
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child("Kaggle Overnight"),
+                                        )
+                                        .child(
+                                            Button::new("kaggle-poll")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip("Poll Kaggle Jobs")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.poll_kaggle_jobs(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .when(self.jobs.is_empty(), |c| {
+                                    c.child(
+                                        div()
+                                            .px_2()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child("No jobs yet"),
+                                    )
+                                })
+                                .children(self.jobs.iter().enumerate().map(|(idx, job)| {
+                                    let job_logs = job.clone();
+                                    let job_pull = job.clone();
+                                    let job_chain = job.clone();
+                                    let job_cancel = job.clone();
+                                    v_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .py(px(5.))
+                                        .gap_1()
+                                        .rounded(px(5.))
+                                        .hover(|s| s.bg(theme.sidebar_accent))
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(job.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(palette.badge_info_fg)
+                                                        .child(job_status_label(job.status)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    job.remote_ref,
+                                                    job.accelerator.label()
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap(px(2.))
+                                                .child(
+                                                    Button::new(("job-pull", idx))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Pull")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.pull_job_artifacts(
+                                                                    job_pull.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("job-logs", idx))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Logs")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.fetch_job_logs(
+                                                                    job_logs.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("job-chain", idx))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Chain")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.chain_resume_job(
+                                                                    job_chain.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .when(!job.status.is_terminal(), |r| {
+                                                    r.child(
+                                                        Button::new(("job-cancel", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.cancel_job(
+                                                                        job_cancel.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                })),
+                        ),
                 )
             })
-            .children(self.jobs.iter().enumerate().map(|(idx, job)| {
-                let job_logs = job.clone();
-                let job_pull = job.clone();
-                let job_chain = job.clone();
-                let job_cancel = job.clone();
-                v_flex()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border.opacity(0.6))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(job.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.badge_info_fg)
-                                    .child(job_status_label(job.status)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{} | {}", job.remote_ref, job.accelerator.label())),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(px(2.))
-                            .child(
-                                Button::new(("job-pull", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Pull")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pull_job_artifacts(job_pull.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("job-logs", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Logs")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.fetch_job_logs(job_logs.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("job-chain", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Chain")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.chain_resume_job(job_chain.clone(), window, cx);
-                                    })),
-                            )
-                            .when(!job.status.is_terminal(), |r| {
-                                r.child(
-                                    Button::new(("job-cancel", idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.cancel_job(job_cancel.clone(), window, cx);
-                                        })),
-                                )
-                            }),
-                    )
-            }))
     }
 
     fn render_models_sidebar(
         &self,
         theme: &gpui_kit::component::theme::Theme,
-        _palette: &OkurePalette,
+        palette: &OkurePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let count = self.workspace_scan.model_files.len();
         v_flex()
             .size_full()
+            .px_2()
+            .pt_2()
+            .pb_3()
+            .gap(px(2.))
             .overflow_y_scrollbar()
             .child(
                 h_flex()
                     .w_full()
-                    .h(rems(2.0))
-                    .px_3()
+                    .h(px(28.))
+                    .px_2()
+                    .justify_between()
                     .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("MODELS (.dit / .gguf / .safetensors)"),
-                    ),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Models"),
+                    )
+                    .when(count > 0, |row| {
+                        row.child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground.opacity(0.75))
+                                .child(format!("{count}")),
+                        )
+                    }),
             )
-            .when(self.workspace_scan.model_files.is_empty(), |col| {
+            .when(count == 0, |col| {
                 col.child(
                     div()
-                        .px_3()
+                        .px_2()
                         .py_2()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("No .dit, .gguf, or .safetensors files in workspace."),
+                        .child("No model files (.dit, .gguf, .safetensors)"),
                 )
             })
             .children(
@@ -8241,15 +8436,35 @@ impl OkureShell {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
+                        let rel_parent = path
+                            .parent()
+                            .and_then(|parent| {
+                                parent
+                                    .strip_prefix(&self.workspace_root)
+                                    .ok()
+                                    .map(|rel| rel.to_string_lossy().into_owned())
+                                    .or_else(|| Some(shorten_home_path(parent)))
+                            })
+                            .filter(|s| !s.is_empty());
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let dot_color = match ext.as_str() {
+                            "dit" => theme.primary.opacity(0.9),
+                            "gguf" => palette.badge_info_fg,
+                            "safetensors" => palette.badge_ok_fg,
+                            _ => theme.muted_foreground.opacity(0.6),
+                        };
                         h_flex()
                             .id(("model-item", idx))
                             .w_full()
-                            .px_3()
-                            .py(px(5.))
+                            .px_2()
+                            .py(px(6.))
                             .gap_2()
                             .items_center()
-                            .border_b_1()
-                            .border_color(theme.sidebar_border.opacity(0.6))
+                            .rounded(px(5.))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.sidebar_accent))
                             .on_mouse_down(
@@ -8258,10 +8473,12 @@ impl OkureShell {
                                     this.open_file(p.clone(), PaneTarget::Left, window, cx);
                                 }),
                             )
-                            .child(IconName::Bot)
+                            .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(dot_color))
                             .child(
                                 v_flex()
+                                    .flex_1()
                                     .min_w_0()
+                                    .gap(px(1.))
                                     .child(
                                         div()
                                             .text_xs()
@@ -8269,13 +8486,15 @@ impl OkureShell {
                                             .truncate()
                                             .child(name),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(path.display().to_string()),
-                                    ),
+                                    .when_some(rel_parent, |col, dir| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(dir),
+                                        )
+                                    }),
                             )
                     }),
             )
@@ -8295,9 +8514,9 @@ impl OkureShell {
         h_flex()
             .id((id_prefix, idx))
             .w_full()
-            .h(px(if subtitle.is_some() { 30. } else { 22. }))
-            .px_3()
-            .justify_between()
+            .h(px(if subtitle.is_some() { 34. } else { 26. }))
+            .px_2()
+            .rounded(px(5.))
             .items_center()
             .cursor_pointer()
             .hover(|s| s.bg(theme.sidebar_accent))
@@ -8321,7 +8540,8 @@ impl OkureShell {
                     .gap_2()
                     .items_center()
                     .min_w_0()
-                    .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(dot_color))
+                    .pl_3()
+                    .child(div().w(px(5.)).h(px(5.)).rounded(px(3.)).bg(dot_color))
                     .child(
                         v_flex()
                             .min_w_0()
@@ -8335,19 +8555,13 @@ impl OkureShell {
                             .when_some(subtitle, |col, sub| {
                                 col.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(10.5))
                                         .text_color(theme.muted_foreground)
                                         .truncate()
                                         .child(sub),
                                 )
                             }),
                     ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("+"),
             )
     }
 
@@ -8359,77 +8573,100 @@ impl OkureShell {
     ) -> impl IntoElement {
         let catalog = NodeCatalog::builtin();
         let query = self.node_search_input.read(cx).value().trim().to_string();
-        let total_count = catalog.all().len();
 
         let mut panel = v_flex()
             .size_full()
+            .px_2()
+            .pt_2()
+            .pb_3()
+            .gap(px(2.))
             .overflow_y_scrollbar()
             .child(
-                h_flex()
+                div()
                     .w_full()
-                    .h(rems(2.0))
-                    .px_3()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child("STARTER PIPELINES"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap(px(2.))
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .children(
+                    .pb_2()
+                    .child(Input::new(&self.node_search_input).xsmall()),
+            );
+
+        if query.is_empty() {
+            // Collapsible starters group (collapsed by default to keep palette calm)
+            panel = panel
+                .child(
+                    h_flex()
+                        .id("node-starters-toggle")
+                        .w_full()
+                        .h(px(28.))
+                        .px_2()
+                        .justify_between()
+                        .items_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.sidebar_accent))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.starters_open = !this.starters_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(if self.starters_open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(12.))
+                                    .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child("Starters"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground.opacity(0.65))
+                                .child("5"),
+                        ),
+                )
+                .when(self.starters_open, |col| {
+                    col.children(
                         [
                             (
                                 "tpl-quick-demo",
-                                "Quick Demo (4 Nodes)",
-                                "Sample data -> Ridge -> score",
+                                "Quick Demo",
                                 WelcomeStarterKind::QuickDemo,
                             ),
                             (
                                 "tpl-classical",
                                 "Classical ML (Ridge)",
-                                "Full tabular regression + .dit save",
                                 WelcomeStarterKind::ClassicalMl,
                             ),
                             (
                                 "tpl-clustering",
                                 "Clustering (KMeans)",
-                                "Group unlabeled rows into clusters",
                                 WelcomeStarterKind::Clustering,
                             ),
-                            (
-                                "tpl-qlora",
-                                "QLoRA Fine-Tune",
-                                "NF4 LLM adapter fine-tuning",
-                                WelcomeStarterKind::Qlora,
-                            ),
-                            (
-                                "tpl-rl",
-                                "RL CartPole PPO",
-                                "Train RL agent + reward curve",
-                                WelcomeStarterKind::RlCartPole,
-                            ),
+                            ("tpl-qlora", "QLoRA Fine-Tune", WelcomeStarterKind::Qlora),
+                            ("tpl-rl", "RL CartPole PPO", WelcomeStarterKind::RlCartPole),
                         ]
                         .into_iter()
-                        .map(|(id, title, subtitle, kind)| {
-                            v_flex()
+                        .map(|(id, title, kind)| {
+                            h_flex()
                                 .id(id)
                                 .w_full()
+                                .h(px(26.))
                                 .px_2()
-                                .py(px(5.))
-                                .gap(px(1.))
-                                .rounded(px(4.))
+                                .pl(px(22.))
+                                .items_center()
+                                .rounded(px(5.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.sidebar_accent))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -8451,48 +8688,15 @@ impl OkureShell {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .truncate()
                                         .child(title),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.muted_foreground)
-                                        .truncate()
-                                        .child(subtitle),
-                                )
                         }),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(28.))
-                    .px_3()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.muted_foreground)
-                            .child(format!("NODE PALETTE ({total_count})")),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(Input::new(&self.node_search_input).xsmall()),
-            );
+                    )
+                })
+                .child(div().w_full().h(px(6.)));
 
-        if query.is_empty() {
             let mut global_idx = 0usize;
             for (g_ix, (group_name, items)) in catalog.groups().into_iter().enumerate() {
                 let is_open = self.expanded_node_groups.contains(group_name);
@@ -8502,14 +8706,12 @@ impl OkureShell {
                     h_flex()
                         .id(("node-grp", g_ix))
                         .w_full()
-                        .h(px(24.))
+                        .h(px(28.))
                         .px_2()
                         .justify_between()
                         .items_center()
+                        .rounded(px(5.))
                         .cursor_pointer()
-                        .bg(theme.sidebar_accent.opacity(0.35))
-                        .border_b_1()
-                        .border_color(theme.sidebar_border)
                         .hover(|s| s.bg(theme.sidebar_accent))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.expanded_node_groups.contains(&group_key) {
@@ -8536,16 +8738,21 @@ impl OkureShell {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_open {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
                                         .truncate()
                                         .child(group_name.to_string()),
                                 ),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground.opacity(0.65))
                                 .child(format!("{count}")),
                         ),
                 );
@@ -8563,8 +8770,8 @@ impl OkureShell {
             if matches.is_empty() {
                 panel = panel.child(
                     div()
-                        .px_3()
-                        .py_3()
+                        .px_2()
+                        .py_6()
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child("No matching nodes"),
@@ -10075,111 +10282,97 @@ impl OkureShell {
                         })
                         .child(preflight_block)
                 }
-                _ => panel
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .h(px(28.))
-                            .px_3()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(theme.sidebar_border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child("VARIABLE EXPLORER"),
-                            ),
-                    )
-                    .when(self.active_variables.is_empty(), |p| {
-                        p.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Run a Notebook cell to inspect live Python / R / Julia / Rust variables."),
-                        )
-                    })
-                    .when(!self.active_variables.is_empty(), |p| {
-                        p.child(
+                _ => {
+                    let var_count = self.active_variables.len();
+                    panel
+                        .px_2()
+                        .pt_2()
+                        .pb_3()
+                        .gap(px(2.))
+                        .child(
                             h_flex()
                                 .w_full()
-                                .h(px(22.))
-                                .px_3()
-                                .gap_2()
+                                .h(px(28.))
+                                .px_2()
+                                .justify_between()
                                 .items_center()
-                                .border_b_1()
-                                .border_color(theme.sidebar_border)
-                                .bg(theme.table_head)
                                 .child(
                                     div()
-                                        .w(px(80.))
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.muted_foreground)
-                                        .child("Name"),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(64.))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.muted_foreground)
-                                        .child("Type"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.muted_foreground)
-                                        .child("Value"),
-                                ),
-                        )
-                        .children(self.active_variables.iter().map(|v| {
-                            let type_label = match &v.shape {
-                                Some(sh) => format!("{} {sh}", v.type_name),
-                                None => v.type_name.clone(),
-                            };
-                            h_flex()
-                                .w_full()
-                                .h(px(22.))
-                                .px_3()
-                                .gap_2()
-                                .items_center()
-                                .border_b_1()
-                                .border_color(theme.sidebar_border.opacity(0.55))
-                                .child(
-                                    div()
-                                        .w(px(80.))
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
-                                        .truncate()
-                                        .child(v.name.clone()),
+                                        .child("Variables"),
                                 )
-                                .child(
-                                    div()
-                                        .w(px(64.))
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .truncate()
-                                        .child(type_label),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .truncate()
-                                        .child(v.preview.clone()),
-                                )
-                        }))
-                    }),
+                                .when(var_count > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted_foreground.opacity(0.75))
+                                            .child(format!("{var_count}")),
+                                    )
+                                }),
+                        )
+                        .when(self.active_variables.is_empty(), |p| {
+                            p.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Run a cell to inspect live variables."),
+                            )
+                        })
+                        .when(!self.active_variables.is_empty(), |p| {
+                            p.children(self.active_variables.iter().map(|v| {
+                                let type_label = match &v.shape {
+                                    Some(sh) => format!("{} {sh}", v.type_name),
+                                    None => v.type_name.clone(),
+                                };
+                                v_flex()
+                                    .w_full()
+                                    .px_2()
+                                    .py(px(5.))
+                                    .gap(px(2.))
+                                    .rounded(px(5.))
+                                    .hover(|s| s.bg(theme.sidebar_accent))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(v.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.muted_foreground.opacity(0.8))
+                                                    .child(type_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(v.preview.clone()),
+                                    )
+                            }))
+                        })
+                }
             })
     }
 
@@ -12196,27 +12389,7 @@ fn format_picked_path(chosen: &Path, base_dir: &Path) -> String {
 }
 
 fn param_enum_choices(kind: &str, key: &str) -> &'static [&'static str] {
-    match (kind, key) {
-        (_, "device") => &["cpu", "cuda"],
-        (_, "task") | ("CsvParquetLoader", "synthetic_task") => &["regression", "classification"],
-        ("CsvParquetLoader", "format") => &["auto", "csv", "parquet"],
-        ("QuantizeNode", "quant_type") => &["NF4", "Q4_K", "BF16"],
-        ("TrainLoRANode", "optimizer") => &["AdamW8bit", "Muon", "AdamW"],
-        ("RlEnvNode", "env_kind") => &["CartPole", "Pendulum", "GridWorld"],
-        ("RlAgentNode", "algorithm") => &[
-            "PPO",
-            "DQN",
-            "DoubleDQN",
-            "DuelingDQN",
-            "A2C",
-            "REINFORCE",
-            "SAC",
-            "TD3",
-        ],
-        ("RlTabularAgentNode", "algorithm") => &["QLearning", "SARSA", "ExpectedSARSA"],
-        (_, "kernel") => &["rbf", "linear", "poly"],
-        _ => &[],
-    }
+    okure_canvas_ui::param_enum_choices(kind, key)
 }
 
 fn kv_line(k: &str, v: String, theme: &gpui_kit::component::theme::Theme) -> gpui_kit::AnyElement {
@@ -12455,20 +12628,153 @@ fn format_kernel_endpoint_label(spec: &KernelSpecInfo, workspace_root: &Path) ->
         if let Some(path) = target {
             return shorten_path_for_display(&path, workspace_root);
         }
-        return "Workspace env".to_string();
+        return "workspace".to_string();
     }
 
-    if let Some(ref hint) = spec.environment_hint {
-        if let Some(exe) = spec.argv.first() {
-            return format!("Global ({hint}) | {}", shorten_home_path(Path::new(exe)));
+    if let Some(exe) = spec.argv.first() {
+        return shorten_home_path(Path::new(exe));
+    }
+
+    spec.environment_hint
+        .clone()
+        .unwrap_or_else(|| "global".to_string())
+}
+
+fn short_git_ref_label(refs: &[String]) -> Option<String> {
+    for raw in refs {
+        if let Some(branch) = raw.strip_prefix("HEAD -> ") {
+            let trimmed = branch.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
-        return format!("Global ({hint})");
     }
+    for raw in refs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "HEAD" || trimmed.starts_with("origin/HEAD") {
+            continue;
+        }
+        if let Some(tag) = trimmed.strip_prefix("tag: ") {
+            return Some(tag.trim().to_string());
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
 
-    spec.argv
-        .first()
-        .map(|exe| format!("Global | {}", shorten_home_path(Path::new(exe))))
-        .unwrap_or_else(|| "Global ZMQ".to_string())
+fn git_graph_lane_color(color_idx: usize, is_dark: bool) -> Hsla {
+    const DARK_LANES: [(f32, f32, f32); 6] = [
+        (0.71, 0.62, 0.64), // violet (main)
+        (0.47, 0.56, 0.54), // teal
+        (0.36, 0.54, 0.54), // emerald
+        (0.62, 0.62, 0.62), // indigo-blue
+        (0.08, 0.72, 0.58), // ochre
+        (0.84, 0.54, 0.64), // orchid
+    ];
+    const LIGHT_LANES: [(f32, f32, f32); 6] = [
+        (0.71, 0.54, 0.46), // violet (main)
+        (0.47, 0.62, 0.36), // teal
+        (0.36, 0.56, 0.36), // emerald
+        (0.62, 0.58, 0.46), // indigo-blue
+        (0.08, 0.74, 0.42), // ochre
+        (0.84, 0.52, 0.46), // orchid
+    ];
+    let palette = if is_dark { &DARK_LANES } else { &LIGHT_LANES };
+    let (h, s, l) = palette[color_idx % palette.len()];
+    hsla(h, s, l, 1.0)
+}
+
+fn render_git_graph_cell(
+    row: GitGraphRow,
+    width: f32,
+    height: f32,
+    is_dark: bool,
+    surface_bg: Hsla,
+) -> AnyElement {
+    canvas(
+        move |_, _, _| {},
+        move |bounds: Bounds<gpui_kit::Pixels>, _, window, _| {
+            let origin_x: f32 = bounds.origin.x.into();
+            let origin_y: f32 = bounds.origin.y.into();
+            let h: f32 = bounds.size.height.into();
+            let lane_x = |lane: usize| origin_x + 8.0 + (lane.min(5) as f32) * 12.0;
+            let top = origin_y;
+            let mid = origin_y + h * 0.5;
+            let bot = origin_y + h;
+
+            for &(lane, c_idx) in &row.pass_through {
+                let x = lane_x(lane);
+                let mut builder = PathBuilder::stroke(px(1.5));
+                builder.move_to(point(px(x), px(top)));
+                builder.line_to(point(px(x), px(bot)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, git_graph_lane_color(c_idx, is_dark));
+                }
+            }
+
+            for &(from_lane, to_lane, c_idx) in &row.in_edges {
+                let x0 = lane_x(from_lane);
+                let x1 = lane_x(to_lane);
+                let mut builder = PathBuilder::stroke(px(1.5));
+                builder.move_to(point(px(x0), px(top)));
+                if from_lane != to_lane {
+                    builder.line_to(point(px(x0), px(top + 2.0)));
+                }
+                builder.line_to(point(px(x1), px(mid)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, git_graph_lane_color(c_idx, is_dark));
+                }
+            }
+
+            for &(from_lane, to_lane, c_idx) in &row.out_edges {
+                let x0 = lane_x(from_lane);
+                let x1 = lane_x(to_lane);
+                let mut builder = PathBuilder::stroke(px(1.5));
+                builder.move_to(point(px(x0), px(mid)));
+                if from_lane != to_lane {
+                    builder.line_to(point(px(x1), px(bot - 2.0)));
+                }
+                builder.line_to(point(px(x1), px(bot)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, git_graph_lane_color(c_idx, is_dark));
+                }
+            }
+
+            let cx = lane_x(row.lane);
+            let dot_color = git_graph_lane_color(row.color_idx, is_dark);
+            if row.is_head {
+                let r = 4.25;
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(cx - r), px(mid - r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
+                    Corners::all(px(r)),
+                    surface_bg,
+                    Edges::all(px(2.0)),
+                    dot_color,
+                    Default::default(),
+                ));
+            } else {
+                let r = 3.5;
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(cx - r), px(mid - r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
+                    Corners::all(px(r)),
+                    dot_color,
+                    Edges::all(px(1.0)),
+                    surface_bg,
+                    Default::default(),
+                ));
+            }
+        },
+    )
+    .w(px(width))
+    .h(px(height))
+    .flex_shrink_0()
+    .into_any_element()
 }
 
 fn suggest_new_notebook_filename(dir: &Path) -> String {

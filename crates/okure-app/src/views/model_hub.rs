@@ -52,6 +52,7 @@ pub struct ModelHubView {
     lora_path_input: Entity<InputState>,
     lora_enabled: bool,
     lora_params: usize,
+    lora_panel_open: bool,
     prompt_input: Entity<InputState>,
     chat_turns: Vec<ChatTurn>,
     generating: bool,
@@ -67,11 +68,10 @@ impl EventEmitter<ModelHubViewEvent> for ModelHubView {}
 impl ModelHubView {
     /// Creates a [`ModelHubView`] inspecting `model_path` via Tokio `spawn_blocking`.
     pub fn new(model_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let lora_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Optional LoRA adapter .dit path...")
-        });
-        let prompt_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Ask the local ochreml CausalLM..."));
+        let lora_path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("LoRA adapter .dit path..."));
+        let prompt_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Ask the local model..."));
         let sub = cx.subscribe_in(&prompt_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.send_prompt(window, cx);
@@ -89,6 +89,7 @@ impl ModelHubView {
             lora_path_input,
             lora_enabled: false,
             lora_params: 0,
+            lora_panel_open: false,
             prompt_input,
             chat_turns: Vec::new(),
             generating: false,
@@ -431,135 +432,185 @@ impl Render for ModelHubView {
                         col.child(render_model_details(&info, &theme, &palette))
                     }),
             )
-            .child(
-                // Right: Local LLM Chat Playground
+            .child({
+                let is_loaded = self.llm_session.is_some();
+                let show_lora = self.lora_panel_open || self.lora_params > 0;
+                // Right: Minimalist Local LLM Playground
                 v_flex()
-                    .w(px(368.))
+                    .w(px(360.))
                     .flex_none()
                     .h_full()
                     .border_l_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .gap_2()
                     .child(
                         h_flex()
                             .w_full()
-                            .pb_1()
-                            .border_b_1()
-                            .border_color(theme.border)
+                            .h(px(28.))
                             .justify_between()
                             .items_center()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child("LOCAL LLM PLAYGROUND"),
-                            )
-                            .when_some(self.tokens_per_sec, |row, tps| {
-                                row.child(
-                                    div()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
-                                        .text_color(palette.badge_ok_fg)
-                                        .child(format!(
-                                            "{tps:.1} tok/s | TTFT {:.0}ms",
-                                            self.ttft_ms.unwrap_or(0.0)
-                                        )),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(self.llm_status.clone()),
-                    )
-                    .child(
-                        // LoRA attach & toggle bar
-                        v_flex()
-                            .w_full()
-                            .py_2()
-                            .gap_2()
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .child(
                                 h_flex()
-                                    .w_full()
-                                    .gap_2()
+                                    .gap(px(6.))
                                     .items_center()
+                                    .min_w_0()
+                                    .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(
+                                        if is_loaded {
+                                            palette.badge_ok_fg
+                                        } else {
+                                            theme.muted_foreground.opacity(0.5)
+                                        },
+                                    ))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .child(Input::new(&self.lora_path_input).xsmall()),
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Playground"),
                                     )
-                                    .child(
-                                        Button::new("lora-attach")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Attach LoRA")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.attach_lora(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        Switch::new("lora-toggle")
-                                            .small()
-                                            .checked(self.lora_enabled)
-                                            .label("Enable LoRA Adapter")
-                                            .on_change(cx.listener(|this, checked, window, cx| {
-                                                this.toggle_lora(*checked, window, cx);
-                                            })),
-                                    )
-                                    .when(self.lora_params > 0, |r| {
-                                        r.child(
+                                    .when_some(self.tokens_per_sec, |row, tps| {
+                                        row.child(
                                             div()
                                                 .font_family(theme.mono_font_family.clone())
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("{} params", self.lora_params)),
+                                                .text_size(px(10.5))
+                                                .text_color(palette.badge_ok_fg)
+                                                .child(format!(
+                                                    "{tps:.1} tok/s · {:.0}ms",
+                                                    self.ttft_ms.unwrap_or(0.0)
+                                                )),
                                         )
                                     }),
+                            )
+                            .child(
+                                Button::new("lora-panel-toggle")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if self.lora_params > 0 {
+                                        "LoRA · on"
+                                    } else {
+                                        "LoRA"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.lora_panel_open = !this.lora_panel_open;
+                                        cx.notify();
+                                    })),
                             ),
                     )
+                    .when(show_lora, |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .p_2()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .bg(theme.background)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&self.lora_path_input).xsmall()),
+                                        )
+                                        .child(
+                                            Button::new("lora-attach")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Attach")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.attach_lora(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            Switch::new("lora-toggle")
+                                                .small()
+                                                .checked(self.lora_enabled)
+                                                .label("Enable LoRA")
+                                                .on_change(cx.listener(
+                                                    |this, checked, window, cx| {
+                                                        this.toggle_lora(*checked, window, cx);
+                                                    },
+                                                )),
+                                        )
+                                        .when(self.lora_params > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("{} params", self.lora_params)),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
                     .child(
-                        // Chat transcript
+                        // Borderless chat transcript
                         v_flex()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .py_1()
-                            .gap_2()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .rounded(px(4.))
+                            .py_2()
+                            .gap_3()
                             .overflow_y_scrollbar()
+                            .when(self.chat_turns.is_empty(), |col| {
+                                col.justify_center().items_center().child(
+                                    v_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_4()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(if self.llm_loading {
+                                                    "Loading model weights…".to_string()
+                                                } else if is_loaded {
+                                                    "Ready. Send a prompt below.".to_string()
+                                                } else {
+                                                    self.llm_status.clone()
+                                                }),
+                                        )
+                                        .when(!is_loaded && !self.llm_loading, |box_el| {
+                                            box_el.child(
+                                                Button::new("playground-load-model")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Load into Chat")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.load_into_chat(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
                             .children(self.chat_turns.iter().map(|turn| {
                                 let is_user = turn.role == "user";
                                 v_flex()
                                     .w_full()
                                     .px_2()
-                                    .py_1()
-                                    .gap_1()
-                                    .border_l_2()
-                                    .border_color(if is_user {
-                                        palette.ochre_accent
-                                    } else {
-                                        theme.border
-                                    })
+                                    .py(px(4.))
+                                    .gap(px(2.))
+                                    .rounded(px(6.))
+                                    .when(is_user, |card| card.bg(theme.sidebar_accent))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(if is_user {
                                                 palette.ochre_accent
                                             } else {
@@ -578,14 +629,18 @@ impl Render for ModelHubView {
                     .child(
                         h_flex()
                             .w_full()
-                            .gap_2()
+                            .gap_1()
                             .items_center()
-                            .child(div().flex_1().child(Input::new(&self.prompt_input).small()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.prompt_input).xsmall()),
+                            )
                             .child(if self.generating {
                                 Button::new("llm-stop")
-                                    .small()
+                                    .xsmall()
                                     .danger()
-                                    .icon(IconName::Square)
                                     .label("Stop")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_generation(cx);
@@ -594,14 +649,13 @@ impl Render for ModelHubView {
                                 Button::new("llm-send")
                                     .xsmall()
                                     .outline()
-                                    .icon(IconName::Play)
                                     .label("Send")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send_prompt(window, cx);
                                     }))
                             }),
-                    ),
-            )
+                    )
+            })
     }
 }
 
