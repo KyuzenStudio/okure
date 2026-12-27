@@ -17,11 +17,18 @@ pub use okure_canvas::{
     NodeSpec, NodeStatus, NodeTemplate, PortDirection, PortSpec, PortType, PreflightReport,
 };
 pub use state::{
-    CanvasViewportState, DEFAULT_NODE_WIDTH, GRID_SPACING_WORLD, MAX_ZOOM, MIN_ZOOM,
-    NODE_BOTTOM_PADDING, NODE_HEADER_HEIGHT, NODE_PREVIEW_HEIGHT, PORT_DRAW_RADIUS_WORLD,
-    PORT_HIT_RADIUS_WORLD, PORT_ROW_HEIGHT, PendingWire, PortHit, WorldRect, bezier_control_points,
-    find_port_anchor_world, input_port_anchor_world, node_bounds_world, node_size_world,
-    output_port_anchor_world,
+    CanvasViewportState, DEFAULT_NODE_WIDTH, EXPAND_ROW_HEIGHT, GRID_SPACING_WORLD,
+    MAX_COLLAPSED_PARAMS, MAX_ZOOM, MIN_INLINE_PARAM_ZOOM, MIN_ZOOM, NODE_BOTTOM_PADDING,
+    NODE_HEADER_HEIGHT, NODE_PREVIEW_HEIGHT, PARAM_ROW_HEIGHT, PARAM_SECTION_GAP,
+    PARAM_VALUE_SPLIT, PORT_DRAW_RADIUS_WORLD, PORT_HIT_RADIUS_WORLD, PORT_ROW_HEIGHT, ParamHit,
+    ParamWidgetAction, PendingWire, PortHit, WorldRect, bezier_control_points,
+    expand_toggle_rect_world, find_port_anchor_world, format_param_value, input_port_anchor_world,
+    is_path_param_key, node_bounds_world, node_bounds_world_expanded,
+    node_bounds_world_with_footer, node_header_run_rect_world, node_size_world,
+    node_size_world_expanded, node_size_world_with_footer, ordered_node_param_keys,
+    output_port_anchor_world, param_enum_choices, param_row_rect_world, param_section_top_world,
+    param_value_rect_world, parse_inline_param_value, pretty_param_label,
+    preview_section_top_world, snap_world_pos, step_numeric_value, visible_param_keys,
 };
 
 #[cfg(test)]
@@ -263,5 +270,131 @@ mod tests {
         let empty = CanvasGraph::new("Empty");
         vp.fit_to_graph(&empty, viewport_size, padding);
         assert_eq!(vp, CanvasViewportState::new());
+    }
+
+    #[test]
+    fn hit_test_edge_marquee_and_snap_helpers_work() {
+        let catalog = NodeCatalog::builtin();
+        let mut graph = CanvasGraph::new("Interaction Test");
+        let n1 = graph
+            .add_node(catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap())
+            .unwrap();
+        let n2 = graph
+            .add_node(catalog.instantiate("StandardScaler", [320.0, 0.0]).unwrap())
+            .unwrap();
+        let edge_id = graph.connect(n1, "data", n2, "data").unwrap();
+
+        let vp = CanvasViewportState::new();
+        let start = output_port_anchor_world(graph.node(n1).unwrap(), 0).unwrap();
+        let end = input_port_anchor_world(graph.node(n2).unwrap(), 0).unwrap();
+        let mid_world = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
+        let mid_screen = vp.world_to_screen(mid_world);
+
+        assert_eq!(vp.hit_test_edge(&graph, mid_screen, 8.0), Some(edge_id));
+        assert_eq!(
+            vp.hit_test_edge(&graph, [mid_screen[0], mid_screen[1] + 80.0], 8.0),
+            None
+        );
+
+        let tl = vp.world_to_screen([-10.0, -10.0]);
+        let br1 = vp.world_to_screen([260.0, 200.0]);
+        let br_both = vp.world_to_screen([400.0, 200.0]);
+        let boxed = vp.nodes_in_screen_rect(&graph, [tl[0], tl[1], br1[0], br1[1]]);
+        assert_eq!(boxed, vec![n1]);
+        let both = vp.nodes_in_screen_rect(&graph, [tl[0], tl[1], br_both[0], br_both[1]]);
+        assert_eq!(both.len(), 2);
+
+        assert_eq!(snap_world_pos([31.2, -49.8], 20.0), [40.0, -40.0]);
+    }
+
+    #[test]
+    fn inline_param_hit_testing_stepping_and_parsing_work() {
+        let catalog = NodeCatalog::builtin();
+        let mut graph = CanvasGraph::new("Inline Params");
+        let split_id = graph
+            .add_node(catalog.instantiate("TrainTestSplit", [0.0, 0.0]).unwrap())
+            .unwrap();
+        let loader_id = graph
+            .add_node(
+                catalog
+                    .instantiate("CsvParquetLoader", [340.0, 0.0])
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let vp = CanvasViewportState::new();
+        let expanded = HashSet::new();
+
+        // TrainTestSplit has 4 params: test_size (num), shuffle (bool), stratify (bool), random_state (num)
+        let split_node = graph.node(split_id).unwrap();
+        let (vis, hidden) = visible_param_keys(split_node, false);
+        assert_eq!(vis.len(), 4);
+        assert_eq!(hidden, 0);
+        assert_eq!(vis[0], "test_size");
+
+        // Hit-test minus, center (edit), and plus on test_size row
+        let val_rect = param_value_rect_world(split_node, 0);
+        let minus_pt = vp.world_to_screen([val_rect.x + 4.0, val_rect.center()[1]]);
+        let center_pt = vp.world_to_screen(val_rect.center());
+        let plus_pt = vp.world_to_screen([val_rect.right() - 4.0, val_rect.center()[1]]);
+        assert_eq!(
+            vp.hit_test_param(&graph, &expanded, minus_pt)
+                .map(|h| h.action),
+            Some(ParamWidgetAction::StepMinus)
+        );
+        assert_eq!(
+            vp.hit_test_param(&graph, &expanded, center_pt)
+                .map(|h| h.action),
+            Some(ParamWidgetAction::EditText)
+        );
+        assert_eq!(
+            vp.hit_test_param(&graph, &expanded, plus_pt)
+                .map(|h| h.action),
+            Some(ParamWidgetAction::StepPlus)
+        );
+
+        // CsvParquetLoader has 8 params -> collapsed shows 4 + expand toggle
+        let loader_node = graph.node(loader_id).unwrap();
+        let (loader_vis, loader_hidden) = visible_param_keys(loader_node, false);
+        assert_eq!(loader_vis.len(), MAX_COLLAPSED_PARAMS);
+        assert_eq!(loader_hidden, 4);
+        let toggle_rect = expand_toggle_rect_world(loader_node, false).unwrap();
+        let toggle_pt = vp.world_to_screen(toggle_rect.center());
+        assert_eq!(
+            vp.hit_test_param(&graph, &expanded, toggle_pt)
+                .map(|h| h.action),
+            Some(ParamWidgetAction::ToggleExpand)
+        );
+
+        // Path browse button on CsvParquetLoader's first param ("path")
+        let path_rect = param_value_rect_world(loader_node, 0);
+        let browse_pt = vp.world_to_screen([path_rect.right() - 4.0, path_rect.center()[1]]);
+        assert_eq!(
+            vp.hit_test_param(&graph, &expanded, browse_pt)
+                .map(|h| h.action),
+            Some(ParamWidgetAction::BrowsePath { is_save: false })
+        );
+
+        // Stepping & type-preserving parsing
+        assert_eq!(
+            step_numeric_value(&serde_json::json!(0.2), 1),
+            serde_json::json!(0.25)
+        );
+        assert_eq!(
+            step_numeric_value(&serde_json::json!(42), -1),
+            serde_json::json!(37)
+        );
+        assert_eq!(
+            parse_inline_param_value("0.35", &serde_json::json!(0.2)),
+            serde_json::json!(0.35)
+        );
+        assert_eq!(
+            parse_inline_param_value("[64, 32]", &serde_json::json!([32, 16])),
+            serde_json::json!([64, 32])
+        );
+        assert_eq!(
+            parse_inline_param_value("data/train.csv", &serde_json::json!("synthetic")),
+            serde_json::json!("data/train.csv")
+        );
     }
 }

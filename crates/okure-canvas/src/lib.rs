@@ -920,4 +920,94 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base_dir);
     }
+
+    #[test]
+    fn auto_layout_dag_orders_layers_left_to_right() {
+        let catalog = NodeCatalog::builtin();
+        let mut graph = CanvasGraph::new("Layout Test");
+        let n1 = graph
+            .add_node(
+                catalog
+                    .instantiate("CsvParquetLoader", [900.0, 50.0])
+                    .unwrap(),
+            )
+            .unwrap();
+        let n2 = graph
+            .add_node(
+                catalog
+                    .instantiate("StandardScaler", [100.0, 400.0])
+                    .unwrap(),
+            )
+            .unwrap();
+        let n3 = graph
+            .add_node(catalog.instantiate("Ridge", [50.0, -200.0]).unwrap())
+            .unwrap();
+        graph.connect(n1, "data", n2, "data").unwrap();
+        graph.connect(n2, "data", n3, "data").unwrap();
+
+        graph.auto_layout_dag();
+
+        let x1 = graph.node(n1).unwrap().position[0];
+        let x2 = graph.node(n2).unwrap().position[0];
+        let x3 = graph.node(n3).unwrap().position[0];
+        assert!(x1 < x2, "expected n1 ({x1}) left of n2 ({x2})");
+        assert!(x2 < x3, "expected n2 ({x2}) left of n3 ({x3})");
+    }
+
+    #[test]
+    fn duplicate_nodes_copies_params_and_internal_edges() {
+        let catalog = NodeCatalog::builtin();
+        let mut graph = CanvasGraph::new("Dup Test");
+        let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+        loader
+            .params
+            .insert("synthetic_rows".to_string(), json!(42));
+        let n1 = graph.add_node(loader).unwrap();
+        let n2 = graph
+            .add_node(catalog.instantiate("StandardScaler", [280.0, 0.0]).unwrap())
+            .unwrap();
+        let n3 = graph
+            .add_node(catalog.instantiate("Ridge", [560.0, 0.0]).unwrap())
+            .unwrap();
+        graph.connect(n1, "data", n2, "data").unwrap();
+        graph.connect(n2, "data", n3, "data").unwrap();
+
+        let created = graph.duplicate_nodes(&[n1, n2], [32.0, 40.0]);
+        assert_eq!(created.len(), 2);
+        assert_eq!(graph.nodes.len(), 5);
+        // Only the internal edge (n1->n2) should be duplicated, not n2->n3.
+        assert_eq!(graph.edges.len(), 3);
+        let dup_loader = graph.node(created[0]).unwrap();
+        assert_eq!(dup_loader.params.get("synthetic_rows"), Some(&json!(42)));
+        assert!((dup_loader.position[0] - 32.0).abs() < 1e-4);
+        assert!((dup_loader.position[1] - 40.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn subgraph_up_to_collects_ancestors_only() {
+        let catalog = NodeCatalog::builtin();
+        let mut graph = CanvasGraph::new("Subgraph Test");
+        let n1 = graph
+            .add_node(catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap())
+            .unwrap();
+        let n2 = graph
+            .add_node(catalog.instantiate("StandardScaler", [280.0, 0.0]).unwrap())
+            .unwrap();
+        let n3 = graph
+            .add_node(catalog.instantiate("Ridge", [560.0, 0.0]).unwrap())
+            .unwrap();
+        let unrelated = graph
+            .add_node(catalog.instantiate("PCA", [280.0, 220.0]).unwrap())
+            .unwrap();
+        graph.connect(n1, "data", n2, "data").unwrap();
+        graph.connect(n2, "data", n3, "data").unwrap();
+
+        let sub = graph.subgraph_up_to(n2);
+        assert_eq!(sub.nodes.len(), 2);
+        assert!(sub.node(n1).is_some());
+        assert!(sub.node(n2).is_some());
+        assert!(sub.node(n3).is_none());
+        assert!(sub.node(unrelated).is_none());
+        assert_eq!(sub.edges.len(), 1);
+    }
 }

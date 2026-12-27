@@ -3028,6 +3028,25 @@ impl OkureShell {
         );
     }
 
+    fn prompt_save_canvas_as(
+        &mut self,
+        canvas: Entity<CanvasTabView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = suggest_new_canvas_filename(&self.workspace_root);
+        let receiver = cx.prompt_for_new_path(&self.workspace_root, Some(&suggested));
+        cx.spawn_in(window, async move |_this, cx| {
+            let Ok(Ok(Some(chosen))) = receiver.await else {
+                return;
+            };
+            canvas.update(cx, |cv, cx| {
+                cv.save_to_path(chosen, cx);
+            });
+        })
+        .detach();
+    }
+
     fn prompt_save_notebook_as(
         &mut self,
         notebook: Entity<NotebookView>,
@@ -3199,12 +3218,39 @@ impl OkureShell {
                     this.set_entity_dirty(emitter.entity_id(), *dirty);
                 }
                 CanvasTabEvent::Saved(p) => {
+                    let eid = emitter.entity_id();
+                    for tab in this.left_tabs.iter_mut().chain(this.right_tabs.iter_mut()) {
+                        if matches!(&tab.kind, TabKind::Canvas(cv) if cv.entity_id() == eid) {
+                            tab.path = Some(p.clone());
+                            if let Some(fname) = p.file_name() {
+                                tab.title = fname.to_string_lossy().into_owned().into();
+                            }
+                        }
+                    }
+                    this.rescan_workspace_tree();
                     this.status_message = format!("Saved {}", p.display());
                     this.refresh_git_status(window, cx);
                 }
+                CanvasTabEvent::SaveAsRequested => {
+                    this.prompt_save_canvas_as(emitter.clone(), window, cx);
+                }
+                CanvasTabEvent::BrowseParamPathRequested {
+                    node_id,
+                    key,
+                    is_save,
+                    current_value,
+                } => {
+                    this.browse_inspector_path(
+                        *node_id,
+                        key.clone(),
+                        *is_save,
+                        current_value.clone(),
+                        window,
+                        cx,
+                    );
+                }
                 CanvasTabEvent::SelectionChanged(node_id) => {
                     if let Some(id) = node_id {
-                        this.inspector_visible = true;
                         this.status_message = format!("Selected node {}", id);
                         let primary_param = emitter.read(cx).canvas().read(cx).with_graph(|g| {
                             g.node(*id).and_then(|node| {
@@ -12432,6 +12478,20 @@ fn suggest_new_notebook_filename(dir: &Path) -> String {
     }
     for n in 1..1000 {
         let candidate = format!("untitled_{n}.ipynb");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn suggest_new_canvas_filename(dir: &Path) -> String {
+    let first = "pipeline.ochre".to_string();
+    if !dir.join(&first).exists() {
+        return first;
+    }
+    for n in 1..1000 {
+        let candidate = format!("pipeline_{n}.ochre");
         if !dir.join(&candidate).exists() {
             return candidate;
         }

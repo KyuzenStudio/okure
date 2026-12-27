@@ -51,8 +51,15 @@ const MAX_RENDERED_ANSI_LINES: usize = 400;
 struct CachedPlotImage {
     fingerprint: u64,
     image: Arc<Image>,
-    width: f32,
-    height: f32,
+    natural_width: f32,
+    natural_height: f32,
+}
+
+#[derive(Clone)]
+struct ExpandedPlot {
+    image: Arc<Image>,
+    natural_width: f32,
+    natural_height: f32,
 }
 
 struct CachedAnsiLines {
@@ -139,6 +146,7 @@ pub struct NotebookView {
     cell_list_state: ListState,
     smooth_scroll: SmoothScrollAnimator,
     plot_cache: RefCell<HashMap<(String, usize), CachedPlotImage>>,
+    expanded_plot: Option<ExpandedPlot>,
     markdown_cache: RefCell<HashMap<String, CachedMarkdown>>,
     ansi_cache: RefCell<HashMap<(String, usize), CachedAnsiLines>>,
     lsp_manager: Option<Arc<LspManager>>,
@@ -219,6 +227,7 @@ impl NotebookView {
             cell_list_state,
             smooth_scroll: SmoothScrollAnimator::new(),
             plot_cache: RefCell::new(HashMap::new()),
+            expanded_plot: None,
             markdown_cache: RefCell::new(HashMap::new()),
             ansi_cache: RefCell::new(HashMap::new()),
             lsp_manager: None,
@@ -1561,12 +1570,24 @@ impl Render for NotebookView {
         let doc_title_for_list = doc_title.clone();
         let doc_meta_for_list = doc_meta.clone();
 
+        let viewport_w = {
+            let w = f32::from(self.cell_list_state.viewport_bounds().size.width);
+            if w > 100.0 { w } else { 1040.0 }
+        };
+        let viewport_h = {
+            let h = f32::from(self.cell_list_state.viewport_bounds().size.height);
+            if h > 100.0 { h } else { 720.0 }
+        };
+
         v_flex()
             .id("notebook-view-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                if this.focused_editor_cell_idx(window, cx).is_some() {
+                if this.expanded_plot.take().is_some() {
+                    cx.notify();
+                } else if this.focused_editor_cell_idx(window, cx).is_some() {
                     this.enter_command_mode(window, cx);
                 }
             }))
@@ -1810,23 +1831,14 @@ impl Render for NotebookView {
                                         .into_any_element()
                                 } else if item_ix <= this.cells.len() {
                                     let cell_idx = item_ix - 1;
-                                    h_flex()
-                                        .w_full()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .max_w(px(880.))
-                                                .px_6()
-                                                .pb(px(14.))
-                                                .child(this.render_cell_card(
-                                                    cell_idx,
-                                                    &theme_for_list,
-                                                    &palette_for_list,
-                                                    cx,
-                                                )),
-                                        )
-                                        .into_any_element()
+                                    this.render_cell_card(
+                                        cell_idx,
+                                        viewport_w,
+                                        &theme_for_list,
+                                        &palette_for_list,
+                                        cx,
+                                    )
+                                    .into_any_element()
                                 } else {
                                     // Quiet bottom cell-insert strip
                                     h_flex()
@@ -1887,6 +1899,86 @@ impl Render for NotebookView {
                     ))
                     .vertical_scrollbar(&self.cell_list_state),
             )
+            .when_some(self.expanded_plot.clone(), |root, plot| {
+                let max_lb_w = (viewport_w * 0.92).max(480.0);
+                let max_lb_h = (viewport_h * 0.84).max(320.0);
+                let (lb_w, lb_h) = fit_plot_dimensions(
+                    plot.natural_width,
+                    plot.natural_height,
+                    max_lb_w,
+                    max_lb_h,
+                );
+                let res_label = format!(
+                    "{:.0} × {:.0} px · Click outside or press Esc to close",
+                    plot.natural_width, plot.natural_height
+                );
+                root.child(
+                    div()
+                        .id("nb-plot-lightbox")
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.76))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.expanded_plot = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .max_w_full()
+                                .max_h_full()
+                                .p_3()
+                                .gap_2()
+                                .rounded(px(8.))
+                                .bg(palette.surface_card)
+                                .border_1()
+                                .border_color(theme.border)
+                                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(res_label),
+                                        )
+                                        .child(
+                                            Button::new("nb-plot-lightbox-close")
+                                                .small()
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close (Esc)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.expanded_plot = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div().max_w_full().overflow_x_scrollbar().child(
+                                        img(plot.image)
+                                            .w(px(lb_w))
+                                            .h(px(lb_h))
+                                            .flex_none()
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
@@ -1969,6 +2061,7 @@ impl NotebookView {
     fn render_cell_card(
         &self,
         idx: usize,
+        viewport_w: f32,
         theme: &gpui_kit::component::theme::Theme,
         palette: &OkurePalette,
         cx: &mut Context<Self>,
@@ -2103,50 +2196,74 @@ impl NotebookView {
                 || cell.error_count > 0
                 || cell.warn_count > 0);
 
+        let cell_has_image_output = cell.outputs.iter().any(|out| match out {
+            CellOutput::DisplayData { data, .. } | CellOutput::ExecuteResult { data, .. } => {
+                data.contains_key("image/png")
+                    || data.contains_key("image/jpeg")
+                    || data.contains_key("image/webp")
+                    || data.contains_key("image/svg+xml")
+            }
+            _ => false,
+        });
+        let wide_container_w = viewport_w.min(MAX_WIDE_PLOT_CONTAINER);
+        let available_plot_w = if cell_has_image_output {
+            (wide_container_w - 84.0).max(480.0)
+        } else {
+            (viewport_w.min(880.0) - 112.0).max(420.0)
+        };
+        let nb_entity = cx.entity();
+
         v_flex()
             .id(("nb-cell", idx))
             .w_full()
             .flex_none()
-            .relative()
-            .py(px(2.))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = if *hovered {
-                    Some(idx)
-                } else if this.hovered_cell == Some(idx) {
-                    None
-                } else {
-                    return;
-                };
-                if this.hovered_cell != next {
-                    this.hovered_cell = next;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.selected_cell = idx;
-                    if this
-                        .cells
-                        .get(idx)
-                        .is_some_and(|c| c.kind == CellKind::Markdown && !c.markdown_editing)
-                    {
-                        this.focus_handle.focus(window, cx);
-                    }
-                    cx.notify();
-                }),
-            )
+            .pb(px(14.))
             .child(
-                // VS Code 3px vertical left focus rail
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(2.))
-                    .bottom(px(2.))
-                    .w(px(3.))
-                    .rounded(px(2.))
-                    .bg(focus_rail_color),
-            )
+                h_flex().w_full().justify_center().child(
+                    v_flex()
+                        .id(("nb-cell-body", idx))
+                        .w_full()
+                        .max_w(px(880.))
+                        .px_6()
+                        .flex_none()
+                        .relative()
+                        .py(px(2.))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            let next = if *hovered {
+                                Some(idx)
+                            } else if this.hovered_cell == Some(idx) {
+                                None
+                            } else {
+                                return;
+                            };
+                            if this.hovered_cell != next {
+                                this.hovered_cell = next;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.selected_cell = idx;
+                                if this.cells.get(idx).is_some_and(|c| {
+                                    c.kind == CellKind::Markdown && !c.markdown_editing
+                                }) {
+                                    this.focus_handle.focus(window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            // VS Code 3px vertical left focus rail
+                            div()
+                                .absolute()
+                                .left(px(24.))
+                                .top(px(2.))
+                                .bottom(px(2.))
+                                .w(px(3.))
+                                .rounded(px(2.))
+                                .bg(focus_rail_color),
+                        )
             .map(|row| {
                 if let Some(md_text) = markdown_preview_text {
                     let preview_content = if md_text.trim().is_empty() {
@@ -2432,30 +2549,56 @@ impl NotebookView {
                             ),
                     )
                 }
-            })
+            }),
+            ))
             .when(!is_markdown_preview && has_outputs, |card| {
-                // Embedded research exhibit output block with subtle left rule
+                // Embedded research exhibit output block; widens smoothly for multi-subplot figures
+                let output_max_w = if cell_has_image_output {
+                    MAX_WIDE_PLOT_CONTAINER
+                } else {
+                    880.0
+                };
                 card.child(
-                    div().w_full().flex_none().pl(px(48.)).pr_1().pt(px(8.)).pb(px(2.)).child(
-                        v_flex()
+                    h_flex().w_full().justify_center().child(
+                        div()
                             .w_full()
-                            .pl_3()
-                            .py_1()
-                            .gap_1()
-                            .border_l_2()
-                            .border_color(theme.border.opacity(0.65))
-                            .children(cell.outputs.iter().enumerate().map(|(out_ix, out)| {
-                                render_cell_output(
-                                    out,
-                                    &cell.id,
-                                    idx,
-                                    out_ix,
-                                    Some(&self.plot_cache),
-                                    Some(&self.ansi_cache),
-                                    theme,
-                                    palette,
-                                )
-                            })),
+                            .max_w(px(output_max_w))
+                            .flex_none()
+                            .px_6()
+                            .pt(px(8.))
+                            .pb(px(2.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .when(!cell_has_image_output, |d| d.pl(px(48.)).pr_1())
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .when(!cell_has_image_output, |d| {
+                                                d.pl_3()
+                                                    .py_1()
+                                                    .border_l_2()
+                                                    .border_color(theme.border.opacity(0.65))
+                                            })
+                                            .gap_2()
+                                            .children(cell.outputs.iter().enumerate().map(
+                                                |(out_ix, out)| {
+                                                    render_cell_output(
+                                                        out,
+                                                        &cell.id,
+                                                        idx,
+                                                        out_ix,
+                                                        available_plot_w,
+                                                        Some(&self.plot_cache),
+                                                        Some(&self.ansi_cache),
+                                                        Some(&nb_entity),
+                                                        theme,
+                                                        palette,
+                                                    )
+                                                },
+                                            )),
+                                    ),
+                            ),
                     ),
                 )
             })
@@ -2493,8 +2636,9 @@ fn compute_cell_editor_height_for_rows(rows: usize, line_height: f32) -> f32 {
     ((rows as f32) * line_height + 24.0).ceil().max(64.0)
 }
 
-const MAX_PLOT_WIDTH: f32 = 720.0;
-const MAX_PLOT_HEIGHT: f32 = 420.0;
+const MAX_WIDE_PLOT_CONTAINER: f32 = 1280.0;
+const MAX_PLOT_HEIGHT: f32 = 560.0;
+const MIN_WIDE_PLOT_HEIGHT: f32 = 300.0;
 
 fn cached_plot_image(
     plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
@@ -2513,13 +2657,16 @@ fn cached_plot_image(
         && let Some(entry) = cache.borrow().get(&(cell_id.to_string(), out_idx))
         && entry.fingerprint == fingerprint
     {
-        return Some((entry.image.clone(), entry.width, entry.height));
+        return Some((
+            entry.image.clone(),
+            entry.natural_width,
+            entry.natural_height,
+        ));
     }
 
     let bytes = decode()?;
-    let (width, height) = parse_image_dimensions(format, &bytes)
-        .map(|(nw, nh)| fit_plot_dimensions(nw, nh, MAX_PLOT_WIDTH, MAX_PLOT_HEIGHT))
-        .unwrap_or((560.0, 360.0));
+    let (natural_width, natural_height) =
+        parse_image_dimensions(format, &bytes).unwrap_or((640.0, 420.0));
     let image = Arc::new(Image::from_bytes(format, bytes));
 
     if let Some(cache) = plot_cache {
@@ -2528,13 +2675,13 @@ fn cached_plot_image(
             CachedPlotImage {
                 fingerprint,
                 image: image.clone(),
-                width,
-                height,
+                natural_width,
+                natural_height,
             },
         );
     }
 
-    Some((image, width, height))
+    Some((image, natural_width, natural_height))
 }
 
 fn fit_plot_dimensions(nat_w: f32, nat_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
@@ -2545,6 +2692,33 @@ fn fit_plot_dimensions(nat_w: f32, nat_h: f32, max_w: f32, max_h: f32) -> (f32, 
     let max_h = max_h.max(1.0);
     let scale = (max_w / nat_w).min(max_h / nat_h).min(1.0);
     ((nat_w * scale).max(1.0), (nat_h * scale).max(1.0))
+}
+
+/// Computes responsive `(display_w, display_h, needs_h_scroll)` for notebook plots.
+///
+/// Wide multi-subplot figures (`aspect >= 2.0`) preserve at least `MIN_WIDE_PLOT_HEIGHT`
+/// (clamped to `nat_h`) and enable horizontal scrolling instead of shrinking labels into
+/// unreadable tiny text on narrower viewports.
+fn fit_plot_dimensions_responsive(
+    nat_w: f32,
+    nat_h: f32,
+    avail_w: f32,
+    max_h: f32,
+) -> (f32, f32, bool) {
+    if !nat_w.is_finite() || !nat_h.is_finite() || nat_w <= 0.0 || nat_h <= 0.0 {
+        return (560.0, 360.0, false);
+    }
+    let avail_w = avail_w.max(240.0);
+    let max_h = max_h.max(160.0);
+    let (fit_w, fit_h) = fit_plot_dimensions(nat_w, nat_h, avail_w, max_h);
+    let aspect = nat_w / nat_h;
+    let min_readable_h = MIN_WIDE_PLOT_HEIGHT.min(nat_h).min(max_h);
+    if aspect >= 2.0 && fit_h < min_readable_h {
+        let disp_h = min_readable_h;
+        let disp_w = (disp_h * aspect).min(nat_w).max(1.0);
+        return (disp_w, disp_h, disp_w > avail_w + 1.0);
+    }
+    (fit_w, fit_h, false)
 }
 
 fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(f32, f32)> {
@@ -2695,29 +2869,86 @@ fn parse_svg_length(raw: &str) -> Option<f32> {
     (px_val > 0.0).then_some(px_val)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_plot_frame(
     image: Arc<Image>,
-    disp_w: f32,
-    disp_h: f32,
+    nat_w: f32,
+    nat_h: f32,
+    avail_w: f32,
+    cell_idx: usize,
+    out_idx: usize,
+    nb_entity: Option<&Entity<NotebookView>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
-    div()
+    let (disp_w, disp_h, needs_h_scroll) =
+        fit_plot_dimensions_responsive(nat_w, nat_h, avail_w, MAX_PLOT_HEIGHT);
+    let img_for_lightbox = image.clone();
+    let entity_for_click = nb_entity.cloned();
+
+    let plot_el = div()
+        .id(("nb-plot-img", cell_idx * 1024 + out_idx))
+        .flex_none()
+        .cursor_pointer()
+        .when_some(entity_for_click, |el, entity| {
+            el.on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                let expanded = ExpandedPlot {
+                    image: img_for_lightbox.clone(),
+                    natural_width: nat_w,
+                    natural_height: nat_h,
+                };
+                entity.update(cx, |this, cx| {
+                    this.expanded_plot = Some(expanded);
+                    cx.notify();
+                });
+            })
+        })
+        .child(
+            img(image)
+                .w(px(disp_w))
+                .h(px(disp_h))
+                .flex_none()
+                .object_fit(ObjectFit::Contain),
+        );
+
+    let frame_inner = if needs_h_scroll {
+        div()
+            .w_full()
+            .overflow_x_scrollbar()
+            .child(h_flex().w(px(disp_w)).child(plot_el))
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .justify_center()
+            .child(plot_el)
+            .into_any_element()
+    };
+
+    v_flex()
         .w_full()
         .flex_none()
         .p_2()
+        .gap_1()
         .rounded(px(6.))
         .bg(palette.surface_card)
         .border_1()
         .border_color(theme.border.opacity(0.6))
         .overflow_hidden()
+        .child(frame_inner)
         .child(
-            img(image)
-                .w(px(disp_w))
-                .h(px(disp_h))
-                .max_w_full()
-                .flex_none()
-                .object_fit(ObjectFit::Contain),
+            h_flex().w_full().justify_end().child(
+                div()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(px(10.))
+                    .text_color(theme.muted_foreground.opacity(0.75))
+                    .child(if needs_h_scroll {
+                        format!("{nat_w:.0}×{nat_h:.0} · scroll ↔ or click to expand")
+                    } else {
+                        format!("{nat_w:.0}×{nat_h:.0} · click to expand")
+                    }),
+            ),
         )
         .into_any_element()
 }
@@ -2755,8 +2986,10 @@ fn render_cell_output(
     cell_id: &str,
     cell_idx: usize,
     out_idx: usize,
+    available_plot_w: f32,
     plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
     ansi_cache: Option<&RefCell<HashMap<(String, usize), CachedAnsiLines>>>,
+    nb_entity: Option<&Entity<NotebookView>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
@@ -2777,7 +3010,16 @@ fn render_cell_output(
         }
         CellOutput::DisplayData { data, .. } | CellOutput::ExecuteResult { data, .. } => {
             render_mime_bundle(
-                data, cell_id, cell_idx, out_idx, plot_cache, ansi_cache, theme, palette,
+                data,
+                cell_id,
+                cell_idx,
+                out_idx,
+                available_plot_w,
+                plot_cache,
+                ansi_cache,
+                nb_entity,
+                theme,
+                palette,
             )
         }
         CellOutput::Error {
@@ -2822,8 +3064,10 @@ fn render_mime_bundle(
     cell_id: &str,
     cell_idx: usize,
     out_idx: usize,
+    available_plot_w: f32,
     plot_cache: Option<&RefCell<HashMap<(String, usize), CachedPlotImage>>>,
     ansi_cache: Option<&RefCell<HashMap<(String, usize), CachedAnsiLines>>>,
+    nb_entity: Option<&Entity<NotebookView>>,
     theme: &gpui_kit::component::theme::Theme,
     palette: &OkurePalette,
 ) -> gpui_kit::AnyElement {
@@ -2833,12 +3077,22 @@ fn render_mime_bundle(
         ("image/webp", ImageFormat::Webp),
     ] {
         if let Some(b64) = data.get(mime).and_then(Value::as_str) {
-            if let Some((image, disp_w, disp_h)) =
+            if let Some((image, nat_w, nat_h)) =
                 cached_plot_image(plot_cache, cell_id, out_idx, format, b64, || {
                     decode_base64_bytes(b64)
                 })
             {
-                return render_plot_frame(image, disp_w, disp_h, theme, palette);
+                return render_plot_frame(
+                    image,
+                    nat_w,
+                    nat_h,
+                    available_plot_w,
+                    cell_idx,
+                    out_idx,
+                    nb_entity,
+                    theme,
+                    palette,
+                );
             }
             return div()
                 .p_2()
@@ -2853,7 +3107,7 @@ fn render_mime_bundle(
     }
 
     if let Some(svg_text) = data.get("image/svg+xml").and_then(Value::as_str)
-        && let Some((image, disp_w, disp_h)) = cached_plot_image(
+        && let Some((image, nat_w, nat_h)) = cached_plot_image(
             plot_cache,
             cell_id,
             out_idx,
@@ -2862,7 +3116,17 @@ fn render_mime_bundle(
             || Some(svg_text.as_bytes().to_vec()),
         )
     {
-        return render_plot_frame(image, disp_w, disp_h, theme, palette);
+        return render_plot_frame(
+            image,
+            nat_w,
+            nat_h,
+            available_plot_w,
+            cell_idx,
+            out_idx,
+            nb_entity,
+            theme,
+            palette,
+        );
     }
 
     if let Some(latex) = data.get("text/latex").and_then(Value::as_str) {
@@ -3280,5 +3544,24 @@ mod tests {
             fit_plot_dimensions(0.0, 100.0, 720.0, 420.0),
             (560.0, 360.0)
         );
+    }
+
+    #[test]
+    fn fit_plot_dimensions_responsive_keeps_multi_subplot_figures_readable() {
+        // Normal 4:3 single plot stays 1:1 with no horizontal scroll.
+        let (w1, h1, scroll1) = fit_plot_dimensions_responsive(640.0, 480.0, 1100.0, 560.0);
+        assert_eq!((w1, h1, scroll1), (640.0, 480.0, false));
+
+        // 3-subplot wide figure (1500x400) on a wide pane fits cleanly without crushing.
+        let (w2, h2, scroll2) = fit_plot_dimensions_responsive(1500.0, 400.0, 1180.0, 560.0);
+        assert!((w2 - 1180.0).abs() < 0.5);
+        assert!(h2 >= 300.0);
+        assert!(!scroll2);
+
+        // Same 3-subplot figure on a narrow pane (700px) preserves readable 300px height + h-scroll.
+        let (w3, h3, scroll3) = fit_plot_dimensions_responsive(1500.0, 400.0, 700.0, 560.0);
+        assert!((h3 - 300.0).abs() < 0.5);
+        assert!((w3 - 1125.0).abs() < 0.5);
+        assert!(scroll3);
     }
 }

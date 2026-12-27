@@ -408,6 +408,156 @@ impl CanvasGraph {
         Ok(result)
     }
 
+    /// Automatically lays out nodes left-to-right by topological layer so edges flow cleanly.
+    pub fn auto_layout_dag(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let order = self
+            .topological_sort()
+            .unwrap_or_else(|_| self.nodes.iter().map(|n| n.id).collect());
+
+        let mut layer_of: HashMap<NodeId, usize> = HashMap::with_capacity(self.nodes.len());
+        for &id in &order {
+            let max_parent = self
+                .edges
+                .iter()
+                .filter(|e| e.to_node == id)
+                .filter_map(|e| layer_of.get(&e.from_node).copied())
+                .max();
+            let layer = max_parent.map_or(0, |l| l + 1);
+            layer_of.insert(id, layer);
+        }
+
+        let mut columns: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
+        for &id in &order {
+            let layer = layer_of.get(&id).copied().unwrap_or(0);
+            columns.entry(layer).or_default().push(id);
+        }
+
+        // Order nodes within each column by average parent Y (or prior Y) to minimize crossings.
+        let mut y_hint: HashMap<NodeId, f32> =
+            self.nodes.iter().map(|n| (n.id, n.position[1])).collect();
+
+        const COL_STEP: f32 = 360.0;
+        const ROW_STEP: f32 = 270.0;
+
+        for (col_idx, col_nodes) in &mut columns {
+            col_nodes.sort_by(|a, b| {
+                let ya = self.avg_parent_y(*a, &y_hint);
+                let yb = self.avg_parent_y(*b, &y_hint);
+                ya.total_cmp(&yb).then_with(|| a.cmp(b))
+            });
+
+            let count = col_nodes.len() as f32;
+            let start_y = -((count - 1.0) * ROW_STEP) * 0.5;
+            let x = (*col_idx as f32) * COL_STEP;
+            for (row_idx, &id) in col_nodes.iter().enumerate() {
+                let y = start_y + (row_idx as f32) * ROW_STEP;
+                y_hint.insert(id, y);
+                if let Some(node) = self.node_mut(id) {
+                    node.position = [x, y];
+                }
+            }
+        }
+    }
+
+    fn avg_parent_y(&self, id: NodeId, y_hint: &HashMap<NodeId, f32>) -> f32 {
+        let mut sum = 0.0_f32;
+        let mut count = 0_usize;
+        for edge in &self.edges {
+            if edge.to_node == id
+                && let Some(&py) = y_hint.get(&edge.from_node)
+            {
+                sum += py;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            sum / (count as f32)
+        } else {
+            y_hint.get(&id).copied().unwrap_or(0.0)
+        }
+    }
+
+    /// Duplicates `ids` (preserving params and internal edges between them) shifted by `offset`.
+    pub fn duplicate_nodes(&mut self, ids: &[NodeId], offset: [f32; 2]) -> Vec<NodeId> {
+        let wanted: HashSet<NodeId> = ids.iter().copied().collect();
+        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut new_nodes: Vec<NodeSpec> = Vec::new();
+        let mut created_ids: Vec<NodeId> = Vec::new();
+
+        for node in &self.nodes {
+            if !wanted.contains(&node.id) {
+                continue;
+            }
+            let mut cloned = node.clone();
+            let new_id = NodeId::new();
+            cloned.id = new_id;
+            cloned.position = [node.position[0] + offset[0], node.position[1] + offset[1]];
+            id_map.insert(node.id, new_id);
+            created_ids.push(new_id);
+            new_nodes.push(cloned);
+        }
+
+        let mut new_edges: Vec<Edge> = Vec::new();
+        for edge in &self.edges {
+            if let (Some(&new_from), Some(&new_to)) =
+                (id_map.get(&edge.from_node), id_map.get(&edge.to_node))
+            {
+                new_edges.push(Edge {
+                    id: EdgeId::new(),
+                    from_node: new_from,
+                    from_port: edge.from_port.clone(),
+                    to_node: new_to,
+                    to_port: edge.to_port.clone(),
+                    port_type: edge.port_type,
+                });
+            }
+        }
+
+        self.nodes.extend(new_nodes);
+        self.edges.extend(new_edges);
+        created_ids
+    }
+
+    /// Extracts the minimal ancestor subgraph leading up to (and including) `target`.
+    pub fn subgraph_up_to(&self, target: NodeId) -> Self {
+        let mut keep: HashSet<NodeId> = HashSet::new();
+        if self.node(target).is_none() {
+            return Self::new(self.name.clone());
+        }
+        let mut stack = vec![target];
+        while let Some(cur) = stack.pop() {
+            if !keep.insert(cur) {
+                continue;
+            }
+            for edge in &self.edges {
+                if edge.to_node == cur && !keep.contains(&edge.from_node) {
+                    stack.push(edge.from_node);
+                }
+            }
+        }
+
+        Self {
+            schema_version: self.schema_version,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            nodes: self
+                .nodes
+                .iter()
+                .filter(|n| keep.contains(&n.id))
+                .cloned()
+                .collect(),
+            edges: self
+                .edges
+                .iter()
+                .filter(|e| keep.contains(&e.from_node) && keep.contains(&e.to_node))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Parses a `.ochre.json` string into a [`CanvasGraph`].
     pub fn from_ochre_json(json_str: &str) -> OkureResult<Self> {
         let graph: Self = serde_json::from_str(json_str)?;
