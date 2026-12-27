@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use okure_canvas::{CanvasGraph, EdgeId, NodeId, NodeSpec, PortDirection, PortSpec, PortType};
 use okure_core::error::{OkureError, OkureResult};
 
@@ -6,15 +8,27 @@ pub const MIN_ZOOM: f32 = 0.25;
 /// Maximum allowed canvas zoom factor (250%).
 pub const MAX_ZOOM: f32 = 2.5;
 /// Default world-space width of a node card.
-pub const DEFAULT_NODE_WIDTH: f32 = 236.0;
+pub const DEFAULT_NODE_WIDTH: f32 = 256.0;
 /// World-space height of the node header strip.
 pub const NODE_HEADER_HEIGHT: f32 = 34.0;
 /// World-space vertical spacing per port row.
 pub const PORT_ROW_HEIGHT: f32 = 24.0;
-/// World-space height reserved for live preview / parameter summary.
-pub const NODE_PREVIEW_HEIGHT: f32 = 38.0;
+/// World-space vertical height per inline parameter row inside a node card.
+pub const PARAM_ROW_HEIGHT: f32 = 22.0;
+/// World-space vertical padding above/below the inline parameter section.
+pub const PARAM_SECTION_GAP: f32 = 6.0;
+/// Maximum number of inline parameter rows shown before showing a "+N more" toggle.
+pub const MAX_COLLAPSED_PARAMS: usize = 4;
+/// World-space height of the "+N more" / "Show less" expand row.
+pub const EXPAND_ROW_HEIGHT: f32 = 18.0;
+/// World-space height reserved for live execution preview / status footer.
+pub const NODE_PREVIEW_HEIGHT: f32 = 26.0;
 /// World-space bottom padding inside a node card.
-pub const NODE_BOTTOM_PADDING: f32 = 10.0;
+pub const NODE_BOTTOM_PADDING: f32 = 6.0;
+/// Minimum zoom at which inline parameter widgets become directly clickable.
+pub const MIN_INLINE_PARAM_ZOOM: f32 = 0.55;
+/// Horizontal split ratio (0..1) where the inline parameter value pill starts inside a node card.
+pub const PARAM_VALUE_SPLIT: f32 = 0.44;
 /// World-space visual radius of a port circle.
 pub const PORT_DRAW_RADIUS_WORLD: f32 = 5.5;
 /// World-space base hit-testing radius around a port anchor.
@@ -64,6 +78,28 @@ pub struct PortHit {
     pub direction: PortDirection,
     pub port_type: PortType,
     pub anchor_world: [f32; 2],
+}
+
+/// Interactive action corresponding to a direct click inside an inline node parameter row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamWidgetAction {
+    ToggleBool,
+    OpenEnumMenu,
+    StepMinus,
+    StepPlus,
+    EditText,
+    BrowsePath { is_save: bool },
+    ToggleExpand,
+}
+
+/// Hit-test result for an interactive inline parameter widget inside a node block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamHit {
+    pub node_id: NodeId,
+    pub key: String,
+    pub action: ParamWidgetAction,
+    /// Canvas-local screen rectangle `[x, y, width, height]` of the parameter value pill.
+    pub value_rect_screen: [f32; 4],
 }
 
 /// Interactive drag state when wiring an output port toward an input port.
@@ -233,6 +269,17 @@ impl CanvasViewportState {
 
     /// Fits and centers all nodes of `graph` inside `viewport_size` with `padding` pixels on each side.
     pub fn fit_to_graph(&mut self, graph: &CanvasGraph, viewport_size: [f32; 2], padding: f32) {
+        self.fit_to_graph_expanded(graph, &HashSet::new(), viewport_size, padding);
+    }
+
+    /// Fits and centers all nodes of `graph` accounting for expanded inline parameter blocks.
+    pub fn fit_to_graph_expanded(
+        &mut self,
+        graph: &CanvasGraph,
+        expanded_nodes: &HashSet<NodeId>,
+        viewport_size: [f32; 2],
+        padding: f32,
+    ) {
         if graph.nodes.is_empty()
             || !viewport_size[0].is_finite()
             || !viewport_size[1].is_finite()
@@ -249,7 +296,7 @@ impl CanvasViewportState {
         let mut max_y = f32::NEG_INFINITY;
 
         for node in &graph.nodes {
-            let rect = node_bounds_world(node);
+            let rect = node_bounds_world_expanded(node, expanded_nodes.contains(&node.id));
             min_x = min_x.min(rect.x);
             min_y = min_y.min(rect.y);
             max_x = max_x.max(rect.right());
@@ -276,13 +323,119 @@ impl CanvasViewportState {
 
     /// Returns the topmost node under `screen_pos`, if any.
     pub fn hit_test_node(&self, graph: &CanvasGraph, screen_pos: [f32; 2]) -> Option<NodeId> {
+        self.hit_test_node_expanded(graph, &HashSet::new(), screen_pos)
+    }
+
+    /// Returns the topmost node under `screen_pos`, accounting for expanded parameter blocks.
+    pub fn hit_test_node_expanded(
+        &self,
+        graph: &CanvasGraph,
+        expanded_nodes: &HashSet<NodeId>,
+        screen_pos: [f32; 2],
+    ) -> Option<NodeId> {
         let world = self.screen_to_world(screen_pos);
         graph
             .nodes
             .iter()
             .rev()
-            .find(|node| node_bounds_world(node).contains(world))
+            .find(|node| {
+                node_bounds_world_expanded(node, expanded_nodes.contains(&node.id)).contains(world)
+            })
             .map(|node| node.id)
+    }
+
+    /// Hit-tests interactive inline parameter controls inside node blocks at `screen_pos`.
+    pub fn hit_test_param(
+        &self,
+        graph: &CanvasGraph,
+        expanded_nodes: &HashSet<NodeId>,
+        screen_pos: [f32; 2],
+    ) -> Option<ParamHit> {
+        if self.zoom < MIN_INLINE_PARAM_ZOOM {
+            return None;
+        }
+        let world = self.screen_to_world(screen_pos);
+        for node in graph.nodes.iter().rev() {
+            let expanded = expanded_nodes.contains(&node.id);
+            let card = node_bounds_world_expanded(node, expanded);
+            if !card.contains(world) {
+                continue;
+            }
+
+            if let Some(toggle_rect) = expand_toggle_rect_world(node, expanded)
+                && toggle_rect.contains(world)
+            {
+                let tl = self.world_to_screen([toggle_rect.x, toggle_rect.y]);
+                let br = self.world_to_screen([toggle_rect.right(), toggle_rect.bottom()]);
+                return Some(ParamHit {
+                    node_id: node.id,
+                    key: String::new(),
+                    action: ParamWidgetAction::ToggleExpand,
+                    value_rect_screen: [
+                        tl[0],
+                        tl[1],
+                        (br[0] - tl[0]).max(1.0),
+                        (br[1] - tl[1]).max(1.0),
+                    ],
+                });
+            }
+
+            let (visible_keys, _) = visible_param_keys(node, expanded);
+            for (row_idx, key) in visible_keys.iter().enumerate() {
+                let value_rect = param_value_rect_world(node, row_idx);
+                if !value_rect.contains(world) {
+                    continue;
+                }
+                let Some(val) = node.params.get(key) else {
+                    continue;
+                };
+                let tl = self.world_to_screen([value_rect.x, value_rect.y]);
+                let br = self.world_to_screen([value_rect.right(), value_rect.bottom()]);
+                let value_rect_screen = [
+                    tl[0],
+                    tl[1],
+                    (br[0] - tl[0]).max(1.0),
+                    (br[1] - tl[1]).max(1.0),
+                ];
+
+                let action = if val.is_boolean() {
+                    ParamWidgetAction::ToggleBool
+                } else if !param_enum_choices(&node.kind, key).is_empty() {
+                    ParamWidgetAction::OpenEnumMenu
+                } else if val.is_number() {
+                    let step_w = 18.0_f32.min(value_rect.width * 0.25);
+                    if world[0] <= value_rect.x + step_w {
+                        ParamWidgetAction::StepMinus
+                    } else if world[0] >= value_rect.right() - step_w {
+                        ParamWidgetAction::StepPlus
+                    } else {
+                        ParamWidgetAction::EditText
+                    }
+                } else if is_path_param_key(key) {
+                    let browse_w = 20.0_f32.min(value_rect.width * 0.28);
+                    if world[0] >= value_rect.right() - browse_w {
+                        ParamWidgetAction::BrowsePath {
+                            is_save: key == "output_path",
+                        }
+                    } else {
+                        ParamWidgetAction::EditText
+                    }
+                } else {
+                    ParamWidgetAction::EditText
+                };
+
+                return Some(ParamHit {
+                    node_id: node.id,
+                    key: key.clone(),
+                    action,
+                    value_rect_screen,
+                });
+            }
+
+            // Cursor is inside this topmost card, so don't pierce through to cards underneath.
+            return None;
+        }
+        None
     }
 
     /// Returns the closest port anchor within hit radius of `screen_pos`, checking topmost nodes first.
@@ -396,6 +549,16 @@ impl CanvasViewportState {
 
     /// Returns all nodes whose screen bounding boxes intersect the screen rectangle `[x0, y0, x1, y1]`.
     pub fn nodes_in_screen_rect(&self, graph: &CanvasGraph, rect_screen: [f32; 4]) -> Vec<NodeId> {
+        self.nodes_in_screen_rect_expanded(graph, &HashSet::new(), rect_screen)
+    }
+
+    /// Returns all nodes intersecting `rect_screen`, accounting for expanded parameter blocks.
+    pub fn nodes_in_screen_rect_expanded(
+        &self,
+        graph: &CanvasGraph,
+        expanded_nodes: &HashSet<NodeId>,
+        rect_screen: [f32; 4],
+    ) -> Vec<NodeId> {
         let min_x = rect_screen[0].min(rect_screen[2]);
         let max_x = rect_screen[0].max(rect_screen[2]);
         let min_y = rect_screen[1].min(rect_screen[3]);
@@ -405,7 +568,7 @@ impl CanvasViewportState {
             .nodes
             .iter()
             .filter_map(|node| {
-                let world = node_bounds_world(node);
+                let world = node_bounds_world_expanded(node, expanded_nodes.contains(&node.id));
                 let tl = self.world_to_screen([world.x, world.y]);
                 let br = self.world_to_screen([world.right(), world.bottom()]);
                 let intersects =
@@ -456,24 +619,300 @@ fn point_to_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     dx * dx + dy * dy
 }
 
-/// Returns `[width, height]` of `node` in world space.
+/// Returns `[width, height]` of `node` in world space (collapsed parameter view).
 pub fn node_size_world(node: &NodeSpec) -> [f32; 2] {
+    node_size_world_expanded(node, false)
+}
+
+/// Returns `[width, height]` of `node` in world space, including inline parameter rows.
+pub fn node_size_world_expanded(node: &NodeSpec, expanded: bool) -> [f32; 2] {
     let port_rows = node.inputs.len().max(node.outputs.len()).max(1);
+    let (visible, hidden) = visible_param_keys(node, expanded);
+    let params_h = if visible.is_empty() {
+        0.0
+    } else {
+        PARAM_SECTION_GAP + (visible.len() as f32) * PARAM_ROW_HEIGHT + PARAM_SECTION_GAP
+    };
+    let expand_h = if hidden > 0 || (expanded && node.params.len() > MAX_COLLAPSED_PARAMS) {
+        EXPAND_ROW_HEIGHT
+    } else {
+        0.0
+    };
     let height = NODE_HEADER_HEIGHT
         + (port_rows as f32) * PORT_ROW_HEIGHT
+        + params_h
+        + expand_h
         + NODE_PREVIEW_HEIGHT
         + NODE_BOTTOM_PADDING;
     [DEFAULT_NODE_WIDTH, height]
 }
 
-/// Returns the world-space bounding [`WorldRect`] for `node`.
+/// Returns the world-space bounding [`WorldRect`] for `node` (collapsed parameter view).
 pub fn node_bounds_world(node: &NodeSpec) -> WorldRect {
-    let [width, height] = node_size_world(node);
+    node_bounds_world_expanded(node, false)
+}
+
+/// Returns the world-space bounding [`WorldRect`] for `node`, accounting for expansion state.
+pub fn node_bounds_world_expanded(node: &NodeSpec, expanded: bool) -> WorldRect {
+    let [width, height] = node_size_world_expanded(node, expanded);
     WorldRect {
         x: node.position[0],
         y: node.position[1],
         width,
         height,
+    }
+}
+
+/// Returns the world-space Y coordinate where the inline parameter section begins.
+pub fn param_section_top_world(node: &NodeSpec) -> f32 {
+    let port_rows = node.inputs.len().max(node.outputs.len()).max(1);
+    node.position[1] + NODE_HEADER_HEIGHT + (port_rows as f32) * PORT_ROW_HEIGHT + PARAM_SECTION_GAP
+}
+
+/// Returns the world-space rectangle for inline parameter row `row_index`.
+pub fn param_row_rect_world(node: &NodeSpec, row_index: usize) -> WorldRect {
+    let y = param_section_top_world(node) + (row_index as f32) * PARAM_ROW_HEIGHT;
+    WorldRect {
+        x: node.position[0] + 8.0,
+        y: y + 1.0,
+        width: DEFAULT_NODE_WIDTH - 16.0,
+        height: PARAM_ROW_HEIGHT - 2.0,
+    }
+}
+
+/// Returns the world-space rectangle for the interactive value pill of parameter row `row_index`.
+pub fn param_value_rect_world(node: &NodeSpec, row_index: usize) -> WorldRect {
+    let row = param_row_rect_world(node, row_index);
+    let value_x = row.x + row.width * PARAM_VALUE_SPLIT;
+    WorldRect {
+        x: value_x,
+        y: row.y + 1.0,
+        width: (row.right() - value_x).max(24.0),
+        height: (row.height - 2.0).max(14.0),
+    }
+}
+
+/// Returns the world-space rectangle for the "+N more" / "Show less" toggle row, if present.
+pub fn expand_toggle_rect_world(node: &NodeSpec, expanded: bool) -> Option<WorldRect> {
+    let (visible, hidden) = visible_param_keys(node, expanded);
+    if hidden == 0 && !(expanded && node.params.len() > MAX_COLLAPSED_PARAMS) {
+        return None;
+    }
+    let y = param_section_top_world(node)
+        + (visible.len() as f32) * PARAM_ROW_HEIGHT
+        + PARAM_SECTION_GAP * 0.5;
+    Some(WorldRect {
+        x: node.position[0] + 8.0,
+        y,
+        width: DEFAULT_NODE_WIDTH - 16.0,
+        height: EXPAND_ROW_HEIGHT - 2.0,
+    })
+}
+
+/// Returns the world-space Y coordinate where the live execution preview footer begins.
+pub fn preview_section_top_world(node: &NodeSpec, expanded: bool) -> f32 {
+    let [_, total_h] = node_size_world_expanded(node, expanded);
+    node.position[1] + total_h - NODE_PREVIEW_HEIGHT - NODE_BOTTOM_PADDING
+}
+
+/// Orders parameter keys so primary hyperparameters surface first inside compact node blocks.
+pub fn ordered_node_param_keys(node: &NodeSpec) -> Vec<String> {
+    let mut keys: Vec<String> = node.params.keys().cloned().collect();
+    keys.sort_by_key(|k| (param_display_priority(k), k.clone()));
+    keys
+}
+
+/// Returns `(visible_keys, hidden_count)` for inline parameter rendering on a node block.
+pub fn visible_param_keys(node: &NodeSpec, expanded: bool) -> (Vec<String>, usize) {
+    let ordered = ordered_node_param_keys(node);
+    if expanded || ordered.len() <= MAX_COLLAPSED_PARAMS {
+        (ordered, 0)
+    } else {
+        let hidden = ordered.len() - MAX_COLLAPSED_PARAMS;
+        (
+            ordered.into_iter().take(MAX_COLLAPSED_PARAMS).collect(),
+            hidden,
+        )
+    }
+}
+
+fn param_display_priority(key: &str) -> u8 {
+    match key {
+        "path" | "source" | "output_path" => 0,
+        "env_kind" | "algorithm" | "quant_type" | "optimizer" | "task" | "synthetic_task" => 1,
+        "test_size" | "alpha" | "lr" | "learning_rate" | "learning_rate_init" | "steps"
+        | "rank" | "n_components" | "n_clusters" | "n_estimators" | "max_depth" | "C" | "k"
+        | "n_neighbors" | "eps" | "hidden_layer_sizes" | "target_column" => 2,
+        "batch_size" | "seq_len" | "max_iter" | "episodes" | "gamma" | "kernel" | "activation"
+        | "solver" | "with_mean" | "with_std" | "shuffle" | "synthetic_rows"
+        | "synthetic_features" => 3,
+        "device" | "seed" | "random_state" => 9,
+        _ => 5,
+    }
+}
+
+/// Formats a snake_case parameter key into a clean short display label for node blocks.
+pub fn pretty_param_label(key: &str) -> String {
+    match key {
+        "learning_rate_init" => "LR Init".to_string(),
+        "hidden_layer_sizes" => "Hidden Layers".to_string(),
+        "synthetic_rows" => "Rows".to_string(),
+        "synthetic_features" => "Features".to_string(),
+        "synthetic_task" => "Task".to_string(),
+        "n_components" => "Components".to_string(),
+        "n_clusters" => "Clusters".to_string(),
+        "n_estimators" => "Estimators".to_string(),
+        "n_neighbors" => "Neighbors".to_string(),
+        "output_path" => "Output".to_string(),
+        "target_column" => "Target Col".to_string(),
+        "target_modules" => "Targets".to_string(),
+        "random_state" => "Seed".to_string(),
+        "grad_accum_steps" => "Grad Accum".to_string(),
+        "tokenizer_path" => "Tokenizer".to_string(),
+        _ => key
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Returns `true` for parameter keys that accept a filesystem path (enables inline file picker).
+pub fn is_path_param_key(key: &str) -> bool {
+    matches!(key, "path" | "output_path" | "source" | "tokenizer_path")
+}
+
+/// Returns predefined enum choices for known categorical node parameters.
+pub fn param_enum_choices(kind: &str, key: &str) -> &'static [&'static str] {
+    match (kind, key) {
+        (_, "device") => &["cpu", "cuda"],
+        ("MetricsEval", "task") => &["auto", "regression", "classification"],
+        (_, "task") | ("CsvParquetLoader", "synthetic_task") => &["regression", "classification"],
+        ("CsvParquetLoader", "format") | ("PretrainedModelLoader", "format") => {
+            &["auto", "csv", "parquet"]
+        }
+        ("QuantizeNode", "quant_type") => &["NF4", "Q4_K", "BF16"],
+        ("TrainLoRANode", "optimizer") => &["AdamW8bit", "Muon", "AdamW"],
+        ("RlEnvNode", "env_kind") => &["CartPole", "Pendulum", "GridWorld"],
+        ("RlAgentNode", "algorithm") => &[
+            "PPO",
+            "DQN",
+            "DoubleDQN",
+            "DuelingDQN",
+            "A2C",
+            "REINFORCE",
+            "SAC",
+            "TD3",
+        ],
+        ("RlTabularAgentNode", "algorithm") => &["QLearning", "SARSA", "ExpectedSARSA"],
+        (_, "kernel") => &["rbf", "linear", "poly"],
+        (_, "activation") => &["relu", "tanh", "logistic"],
+        (_, "solver") => &["adam", "sgd"],
+        (_, "norm") => &["l2", "l1", "max"],
+        (_, "strategy") => &["mean", "median", "most_frequent"],
+        _ => &[],
+    }
+}
+
+/// Increments or decrements a numeric JSON parameter by a context-aware step size.
+pub fn step_numeric_value(val: &serde_json::Value, delta_sign: i32) -> serde_json::Value {
+    if let Some(i) = val.as_i64() {
+        let step = if i.abs() >= 100 {
+            10
+        } else if i.abs() >= 20 {
+            5
+        } else {
+            1
+        };
+        let next = (i + i64::from(delta_sign) * step).max(0);
+        return serde_json::json!(next);
+    }
+    if let Some(f) = val.as_f64() {
+        let step = if f.abs() < 0.005 {
+            0.0001
+        } else if f.abs() < 0.05 {
+            0.01
+        } else if f.abs() <= 1.0 {
+            0.05
+        } else if f.abs() >= 10.0 {
+            1.0
+        } else {
+            0.1
+        };
+        let next = ((f + f64::from(delta_sign) * step) * 100_000.0).round() / 100_000.0;
+        let clamped = if f >= 0.0 { next.max(0.0) } else { next };
+        return serde_json::json!(clamped);
+    }
+    val.clone()
+}
+
+/// Formats a parameter JSON value into a compact string for inline display or editing.
+pub fn format_param_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(f) = n.as_f64() {
+                if f != 0.0 && f.abs() < 1e-3 {
+                    format!("{f:.1e}")
+                } else {
+                    let s = format!("{f:.4}");
+                    s.trim_end_matches('0').trim_end_matches('.').to_string()
+                }
+            } else {
+                n.to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Parses an inline-edited text string back into a typed JSON value matching `previous`.
+pub fn parse_inline_param_value(raw: &str, previous: &serde_json::Value) -> serde_json::Value {
+    let trimmed = raw.trim();
+    match previous {
+        serde_json::Value::Bool(_) => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => serde_json::Value::Bool(true),
+            "false" | "0" | "no" | "off" => serde_json::Value::Bool(false),
+            _ => previous.clone(),
+        },
+        serde_json::Value::Number(prev_n) => {
+            if (prev_n.is_i64() || prev_n.is_u64())
+                && let Ok(i) = trimmed.parse::<i64>()
+            {
+                return serde_json::json!(i);
+            }
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                return serde_json::json!(f);
+            }
+            previous.clone()
+        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                return parsed;
+            }
+            previous.clone()
+        }
+        serde_json::Value::String(_) => serde_json::Value::String(raw.to_string()),
+        serde_json::Value::Null => serde_json::from_str(trimmed)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
     }
 }
 

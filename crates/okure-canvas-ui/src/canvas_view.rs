@@ -3,15 +3,18 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::StyledExt;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, BorderStyle, Bounds, Context, Corners, Edges, EventEmitter, FocusHandle, Focusable, Font,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
-    TextAlign, TextRun, Window, canvas, div, fill, hsla, point, px, quad, size,
+    App, AppContext, BorderStyle, Bounds, Context, Corners, Edges, Entity, EventEmitter,
+    FocusHandle, Focusable, Font, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, TextAlign, TextRun, Window, canvas, div, fill, hsla, point, px, quad,
+    size,
 };
 use okure_canvas::{
     CanvasExecEvent, CanvasGraph, CodegenTarget, EdgeId, NodeCatalog, NodeId, NodePreview,
@@ -21,10 +24,13 @@ use okure_canvas::{
 
 use crate::colors::{CanvasPalette, category_accent, port_color, status_color};
 use crate::state::{
-    CanvasViewportState, DEFAULT_NODE_WIDTH, GRID_SPACING_WORLD, NODE_HEADER_HEIGHT,
-    NODE_PREVIEW_HEIGHT, PORT_DRAW_RADIUS_WORLD, PORT_ROW_HEIGHT, PendingWire,
-    bezier_control_points, find_port_anchor_world, input_port_anchor_world, node_bounds_world,
-    output_port_anchor_world, snap_world_pos,
+    CanvasViewportState, DEFAULT_NODE_WIDTH, GRID_SPACING_WORLD, MAX_COLLAPSED_PARAMS,
+    NODE_HEADER_HEIGHT, NODE_PREVIEW_HEIGHT, PORT_DRAW_RADIUS_WORLD, ParamWidgetAction,
+    PendingWire, bezier_control_points, expand_toggle_rect_world, find_port_anchor_world,
+    format_param_value, input_port_anchor_world, is_path_param_key, node_bounds_world_expanded,
+    output_port_anchor_world, param_enum_choices, param_row_rect_world, param_section_top_world,
+    param_value_rect_world, parse_inline_param_value, pretty_param_label,
+    preview_section_top_world, snap_world_pos, step_numeric_value, visible_param_keys,
 };
 
 /// Minimum on-screen grid spacing in pixels before LOD doubles world step size.
@@ -45,6 +51,27 @@ pub enum CanvasViewEvent {
     RunKaggleOvernightRequested(CanvasGraph),
     SelectionChanged(Option<NodeId>),
     GraphChanged(CanvasGraph),
+    BrowseParamPathRequested {
+        node_id: NodeId,
+        key: String,
+        is_save: bool,
+        current_value: String,
+    },
+}
+
+struct InlineParamEdit {
+    node_id: NodeId,
+    key: String,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+#[derive(Debug, Clone)]
+struct EnumParamPopup {
+    node_id: NodeId,
+    key: String,
+    choices: &'static [&'static str],
+    selected_idx: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +165,10 @@ pub struct CanvasView {
     primary_selected: Option<NodeId>,
     selected_edge: Option<EdgeId>,
     hovered_edge: Option<EdgeId>,
+    expanded_nodes: HashSet<NodeId>,
+    hovered_param: Option<(NodeId, String)>,
+    inline_edit: Option<InlineParamEdit>,
+    enum_popup: Option<EnumParamPopup>,
     undo_stack: Vec<CanvasGraph>,
     redo_stack: Vec<CanvasGraph>,
     snap_to_grid: bool,
@@ -183,6 +214,10 @@ impl CanvasView {
             primary_selected: None,
             selected_edge: None,
             hovered_edge: None,
+            expanded_nodes: HashSet::new(),
+            hovered_param: None,
+            inline_edit: None,
+            enum_popup: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             snap_to_grid: true,
@@ -228,6 +263,10 @@ impl CanvasView {
         self.primary_selected = None;
         self.selected_edge = None;
         self.hovered_edge = None;
+        self.expanded_nodes.clear();
+        self.hovered_param = None;
+        self.inline_edit = None;
+        self.enum_popup = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.drag_mode = None;
@@ -298,6 +337,10 @@ impl CanvasView {
         }
         self.selected_edge = None;
         self.hovered_edge = None;
+        self.expanded_nodes.retain(|id| emitted.node(*id).is_some());
+        self.hovered_param = None;
+        self.inline_edit = None;
+        self.enum_popup = None;
         self.refresh_preflight();
         cx.emit(CanvasViewEvent::GraphChanged(emitted));
         cx.notify();
@@ -702,10 +745,148 @@ impl CanvasView {
         let size = self.current_viewport_size();
         {
             let scene = self.scene.borrow();
-            self.viewport.fit_to_graph(&scene.graph, size, 48.0);
+            self.viewport
+                .fit_to_graph_expanded(&scene.graph, &self.expanded_nodes, size, 48.0);
         }
         self.needs_initial_fit = false;
         cx.notify();
+    }
+
+    fn commit_inline_edit(
+        &mut self,
+        refocus_canvas: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.inline_edit.take() else {
+            return;
+        };
+        let raw = edit.input.read(cx).value().to_string();
+        let prev = self
+            .scene
+            .borrow()
+            .graph
+            .node(edit.node_id)
+            .and_then(|n| n.params.get(&edit.key).cloned());
+        if let Some(prev_val) = prev {
+            let next_val = parse_inline_param_value(&raw, &prev_val);
+            if next_val != prev_val {
+                self.update_node_param(edit.node_id, &edit.key, next_val, cx);
+            }
+        }
+        if refocus_canvas {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline_edit.take().is_some() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn begin_inline_edit(
+        &mut self,
+        node_id: NodeId,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_inline_edit(false, window, cx);
+        self.enum_popup = None;
+        let initial = self
+            .scene
+            .borrow()
+            .graph
+            .node(node_id)
+            .and_then(|n| n.params.get(&key))
+            .map(format_param_value)
+            .unwrap_or_default();
+
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_value(initial, window, cx);
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                this.commit_inline_edit(true, window, cx);
+            }
+            InputEvent::Blur => {
+                this.commit_inline_edit(false, window, cx);
+            }
+            _ => {}
+        });
+        let focus = input.read(cx).focus_handle(cx).clone();
+        focus.focus(window, cx);
+        self.inline_edit = Some(InlineParamEdit {
+            node_id,
+            key,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn advance_inline_edit(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((node_id, current_key)) = self
+            .inline_edit
+            .as_ref()
+            .map(|e| (e.node_id, e.key.clone()))
+        else {
+            return;
+        };
+        self.commit_inline_edit(false, window, cx);
+        let next_key = {
+            let scene = self.scene.borrow();
+            scene.graph.node(node_id).and_then(|node| {
+                let (vis, _) = visible_param_keys(node, self.expanded_nodes.contains(&node_id));
+                let editable: Vec<String> = vis
+                    .into_iter()
+                    .filter(|k| {
+                        node.params.get(k).is_some_and(|v| !v.is_boolean())
+                            && param_enum_choices(&node.kind, k).is_empty()
+                    })
+                    .collect();
+                if editable.len() <= 1 {
+                    return None;
+                }
+                let pos = editable.iter().position(|k| k == &current_key)?;
+                let next_ix = if backward {
+                    if pos == 0 {
+                        editable.len() - 1
+                    } else {
+                        pos - 1
+                    }
+                } else {
+                    (pos + 1) % editable.len()
+                };
+                editable.get(next_ix).cloned()
+            })
+        };
+        if let Some(key) = next_key {
+            self.begin_inline_edit(node_id, key, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    fn param_value_screen_rect(&self, node_id: NodeId, key: &str) -> Option<[f32; 4]> {
+        let scene = self.scene.borrow();
+        let node = scene.graph.node(node_id)?;
+        let expanded = self.expanded_nodes.contains(&node_id);
+        let (vis, _) = visible_param_keys(node, expanded);
+        let row_idx = vis.iter().position(|k| k == key)?;
+        let r = param_value_rect_world(node, row_idx);
+        let tl = self.viewport.world_to_screen([r.x, r.y]);
+        let br = self.viewport.world_to_screen([r.right(), r.bottom()]);
+        Some([
+            tl[0],
+            tl[1],
+            (br[0] - tl[0]).max(48.0),
+            (br[1] - tl[1]).max(18.0),
+        ])
     }
 
     fn handle_left_mouse_down(
@@ -714,6 +895,8 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_inline_edit(false, window, cx);
+        self.enum_popup = None;
         self.focus_handle.focus(window, cx);
         self.context_menu_pos = None;
         self.context_menu_group = None;
@@ -726,6 +909,7 @@ impl CanvasView {
         enum HitOutcome {
             StartOutputWire(PendingWire, NodeId),
             RerouteInputWire(PendingWire, CanvasGraph, CanvasGraph),
+            ParamWidget(crate::state::ParamHit),
             MoveNode(NodeId),
             SelectEdge(EdgeId),
             EmptyCanvas,
@@ -776,16 +960,28 @@ impl CanvasView {
                             );
                             wire.update_cursor(&scene.graph, &self.viewport, screen);
                             HitOutcome::RerouteInputWire(wire, before, scene.graph.clone())
-                        } else if let Some(node_id) =
-                            self.viewport.hit_test_node(&scene.graph, screen)
-                        {
+                        } else if let Some(node_id) = self.viewport.hit_test_node_expanded(
+                            &scene.graph,
+                            &self.expanded_nodes,
+                            screen,
+                        ) {
                             HitOutcome::MoveNode(node_id)
                         } else {
                             HitOutcome::EmptyCanvas
                         }
                     }
                 }
-            } else if let Some(node_id) = self.viewport.hit_test_node(&scene.graph, screen) {
+            } else if !shift
+                && !alt
+                && let Some(param_hit) =
+                    self.viewport
+                        .hit_test_param(&scene.graph, &self.expanded_nodes, screen)
+            {
+                HitOutcome::ParamWidget(param_hit)
+            } else if let Some(node_id) =
+                self.viewport
+                    .hit_test_node_expanded(&scene.graph, &self.expanded_nodes, screen)
+            {
                 HitOutcome::MoveNode(node_id)
             } else if let Some(edge_id) =
                 self.viewport
@@ -809,6 +1005,90 @@ impl CanvasView {
                 self.refresh_preflight();
                 cx.emit(CanvasViewEvent::GraphChanged(updated_graph));
                 self.drag_mode = Some(DragMode::Wire(wire));
+            }
+            HitOutcome::ParamWidget(hit) => {
+                self.selected_edge = None;
+                self.set_selection(Some(hit.node_id), cx);
+                self.drag_mode = None;
+                match hit.action {
+                    ParamWidgetAction::ToggleExpand => {
+                        if !self.expanded_nodes.remove(&hit.node_id) {
+                            self.expanded_nodes.insert(hit.node_id);
+                        }
+                    }
+                    ParamWidgetAction::ToggleBool => {
+                        let next = self
+                            .scene
+                            .borrow()
+                            .graph
+                            .node(hit.node_id)
+                            .and_then(|n| n.params.get(&hit.key))
+                            .and_then(|v| v.as_bool())
+                            .map(|b| serde_json::Value::Bool(!b));
+                        if let Some(val) = next {
+                            self.update_node_param(hit.node_id, &hit.key, val, cx);
+                        }
+                    }
+                    ParamWidgetAction::StepMinus | ParamWidgetAction::StepPlus => {
+                        let sign = if hit.action == ParamWidgetAction::StepPlus {
+                            1
+                        } else {
+                            -1
+                        };
+                        let next = self
+                            .scene
+                            .borrow()
+                            .graph
+                            .node(hit.node_id)
+                            .and_then(|n| n.params.get(&hit.key))
+                            .map(|v| step_numeric_value(v, sign));
+                        if let Some(val) = next {
+                            self.update_node_param(hit.node_id, &hit.key, val, cx);
+                        }
+                    }
+                    ParamWidgetAction::OpenEnumMenu => {
+                        let info = self.scene.borrow().graph.node(hit.node_id).map(|n| {
+                            let choices = param_enum_choices(&n.kind, &hit.key);
+                            let cur = n
+                                .params
+                                .get(&hit.key)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let idx = choices.iter().position(|c| *c == cur).unwrap_or(0);
+                            (choices, idx)
+                        });
+                        if let Some((choices, selected_idx)) = info
+                            && !choices.is_empty()
+                        {
+                            self.enum_popup = Some(EnumParamPopup {
+                                node_id: hit.node_id,
+                                key: hit.key,
+                                choices,
+                                selected_idx,
+                            });
+                        }
+                    }
+                    ParamWidgetAction::EditText => {
+                        self.begin_inline_edit(hit.node_id, hit.key, window, cx);
+                        return;
+                    }
+                    ParamWidgetAction::BrowsePath { is_save } => {
+                        let current_value = self
+                            .scene
+                            .borrow()
+                            .graph
+                            .node(hit.node_id)
+                            .and_then(|n| n.params.get(&hit.key))
+                            .map(format_param_value)
+                            .unwrap_or_default();
+                        cx.emit(CanvasViewEvent::BrowseParamPathRequested {
+                            node_id: hit.node_id,
+                            key: hit.key,
+                            is_save,
+                            current_value,
+                        });
+                    }
+                }
             }
             HitOutcome::MoveNode(node_id) => {
                 self.selected_edge = None;
@@ -872,6 +1152,8 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_inline_edit(false, window, cx);
+        self.enum_popup = None;
         self.focus_handle.focus(window, cx);
         self.context_menu_pos = None;
         self.context_menu_group = None;
@@ -902,7 +1184,11 @@ impl CanvasView {
             if dx * dx + dy * dy < 16.0 {
                 let (hit_node, hit_edge) = {
                     let scene = self.scene.borrow();
-                    let n = self.viewport.hit_test_node(&scene.graph, screen);
+                    let n = self.viewport.hit_test_node_expanded(
+                        &scene.graph,
+                        &self.expanded_nodes,
+                        screen,
+                    );
                     let e = if n.is_none() {
                         self.viewport
                             .hit_test_edge(&scene.graph, screen, EDGE_HIT_THRESHOLD_PX)
@@ -938,17 +1224,28 @@ impl CanvasView {
     ) {
         let screen = self.local_screen_pos(event.position);
         let Some(mode) = self.drag_mode.take() else {
-            let next_hovered = {
+            let (next_hovered_edge, next_hovered_param) = {
                 let scene = self.scene.borrow();
-                if self.viewport.hit_test_node(&scene.graph, screen).is_some() {
+                let param = self
+                    .viewport
+                    .hit_test_param(&scene.graph, &self.expanded_nodes, screen)
+                    .map(|h| (h.node_id, h.key));
+                let edge = if param.is_some()
+                    || self
+                        .viewport
+                        .hit_test_node_expanded(&scene.graph, &self.expanded_nodes, screen)
+                        .is_some()
+                {
                     None
                 } else {
                     self.viewport
                         .hit_test_edge(&scene.graph, screen, EDGE_HIT_THRESHOLD_PX)
-                }
+                };
+                (edge, param)
             };
-            if self.hovered_edge != next_hovered {
-                self.hovered_edge = next_hovered;
+            if self.hovered_edge != next_hovered_edge || self.hovered_param != next_hovered_param {
+                self.hovered_edge = next_hovered_edge;
+                self.hovered_param = next_hovered_param;
                 cx.notify();
             }
             return;
@@ -998,7 +1295,11 @@ impl CanvasView {
                 let rect = [start_screen[0], start_screen[1], screen[0], screen[1]];
                 let hits = {
                     let scene = self.scene.borrow();
-                    self.viewport.nodes_in_screen_rect(&scene.graph, rect)
+                    self.viewport.nodes_in_screen_rect_expanded(
+                        &scene.graph,
+                        &self.expanded_nodes,
+                        rect,
+                    )
                 };
                 self.selected_nodes = hits.iter().copied().collect();
                 let next_primary = hits.first().copied();
@@ -1063,7 +1364,9 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_inline_edit(false, window, cx);
+        self.enum_popup = None;
         let screen = self.local_screen_pos(event.position);
         let dy = match event.delta {
             ScrollDelta::Pixels(pt) => f32::from(pt.y),
@@ -1077,7 +1380,9 @@ impl CanvasView {
         cx.notify();
     }
 
-    fn handle_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_inline_edit(false, window, cx);
+        self.enum_popup = None;
         if !event.delta.is_finite() || event.delta.abs() < f32::EPSILON {
             return;
         }
@@ -1127,13 +1432,78 @@ impl CanvasView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
+
+        // While editing an inline parameter input, let the Input widget handle typing;
+        // only intercept Escape (cancel) and Tab (jump to next param on this block).
+        if self.inline_edit.is_some() {
+            match key {
+                "escape" => {
+                    self.cancel_inline_edit(window, cx);
+                    cx.stop_propagation();
+                }
+                "tab" => {
+                    self.advance_inline_edit(shift, window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Inline enum dropdown keyboard navigation.
+        if let Some(mut popup) = self.enum_popup.clone() {
+            match key {
+                "escape" => {
+                    self.enum_popup = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    if !popup.choices.is_empty() {
+                        popup.selected_idx = (popup.selected_idx + 1) % popup.choices.len();
+                        self.enum_popup = Some(popup);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    if !popup.choices.is_empty() {
+                        popup.selected_idx = if popup.selected_idx == 0 {
+                            popup.choices.len() - 1
+                        } else {
+                            popup.selected_idx - 1
+                        };
+                        self.enum_popup = Some(popup);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some(&choice) = popup.choices.get(popup.selected_idx) {
+                        self.enum_popup = None;
+                        self.update_node_param(
+                            popup.node_id,
+                            &popup.key,
+                            serde_json::Value::String(choice.to_string()),
+                            cx,
+                        );
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         // Quick-Add Search Overlay captures typing and navigation while open.
         if let Some(pos) = self.quick_add_pos {
@@ -1600,12 +1970,120 @@ impl CanvasView {
             }))
     }
 
+    fn render_inline_param_editor(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let edit = self.inline_edit.as_ref()?;
+        let rect = self.param_value_screen_rect(edit.node_id, &edit.key)?;
+        let theme_colors = cx.theme().colors;
+        let input = edit.input.clone();
+        let w = rect[2].max(96.0);
+        let h = rect[3].max(22.0);
+        let left_px = rect[0] - 2.0;
+        let top_px = rect[1] - 2.0;
+
+        Some(
+            div()
+                .id("canvas-inline-param-editor")
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .w(px(w + 4.0))
+                .min_h(px(h + 4.0))
+                .rounded(px(4.0))
+                .bg(theme_colors.popover)
+                .border_1()
+                .border_color(theme_colors.ring)
+                .shadow_sm()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            this.cancel_inline_edit(window, cx);
+                            cx.stop_propagation();
+                        }
+                        "tab" => {
+                            this.advance_inline_edit(ev.keystroke.modifiers.shift, window, cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }))
+                .child(Input::new(&input).xsmall().cleanable(false)),
+        )
+    }
+
+    fn render_enum_popup(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let popup = self.enum_popup.as_ref()?;
+        let rect = self.param_value_screen_rect(popup.node_id, &popup.key)?;
+        let theme_colors = cx.theme().colors;
+        let bounds_sz = self.current_viewport_size();
+        let menu_w = rect[2].max(132.0);
+        let menu_h = (popup.choices.len() as f32) * 24.0 + 10.0;
+        let left_px = rect[0].clamp(8.0, (bounds_sz[0] - menu_w - 8.0).max(8.0));
+        let top_px = (rect[1] + rect[3] + 3.0).clamp(8.0, (bounds_sz[1] - menu_h - 8.0).max(8.0));
+        let node_id = popup.node_id;
+        let key = popup.key.clone();
+        let selected_idx = popup.selected_idx;
+
+        Some(
+            div()
+                .id("canvas-inline-enum-popup")
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .w(px(menu_w))
+                .v_flex()
+                .p(px(4.0))
+                .gap(px(2.0))
+                .rounded(px(6.0))
+                .bg(theme_colors.popover)
+                .border_1()
+                .border_color(theme_colors.border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .children(popup.choices.iter().enumerate().map(|(ix, &choice)| {
+                    let is_sel = ix == selected_idx;
+                    let key_c = key.clone();
+                    let choice_str = choice.to_string();
+                    div()
+                        .id(("canvas-enum-choice", ix))
+                        .h(px(22.0))
+                        .px_2()
+                        .h_flex()
+                        .items_center()
+                        .rounded(px(3.0))
+                        .cursor_pointer()
+                        .when(is_sel, |d| d.bg(theme_colors.accent))
+                        .hover(|s| s.bg(theme_colors.accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.enum_popup = None;
+                            this.update_node_param(
+                                node_id,
+                                &key_c,
+                                serde_json::Value::String(choice_str.clone()),
+                                cx,
+                            );
+                            this.focus_handle.focus(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme_colors.foreground)
+                                .truncate()
+                                .child(choice),
+                        )
+                })),
+        )
+    }
+
     fn render_minimap(&self, palette: &CanvasPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_colors = cx.theme().colors;
         let scene_rc = Rc::clone(&self.scene);
         let viewport = self.viewport;
         let viewport_sz = self.current_viewport_size();
         let palette_copy = *palette;
+        let expanded_copy = self.expanded_nodes.clone();
 
         div()
             .id("canvas-minimap")
@@ -1657,7 +2135,8 @@ impl CanvasView {
                         let oy = f32::from(bounds.origin.y);
 
                         for node in &scene.graph.nodes {
-                            let rect = node_bounds_world(node);
+                            let rect =
+                                node_bounds_world_expanded(node, expanded_copy.contains(&node.id));
                             let nx = ox + pad_x + (rect.x - min_x) * scale;
                             let ny = oy + pad_y + (rect.y - min_y) * scale;
                             let nw = (rect.width * scale).max(4.0);
@@ -2019,7 +2498,7 @@ fn compute_minimap_transform(graph: &CanvasGraph) -> Option<(f32, f32, f32, f32,
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for node in &graph.nodes {
-        let r = node_bounds_world(node);
+        let r = node_bounds_world_expanded(node, false);
         min_x = min_x.min(r.x);
         min_y = min_y.min(r.y);
         max_x = max_x.max(r.right());
@@ -2045,6 +2524,12 @@ impl Render for CanvasView {
         let selected_nodes = self.selected_nodes.clone();
         let selected_edge = self.selected_edge;
         let hovered_edge = self.hovered_edge;
+        let expanded_nodes = self.expanded_nodes.clone();
+        let hovered_param = self.hovered_param.clone();
+        let editing_param = self
+            .inline_edit
+            .as_ref()
+            .map(|e| (e.node_id, e.key.clone()));
         let is_empty_graph = self.scene.borrow().graph.nodes.is_empty();
         let pending_wire_snapshot = match &self.drag_mode {
             Some(DragMode::Wire(wire)) => Some(wire.clone()),
@@ -2146,6 +2631,9 @@ impl Render for CanvasView {
                             &scene,
                             &viewport_snapshot,
                             &selected_nodes,
+                            &expanded_nodes,
+                            hovered_param.as_ref(),
+                            editing_param.as_ref(),
                             selected_edge,
                             hovered_edge,
                             pending_wire_snapshot.as_ref(),
@@ -2179,6 +2667,12 @@ impl Render for CanvasView {
                 surface.child(self.render_minimap(&palette, cx))
             })
             .child(self.render_floating_viewport_hud(cx))
+            .when_some(self.render_inline_param_editor(cx), |surface, editor| {
+                surface.child(editor)
+            })
+            .when_some(self.render_enum_popup(cx), |surface, popup| {
+                surface.child(popup)
+            })
             .when_some(quick_add_pos, |surface, pos| {
                 surface.child(self.render_quick_add_overlay(pos, cx))
             })
@@ -2194,6 +2688,9 @@ fn paint_canvas_scene(
     scene: &CanvasSceneData,
     viewport: &CanvasViewportState,
     selected_nodes: &HashSet<NodeId>,
+    expanded_nodes: &HashSet<NodeId>,
+    hovered_param: Option<&(NodeId, String)>,
+    editing_param: Option<&(NodeId, String)>,
     selected_edge: Option<EdgeId>,
     hovered_edge: Option<EdgeId>,
     pending_wire: Option<&PendingWire>,
@@ -2295,6 +2792,7 @@ fn paint_canvas_scene(
     let base_font = window.text_style().font();
     for node in &scene.graph.nodes {
         let is_selected = selected_nodes.contains(&node.id);
+        let is_expanded = expanded_nodes.contains(&node.id);
         let status = scene
             .node_statuses
             .get(&node.id)
@@ -2308,6 +2806,9 @@ fn paint_canvas_scene(
             node,
             viewport,
             is_selected,
+            is_expanded,
+            hovered_param,
+            editing_param,
             status,
             preview,
             message,
@@ -2532,6 +3033,9 @@ fn paint_node_card(
     node: &NodeSpec,
     viewport: &CanvasViewportState,
     is_selected: bool,
+    is_expanded: bool,
+    hovered_param: Option<&(NodeId, String)>,
+    editing_param: Option<&(NodeId, String)>,
     status: NodeStatus,
     preview: Option<&NodePreview>,
     message: Option<&str>,
@@ -2547,7 +3051,7 @@ fn paint_node_card(
     let origin_y = f32::from(canvas_bounds.origin.y);
     let zoom = viewport.zoom;
 
-    let rect_world = node_bounds_world(node);
+    let rect_world = node_bounds_world_expanded(node, is_expanded);
     let top_left = viewport.world_to_screen([rect_world.x, rect_world.y]);
     let bottom_right = viewport.world_to_screen([rect_world.right(), rect_world.bottom()]);
 
@@ -2794,13 +3298,344 @@ fn paint_node_card(
         }
     }
 
-    // Quiet hairline footer instead of boxed preview pill
-    let port_rows = node.inputs.len().max(node.outputs.len()).max(1);
-    let preview_top_world =
-        node.position[1] + NODE_HEADER_HEIGHT + (port_rows as f32) * PORT_ROW_HEIGHT + 2.0;
+    // Inline directly-editable parameter rows inside the block
+    let (visible_params, hidden_params) = visible_param_keys(node, is_expanded);
+    if !visible_params.is_empty() {
+        let sep_world_y = param_section_top_world(node) - 3.0;
+        let sep_y = origin_y + viewport.world_to_screen([node.position[0], sep_world_y])[1];
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(card_x + 1.0), px(sep_y)),
+                size: size(px((card_w - 2.0).max(1.0)), px(1.0)),
+            },
+            palette.node_border.opacity(0.45),
+        ));
+
+        if zoom >= 0.45 {
+            let label_sz = (9.5 * zoom).clamp(6.0, 15.0);
+            let value_sz = (9.5 * zoom).clamp(6.0, 15.0);
+            let pill_r = px((3.5 * zoom).clamp(1.5, 6.0));
+
+            for (row_idx, key) in visible_params.iter().enumerate() {
+                let Some(val) = node.params.get(key) else {
+                    continue;
+                };
+                let row_w = param_row_rect_world(node, row_idx);
+                let val_w = param_value_rect_world(node, row_idx);
+
+                let row_tl = viewport.world_to_screen([row_w.x, row_w.y]);
+                let val_tl = viewport.world_to_screen([val_w.x, val_w.y]);
+                let val_br = viewport.world_to_screen([val_w.right(), val_w.bottom()]);
+
+                let vx = origin_x + val_tl[0];
+                let vy = origin_y + val_tl[1];
+                let vw = (val_br[0] - val_tl[0]).max(12.0);
+                let vh = (val_br[1] - val_tl[1]).max(8.0);
+
+                // Parameter label on left
+                let lbl = truncate_single_line(&pretty_param_label(key), 14);
+                let _ = paint_cached_line(
+                    &lbl,
+                    point(
+                        px(origin_x + row_tl[0] + 2.0 * zoom),
+                        px(vy + (vh - label_sz) * 0.42),
+                    ),
+                    label_sz,
+                    palette.text_secondary,
+                    base_font,
+                    text_cache,
+                    window,
+                    cx,
+                );
+
+                let is_hovered = hovered_param.is_some_and(|(nid, k)| *nid == node.id && k == key);
+                let is_editing = editing_param.is_some_and(|(nid, k)| *nid == node.id && k == key);
+
+                let pill_border = if is_editing || is_hovered {
+                    palette.node_selected_border.opacity(0.85)
+                } else {
+                    palette.node_border.opacity(0.75)
+                };
+                let pill_bg = if is_hovered {
+                    palette.node_header_bg
+                } else {
+                    palette.canvas_bg.opacity(0.55)
+                };
+
+                if let Some(b) = val.as_bool() {
+                    // Boolean toggle switch pill
+                    let track_w = (26.0 * zoom).clamp(14.0, 44.0);
+                    let track_h = (13.0 * zoom).clamp(8.0, 22.0);
+                    let track_x = vx + vw - track_w - 2.0 * zoom;
+                    let track_y = vy + (vh - track_h) * 0.5;
+                    let track_bg = if b {
+                        status_color(NodeStatus::Done, palette.is_dark).opacity(0.85)
+                    } else {
+                        palette.node_border.opacity(0.9)
+                    };
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(track_x), px(track_y)),
+                            size: size(px(track_w), px(track_h)),
+                        },
+                        Corners::all(px(track_h * 0.5)),
+                        track_bg,
+                        Edges::all(px(if is_hovered { 1.0 } else { 0.0 })),
+                        palette.node_selected_border,
+                        BorderStyle::Solid,
+                    ));
+                    let thumb_d = (track_h - 3.0 * zoom).max(4.0);
+                    let thumb_x = if b {
+                        track_x + track_w - thumb_d - 1.5 * zoom
+                    } else {
+                        track_x + 1.5 * zoom
+                    };
+                    let thumb_y = track_y + (track_h - thumb_d) * 0.5;
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(thumb_x), px(thumb_y)),
+                            size: size(px(thumb_d), px(thumb_d)),
+                        },
+                        Corners::all(px(thumb_d * 0.5)),
+                        palette.node_bg,
+                        Edges::default(),
+                        palette.node_bg,
+                        BorderStyle::Solid,
+                    ));
+                    let state_lbl = if b { "true" } else { "false" };
+                    let _ = paint_cached_line(
+                        state_lbl,
+                        point(px(vx + 4.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
+                        value_sz,
+                        if b {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        },
+                        base_font,
+                        text_cache,
+                        window,
+                        cx,
+                    );
+                } else {
+                    // Recessed value pill for numbers, enums, paths, strings, arrays
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(vx), px(vy)),
+                            size: size(px(vw), px(vh)),
+                        },
+                        Corners::all(pill_r),
+                        pill_bg,
+                        Edges::all(px(1.0)),
+                        pill_border,
+                        BorderStyle::Solid,
+                    ));
+
+                    if is_editing {
+                        continue;
+                    }
+
+                    let choices = param_enum_choices(&node.kind, key);
+                    if !choices.is_empty() {
+                        let txt = truncate_single_line(&format_param_value(val), 14);
+                        let _ = paint_cached_line(
+                            &txt,
+                            point(px(vx + 5.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
+                            value_sz,
+                            palette.text_primary,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                        let _ = paint_cached_line(
+                            "v",
+                            point(px(vx + vw - 10.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
+                            (value_sz * 0.85).max(5.5),
+                            palette.text_secondary,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                    } else if val.is_number() {
+                        let step_w = (18.0 * zoom).min(vw * 0.25);
+                        // Subtle dividers for - | val | +
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(vx + step_w), px(vy + 2.0)),
+                                size: size(px(1.0), px((vh - 4.0).max(2.0))),
+                            },
+                            palette.node_border.opacity(0.55),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(vx + vw - step_w), px(vy + 2.0)),
+                                size: size(px(1.0), px((vh - 4.0).max(2.0))),
+                            },
+                            palette.node_border.opacity(0.55),
+                        ));
+                        let _ = paint_cached_line(
+                            "-",
+                            point(px(vx + step_w * 0.35), px(vy + (vh - value_sz) * 0.4)),
+                            value_sz,
+                            palette.text_secondary,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                        let _ = paint_cached_line(
+                            "+",
+                            point(px(vx + vw - step_w * 0.68), px(vy + (vh - value_sz) * 0.4)),
+                            value_sz,
+                            palette.text_secondary,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                        let num_txt = truncate_single_line(&format_param_value(val), 10);
+                        let shaped = text_cache.get_or_shape(
+                            &num_txt,
+                            value_sz,
+                            palette.text_primary,
+                            base_font,
+                            window,
+                        );
+                        let tw = f32::from(shaped.width());
+                        let center_x = vx + step_w + ((vw - step_w * 2.0) - tw) * 0.5;
+                        let _ = shaped.paint(
+                            point(
+                                px(center_x.max(vx + step_w + 2.0)),
+                                px(vy + (vh - value_sz) * 0.42),
+                            ),
+                            px(value_sz * 1.25),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    } else if is_path_param_key(key) {
+                        let browse_w = (20.0 * zoom).min(vw * 0.28);
+                        let raw = format_param_value(val);
+                        let compact = if raw.is_empty() || raw.eq_ignore_ascii_case("synthetic") {
+                            raw
+                        } else {
+                            std::path::Path::new(&raw)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&raw)
+                                .to_string()
+                        };
+                        let _ = paint_cached_line(
+                            &truncate_single_line(&compact, 12),
+                            point(px(vx + 5.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
+                            value_sz,
+                            palette.text_primary,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(vx + vw - browse_w), px(vy + 2.0)),
+                                size: size(px(1.0), px((vh - 4.0).max(2.0))),
+                            },
+                            palette.node_border.opacity(0.55),
+                        ));
+                        let _ = paint_cached_line(
+                            "...",
+                            point(
+                                px(vx + vw - browse_w + 4.0 * zoom),
+                                px(vy + (vh - value_sz) * 0.42),
+                            ),
+                            value_sz,
+                            palette.node_selected_border,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        let txt = truncate_single_line(&format_param_value(val), 15);
+                        let _ = paint_cached_line(
+                            &txt,
+                            point(px(vx + 5.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
+                            value_sz,
+                            palette.text_primary,
+                            base_font,
+                            text_cache,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+
+            // Optional "+N more" / "Show less" expand toggle row
+            if let Some(toggle_w) = expand_toggle_rect_world(node, is_expanded) {
+                let tl = viewport.world_to_screen([toggle_w.x, toggle_w.y]);
+                let br = viewport.world_to_screen([toggle_w.right(), toggle_w.bottom()]);
+                let tx = origin_x + tl[0];
+                let ty = origin_y + tl[1];
+                let tw = (br[0] - tl[0]).max(12.0);
+                let th = (br[1] - tl[1]).max(8.0);
+                let is_toggle_hovered =
+                    hovered_param.is_some_and(|(nid, k)| *nid == node.id && k.is_empty());
+                if is_toggle_hovered {
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(tx), px(ty)),
+                            size: size(px(tw), px(th)),
+                        },
+                        Corners::all(pill_r),
+                        palette.node_header_bg,
+                        Edges::default(),
+                        palette.node_border,
+                        BorderStyle::Solid,
+                    ));
+                }
+                let toggle_label = if hidden_params > 0 {
+                    format!("+{hidden_params} more")
+                } else if is_expanded && node.params.len() > MAX_COLLAPSED_PARAMS {
+                    "Show less".to_string()
+                } else {
+                    String::new()
+                };
+                if !toggle_label.is_empty() {
+                    let toggle_sz = (9.0 * zoom).clamp(6.0, 14.0);
+                    let shaped = text_cache.get_or_shape(
+                        &toggle_label,
+                        toggle_sz,
+                        if is_toggle_hovered {
+                            palette.node_selected_border
+                        } else {
+                            palette.text_secondary
+                        },
+                        base_font,
+                        window,
+                    );
+                    let lw = f32::from(shaped.width());
+                    let _ = shaped.paint(
+                        point(px(tx + (tw - lw) * 0.5), px(ty + (th - toggle_sz) * 0.4)),
+                        px(toggle_sz * 1.25),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    // Quiet hairline footer showing live execution preview, error, or hint
+    let preview_top_world = preview_section_top_world(node, is_expanded);
     let preview_top_screen = viewport.world_to_screen([node.position[0], preview_top_world]);
     let preview_y = origin_y + preview_top_screen[1];
-    let preview_h = ((NODE_PREVIEW_HEIGHT - 4.0) * zoom).max(8.0);
+    let preview_h = (NODE_PREVIEW_HEIGHT * zoom).max(8.0);
 
     window.paint_quad(fill(
         Bounds {
@@ -2811,17 +3646,24 @@ fn paint_node_card(
     ));
 
     if zoom >= 0.45 {
-        let summary = summarize_node_preview(node, status, preview, message);
-        let summary_font_sz = (10.0 * zoom).clamp(6.5, 16.0);
+        let summary =
+            if preview.is_some() || matches!(status, NodeStatus::Running | NodeStatus::Error) {
+                summarize_node_preview(node, status, preview, message)
+            } else if visible_params.is_empty() {
+                node.kind.clone()
+            } else {
+                "Ready · click values to edit".to_string()
+            };
+        let summary_font_sz = (9.5 * zoom).clamp(6.0, 15.0);
         let summary_color = if status == NodeStatus::Error {
             status_color(NodeStatus::Error, palette.is_dark)
         } else if preview.is_some() {
             palette.text_primary
         } else {
-            palette.text_secondary
+            palette.text_secondary.opacity(0.75)
         };
         let _ = paint_cached_line(
-            &truncate_single_line(&summary, 30),
+            &truncate_single_line(&summary, 32),
             point(
                 px(card_x + 10.0 * zoom),
                 px(preview_y + (preview_h - summary_font_sz) * 0.45),

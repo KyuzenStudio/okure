@@ -439,8 +439,8 @@ impl CanvasGraph {
         let mut y_hint: HashMap<NodeId, f32> =
             self.nodes.iter().map(|n| (n.id, n.position[1])).collect();
 
-        const COL_STEP: f32 = 310.0;
-        const ROW_STEP: f32 = 185.0;
+        const COL_STEP: f32 = 340.0;
+        const ROW_STEP: f32 = 250.0;
 
         for (col_idx, col_nodes) in &mut columns {
             col_nodes.sort_by(|a, b| {

@@ -3234,9 +3234,23 @@ impl OkureShell {
                 CanvasTabEvent::SaveAsRequested => {
                     this.prompt_save_canvas_as(emitter.clone(), window, cx);
                 }
+                CanvasTabEvent::BrowseParamPathRequested {
+                    node_id,
+                    key,
+                    is_save,
+                    current_value,
+                } => {
+                    this.browse_inspector_path(
+                        *node_id,
+                        key.clone(),
+                        *is_save,
+                        current_value.clone(),
+                        window,
+                        cx,
+                    );
+                }
                 CanvasTabEvent::SelectionChanged(node_id) => {
                     if let Some(id) = node_id {
-                        this.inspector_visible = true;
                         this.status_message = format!("Selected node {}", id);
                         let primary_param = emitter.read(cx).canvas().read(cx).with_graph(|g| {
                             g.node(*id).and_then(|node| {

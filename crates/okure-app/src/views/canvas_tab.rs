@@ -27,6 +27,12 @@ pub enum CanvasTabEvent {
     Saved(PathBuf),
     SaveAsRequested,
     SelectionChanged(Option<NodeId>),
+    BrowseParamPathRequested {
+        node_id: NodeId,
+        key: String,
+        is_save: bool,
+        current_value: String,
+    },
     ExecutionEvent(CanvasExecEvent),
     ExportedNotebook {
         title: String,
@@ -283,6 +289,19 @@ impl CanvasTabView {
             }
             CanvasViewEvent::SelectionChanged(node_id) => {
                 cx.emit(CanvasTabEvent::SelectionChanged(*node_id));
+            }
+            CanvasViewEvent::BrowseParamPathRequested {
+                node_id,
+                key,
+                is_save,
+                current_value,
+            } => {
+                cx.emit(CanvasTabEvent::BrowseParamPathRequested {
+                    node_id: *node_id,
+                    key: key.clone(),
+                    is_save: *is_save,
+                    current_value: current_value.clone(),
+                });
             }
             CanvasViewEvent::GraphChanged(_) => {
                 if !self.dirty {
