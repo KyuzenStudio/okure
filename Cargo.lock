@@ -5716,9 +5716,9 @@ dependencies = [
 
 [[package]]
 name = "ochreml"
-version = "1.0.0"
+version = "1.0.1-alpha.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9437d7d9c088fb5b5dc211eb6c3fdf71d20a535f0381afae1e2ffa05c2a8336"
+checksum = "78753d4f757b208071059889270c194922732aefbaf610ec4add9963f3d21750"
 dependencies = [
  "bytemuck",
  "libloading",

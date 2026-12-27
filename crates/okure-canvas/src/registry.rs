@@ -129,6 +129,7 @@ impl NodeCatalog {
         const G_DATA: &str = "Data, Split & Eval";
         const G_PREP: &str = "Preprocessing & Scaling";
         const G_FEAT: &str = "Imputation & Features";
+        const G_ENC: &str = "Encoders & Text";
         const G_DEC: &str = "Decomposition & Manifold";
         const G_LIN: &str = "Linear, Sparse & GLM";
         const G_SVM: &str = "SVM & Kernel Models";
@@ -136,6 +137,7 @@ impl NodeCatalog {
         const G_TREE: &str = "Trees & Ensembles";
         const G_NN: &str = "Neural Nets & LLM";
         const G_RL: &str = "Reinforcement Learning";
+        const G_EXP: &str = "Experimental";
 
         let templates = vec![
             // =================================================================
@@ -218,6 +220,112 @@ impl NodeCatalog {
                 ],
                 outputs: vec![],
                 default_params: params_map(&[("output_path", json!("artifacts/model.dit"))]),
+            },
+            NodeTemplate {
+                kind: "KFoldSplit".to_string(),
+                title: "K-Fold Split".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::ClassicalMl,
+                description: "Splits a Dataset into k cross-validation folds and emits fold_index train/test.".to_string(),
+                inputs: vec![PortSpec::input("data", "Dataset", PortType::Dataset, true)],
+                outputs: vec![
+                    PortSpec::output("train", "Train Fold", PortType::Dataset),
+                    PortSpec::output("test", "Val Fold", PortType::Dataset),
+                ],
+                default_params: params_map(&[
+                    ("n_splits", json!(5)),
+                    ("fold_index", json!(0)),
+                    ("shuffle", json!(true)),
+                    ("random_state", json!(42)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "StratifiedKFoldSplit".to_string(),
+                title: "Stratified K-Fold".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::ClassicalMl,
+                description: "Stratified k-fold splitter preserving class proportions across folds.".to_string(),
+                inputs: vec![PortSpec::input("data", "Dataset", PortType::Dataset, true)],
+                outputs: vec![
+                    PortSpec::output("train", "Train Fold", PortType::Dataset),
+                    PortSpec::output("test", "Val Fold", PortType::Dataset),
+                ],
+                default_params: params_map(&[
+                    ("n_splits", json!(5)),
+                    ("fold_index", json!(0)),
+                    ("shuffle", json!(true)),
+                    ("random_state", json!(42)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "GroupKFoldSplit".to_string(),
+                title: "Group K-Fold".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::ClassicalMl,
+                description: "Group-aware k-fold splitter keeping samples with the same group together.".to_string(),
+                inputs: vec![PortSpec::input("data", "Dataset", PortType::Dataset, true)],
+                outputs: vec![
+                    PortSpec::output("train", "Train Fold", PortType::Dataset),
+                    PortSpec::output("test", "Val Fold", PortType::Dataset),
+                ],
+                default_params: params_map(&[
+                    ("n_splits", json!(5)),
+                    ("fold_index", json!(0)),
+                    ("group_col", json!(0)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "TimeSeriesSplitNode".to_string(),
+                title: "Time Series Split".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::ClassicalMl,
+                description: "Expanding-window chronological split for time-series forecasting.".to_string(),
+                inputs: vec![PortSpec::input("data", "Dataset", PortType::Dataset, true)],
+                outputs: vec![
+                    PortSpec::output("train", "Train Window", PortType::Dataset),
+                    PortSpec::output("test", "Test Window", PortType::Dataset),
+                ],
+                default_params: params_map(&[
+                    ("n_splits", json!(5)),
+                    ("fold_index", json!(0)),
+                    ("gap", json!(0)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "ExportOnnxNode".to_string(),
+                title: "Export ONNX".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::Io,
+                description: "Exports a fitted ochreml model directly to validated pure-Rust ONNX protobuf.".to_string(),
+                inputs: vec![PortSpec::input("model", "Model", PortType::Model, true)],
+                outputs: vec![PortSpec::output("metrics", "Export Report", PortType::Metrics)],
+                default_params: params_map(&[
+                    ("output_path", json!("artifacts/model.onnx")),
+                    ("opset", json!(17)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "ExportTinyMlCNode".to_string(),
+                title: "Export TinyML C99".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::Io,
+                description: "Generates zero-dependency C99 header inference code for MCUs and edge devices.".to_string(),
+                inputs: vec![PortSpec::input("model", "Model", PortType::Model, true)],
+                outputs: vec![PortSpec::output("metrics", "Export Report", PortType::Metrics)],
+                default_params: params_map(&[
+                    ("output_path", json!("artifacts/model_edge.h")),
+                    ("prefix", json!("ochre_model")),
+                ]),
+            },
+            NodeTemplate {
+                kind: "ExportEdgeRustNode".to_string(),
+                title: "Export no_std Rust".to_string(),
+                group: G_DATA.to_string(),
+                category: NodeCategory::Io,
+                description: "Generates standalone #![no_std] Rust inference source for embedded targets.".to_string(),
+                inputs: vec![PortSpec::input("model", "Model", PortType::Model, true)],
+                outputs: vec![PortSpec::output("metrics", "Export Report", PortType::Metrics)],
+                default_params: params_map(&[("output_path", json!("artifacts/model_edge.rs"))]),
             },
 
             // =================================================================
@@ -355,6 +463,130 @@ impl NodeCatalog {
                 "Selects top percentile of features by univariate score.",
                 &[("score_func", json!("f_regression")), ("percentile", json!(50.0)), ("device", json!("cpu"))],
             ),
+            prep_tpl(
+                "KernelCenterer",
+                "Kernel Centerer",
+                G_FEAT,
+                "KernelCenterer",
+                "Centers an arbitrary Gram/kernel matrix in feature space without explicit mapping.",
+                &[("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "SplineTransformer",
+                "Spline Transformer",
+                G_FEAT,
+                "SplineTransformer",
+                "Generates univariate B-spline basis functions for smooth non-linear feature expansion.",
+                &[("n_knots", json!(5)), ("degree", json!(3)), ("knots", json!("uniform")), ("extrapolation", json!("constant")), ("include_bias", json!(true)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "MissingIndicator",
+                "Missing Indicator",
+                G_FEAT,
+                "MissingIndicator",
+                "Creates binary indicator features marking NaN or sentinel missing values.",
+                &[("features", json!("all")), ("device", json!("cpu"))],
+            ),
+
+            // =================================================================
+            // 3b. Encoders & Text Feature Extraction (12)
+            // =================================================================
+            prep_tpl(
+                "OneHotEncoder",
+                "One-Hot Encoder",
+                G_ENC,
+                "OneHotEncoder",
+                "Encodes discrete feature buckets/categories as binary one-hot indicator columns.",
+                &[("handle_unknown", json!("ignore")), ("max_categories", json!(16)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "OrdinalEncoder",
+                "Ordinal Encoder",
+                G_ENC,
+                "OrdinalEncoder",
+                "Maps discrete feature categories to dense integer codes.",
+                &[("handle_unknown", json!("use_encoded_value")), ("unknown_value", json!(-1.0)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "LabelEncoder",
+                "Label Encoder",
+                G_ENC,
+                "LabelEncoder",
+                "Encodes target labels into contiguous 0..K-1 integer class indices.",
+                &[("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "LabelBinarizer",
+                "Label Binarizer",
+                G_ENC,
+                "LabelBinarizer",
+                "Binarizes categorical targets in one-vs-all matrix representation.",
+                &[("neg_label", json!(0)), ("pos_label", json!(1)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "MultiLabelBinarizer",
+                "Multi-Label Binarizer",
+                G_ENC,
+                "MultiLabelBinarizer",
+                "Transforms multi-label sets into binary indicator columns.",
+                &[("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "TargetEncoder",
+                "Target Encoder",
+                G_ENC,
+                "TargetEncoder",
+                "Cross-fitted smoothed target mean encoder for high-cardinality categories.",
+                &[("cv", json!(5)), ("target_type", json!("continuous")), ("shuffle", json!(true)), ("random_state", json!(42)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "CountVectorizer",
+                "Count Vectorizer",
+                G_ENC,
+                "CountVectorizer",
+                "Converts tokenized text/feature documents into bag-of-words count matrices.",
+                &[("lowercase", json!(true)), ("max_features", json!(32)), ("binary", json!(false)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "TfidfTransformer",
+                "TF-IDF Transformer",
+                G_ENC,
+                "TfidfTransformer",
+                "Applies Term Frequency-Inverse Document Frequency weighting to count matrices.",
+                &[("norm", json!("l2")), ("use_idf", json!(true)), ("smooth_idf", json!(true)), ("sublinear_tf", json!(false)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "TfidfVectorizer",
+                "TF-IDF Vectorizer",
+                G_ENC,
+                "TfidfVectorizer",
+                "End-to-end tokenization, count vectorization, and TF-IDF weighting.",
+                &[("lowercase", json!(true)), ("max_features", json!(32)), ("norm", json!("l2")), ("use_idf", json!(true)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "HashingVectorizer",
+                "Hashing Vectorizer",
+                G_ENC,
+                "HashingVectorizer",
+                "Stateless MurmurHash3 streaming text vectorizer with fixed output dimension.",
+                &[("n_features", json!(32)), ("lowercase", json!(true)), ("norm", json!("l2")), ("alternate_sign", json!(true)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "DictVectorizer",
+                "Dict Vectorizer",
+                G_ENC,
+                "DictVectorizer",
+                "Transforms key-value feature dictionaries into structured numeric matrices.",
+                &[("separator", json!("=")), ("sort", json!(true)), ("device", json!("cpu"))],
+            ),
+            prep_tpl(
+                "FeatureHasher",
+                "Feature Hasher",
+                G_ENC,
+                "FeatureHasher",
+                "Applies the hashing trick to map feature name-value pairs into fixed dimensions.",
+                &[("n_features", json!(16)), ("input_type", json!("dict")), ("alternate_sign", json!(true)), ("device", json!("cpu"))],
+            ),
 
             // =================================================================
             // 4. Decomposition & Manifold (6)
@@ -407,6 +639,21 @@ impl NodeCatalog {
                 "Multidimensional Scaling embedding preserving pairwise distances.",
                 &[("n_components", json!(2)), ("metric", json!(true)), ("n_init", json!(1)), ("max_iter", json!(200)), ("eps", json!(1e-3)), ("random_state", json!(42)), ("device", json!("cpu"))],
             ),
+            prep_tpl(
+                "CCA",
+                "CCA",
+                G_DEC,
+                "CCA",
+                "Canonical Correlation Analysis projecting X and Y into maximally correlated components.",
+                &[("n_components", json!(1)), ("scale", json!(true)), ("max_iter", json!(500)), ("tol", json!(1e-6)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
+                "PLSRegression",
+                "PLS Regression",
+                G_DEC,
+                "Partial Least Squares latent-factor regression for collinear features.",
+                &[("n_components", json!(2)), ("scale", json!(true)), ("max_iter", json!(500)), ("tol", json!(1e-6)), ("device", json!("cpu"))],
+            ),
 
             // =================================================================
             // 5. Linear, Sparse & GLM (11)
@@ -431,6 +678,13 @@ impl NodeCatalog {
                 G_LIN,
                 "Linear classifier using Ridge least-squares targets.",
                 &[("alpha", json!(1.0)), ("fit_intercept", json!(true)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
+                "RidgeCV",
+                "Ridge CV",
+                G_LIN,
+                "Ridge regression with built-in cross-validation over candidate alphas.",
+                &[("alphas", json!([0.1, 1.0, 10.0])), ("fit_intercept", json!(true)), ("cv", json!(5)), ("device", json!("cpu"))],
             ),
             supervised_tpl(
                 "Lasso",
@@ -473,6 +727,27 @@ impl NodeCatalog {
                 G_LIN,
                 "Generalized Linear Model with Poisson distribution & log link.",
                 &[("alpha", json!(1.0)), ("fit_intercept", json!(true)), ("max_iter", json!(100)), ("tol", json!(1e-4)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
+                "QuantileRegressor",
+                "Quantile Regressor",
+                G_LIN,
+                "Linear regression predicting a chosen conditional quantile via pinball loss.",
+                &[("quantile", json!(0.5)), ("alpha", json!(0.1)), ("fit_intercept", json!(true)), ("max_iter", json!(200)), ("tol", json!(1e-4)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
+                "GammaRegressor",
+                "Gamma GLM",
+                G_LIN,
+                "Generalized Linear Model with Gamma distribution & log link for positive targets.",
+                &[("alpha", json!(1.0)), ("fit_intercept", json!(true)), ("max_iter", json!(100)), ("tol", json!(1e-4)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
+                "TweedieRegressor",
+                "Tweedie GLM",
+                G_LIN,
+                "Generalized Linear Model with flexible Tweedie variance power (0=Normal, 1=Poisson, 2=Gamma).",
+                &[("power", json!(1.5)), ("alpha", json!(1.0)), ("link", json!("auto")), ("fit_intercept", json!(true)), ("max_iter", json!(100)), ("tol", json!(1e-4)), ("device", json!("cpu"))],
             ),
             supervised_tpl(
                 "LinearDiscriminantAnalysis",
@@ -539,6 +814,13 @@ impl NodeCatalog {
                 &[("task", json!("classification")), ("n_neighbors", json!(5)), ("weights", json!("uniform")), ("metric", json!("minkowski")), ("p", json!(2.0)), ("device", json!("cpu"))],
             ),
             supervised_tpl(
+                "RadiusNeighbors",
+                "Radius Neighbors",
+                G_NB,
+                "Radius-based nearest neighbors classifier or regressor.",
+                &[("task", json!("classification")), ("radius", json!(5.0)), ("weights", json!("uniform")), ("metric", json!("minkowski")), ("p", json!(2.0)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
                 "GaussianNB",
                 "Gaussian Naive Bayes",
                 G_NB,
@@ -558,6 +840,13 @@ impl NodeCatalog {
                 G_NB,
                 "Multinomial event Naive Bayes classifier for non-negative counts/TF-IDF.",
                 &[("alpha", json!(1.0)), ("fit_prior", json!(true)), ("device", json!("cpu"))],
+            ),
+            supervised_tpl(
+                "ComplementNB",
+                "Complement Naive Bayes",
+                G_NB,
+                "Complement Naive Bayes classifier suited for imbalanced text and count datasets.",
+                &[("alpha", json!(1.0)), ("fit_prior", json!(true)), ("norm", json!(false)), ("device", json!("cpu"))],
             ),
             supervised_tpl(
                 "GaussianProcess",
@@ -657,6 +946,18 @@ impl NodeCatalog {
                 "DBSCAN",
                 "Density-Based Spatial Clustering of Applications with Noise.",
                 &[("eps", json!(1.5)), ("min_samples", json!(4)), ("metric", json!("euclidean")), ("device", json!("cpu"))],
+            ),
+            cluster_tpl(
+                "OPTICS",
+                "OPTICS",
+                "Ordering Points To Identify the Clustering Structure across varying densities.",
+                &[("min_samples", json!(5)), ("max_eps", json!(10.0)), ("metric", json!("euclidean")), ("xi", json!(0.05)), ("device", json!("cpu"))],
+            ),
+            cluster_tpl(
+                "SpectralClustering",
+                "Spectral Clustering",
+                "Graph Laplacian spectral embedding followed by k-means clustering.",
+                &[("n_clusters", json!(3)), ("affinity", json!("rbf")), ("gamma", json!(1.0)), ("n_neighbors", json!(10)), ("n_init", json!(5)), ("random_state", json!(42)), ("device", json!("cpu"))],
             ),
             cluster_tpl(
                 "AgglomerativeClustering",
@@ -832,6 +1133,89 @@ impl NodeCatalog {
                     ("seed", json!(42)),
                 ]),
             },
+            NodeTemplate {
+                kind: "SequentialNN".to_string(),
+                title: "Sequential NN".to_string(),
+                group: G_NN.to_string(),
+                category: NodeCategory::LlmQlora,
+                description: "Custom deep ochreml::nn::Sequential network with LayerNorm/RMSNorm, Dropout, and AdamW/SGD.".to_string(),
+                inputs: vec![PortSpec::input("data", "Train Dataset", PortType::Dataset, true)],
+                outputs: vec![
+                    PortSpec::output("model", "Model", PortType::Model),
+                    PortSpec::output("metrics", "Loss Curve", PortType::Metrics),
+                ],
+                default_params: params_map(&[
+                    ("task", json!("classification")),
+                    ("hidden_dims", json!([64, 32])),
+                    ("activation", json!("gelu")),
+                    ("norm", json!("layernorm")),
+                    ("dropout", json!(0.1)),
+                    ("optimizer", json!("AdamW")),
+                    ("lr", json!(1e-3)),
+                    ("epochs", json!(15)),
+                    ("batch_size", json!(32)),
+                    ("seed", json!(42)),
+                    ("device", json!("cpu")),
+                ]),
+            },
+            NodeTemplate {
+                kind: "ConvNetNode".to_string(),
+                title: "ConvNet (CNN)".to_string(),
+                group: G_NN.to_string(),
+                category: NodeCategory::LlmQlora,
+                description: "Pure-Rust Conv2d + BatchNorm2d + GlobalAvgPool2d neural network via ochreml::nn::cnn.".to_string(),
+                inputs: vec![PortSpec::input("data", "Train Dataset", PortType::Dataset, true)],
+                outputs: vec![
+                    PortSpec::output("model", "Model", PortType::Model),
+                    PortSpec::output("metrics", "Loss Curve", PortType::Metrics),
+                ],
+                default_params: params_map(&[
+                    ("task", json!("classification")),
+                    ("out_channels", json!(8)),
+                    ("kernel_size", json!(3)),
+                    ("optimizer", json!("AdamW")),
+                    ("lr", json!(2e-3)),
+                    ("epochs", json!(10)),
+                    ("batch_size", json!(32)),
+                    ("seed", json!(42)),
+                    ("device", json!("cpu")),
+                ]),
+            },
+            NodeTemplate {
+                kind: "RecurrentNetNode".to_string(),
+                title: "Recurrent Net (RNN/GRU/LSTM)".to_string(),
+                group: G_NN.to_string(),
+                category: NodeCategory::LlmQlora,
+                description: "Sequence modeling with pure-Rust ochreml::nn::rnn (RNN, GRU, or LSTM).".to_string(),
+                inputs: vec![PortSpec::input("data", "Sequence Dataset", PortType::Dataset, true)],
+                outputs: vec![PortSpec::output("metrics", "Loss Curve", PortType::Metrics)],
+                default_params: params_map(&[
+                    ("rnn_kind", json!("GRU")),
+                    ("hidden_size", json!(16)),
+                    ("num_layers", json!(1)),
+                    ("bidirectional", json!(false)),
+                    ("steps", json!(10)),
+                    ("lr", json!(5e-3)),
+                    ("seed", json!(42)),
+                    ("device", json!("cpu")),
+                ]),
+            },
+            NodeTemplate {
+                kind: "BpeTokenizerNode".to_string(),
+                title: "BPE Tokenizer".to_string(),
+                group: G_NN.to_string(),
+                category: NodeCategory::LlmQlora,
+                description: "Encodes text prompts using HuggingFace tokenizer.json via ochreml::nn::BpeTokenizer.".to_string(),
+                inputs: vec![],
+                outputs: vec![PortSpec::output("tokens", "Token Dataset", PortType::TokenDataset)],
+                default_params: params_map(&[
+                    ("tokenizer_path", json!("")),
+                    ("sample_text", json!("Hello Okure pure-Rust ML engine")),
+                    ("seq_len", json!(16)),
+                    ("batch_size", json!(2)),
+                    ("vocab_size", json!(256)),
+                ]),
+            },
 
             // =================================================================
             // 11. Reinforcement Learning (4)
@@ -910,6 +1294,124 @@ impl NodeCatalog {
                     ("total_timesteps", json!(512)),
                     ("eval_episodes", json!(5)),
                     ("seed", json!(42)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "RlBanditNode".to_string(),
+                title: "Multi-Armed Bandit".to_string(),
+                group: G_RL.to_string(),
+                category: NodeCategory::ReinforcementLearning,
+                description: "Trains EpsilonGreedy, UCB1, or ThompsonSampling bandits on pure-Rust BanditEnv.".to_string(),
+                inputs: vec![],
+                outputs: vec![
+                    PortSpec::output("agent", "Bandit Agent", PortType::RlAgent),
+                    PortSpec::output("metrics", "Reward Metrics", PortType::Metrics),
+                ],
+                default_params: params_map(&[
+                    ("bandit_algorithm", json!("UCB1")),
+                    ("n_arms", json!(5)),
+                    ("steps", json!(300)),
+                    ("epsilon", json!(0.1)),
+                    ("ucb_c", json!(1.414)),
+                    ("reward_type", json!("bernoulli")),
+                    ("seed", json!(42)),
+                ]),
+            },
+            NodeTemplate {
+                kind: "SpatialPPONode".to_string(),
+                title: "Spatial PPO (UNet)".to_string(),
+                group: G_RL.to_string(),
+                category: NodeCategory::ReinforcementLearning,
+                description: "3-scale ResNet-UNet SpatialPPO agent for grid/strategy games with .dit persistence.".to_string(),
+                inputs: vec![],
+                outputs: vec![
+                    PortSpec::output("agent", "SpatialPPO Agent", PortType::RlAgent),
+                    PortSpec::output("metrics", "Policy Metrics", PortType::Metrics),
+                ],
+                default_params: params_map(&[
+                    ("in_channels", json!(4)),
+                    ("grid_size", json!(8)),
+                    ("scalar_dim", json!(4)),
+                    ("num_actions", json!(4)),
+                    ("num_spatial_slots", json!(2)),
+                    ("base_channels", json!(8)),
+                    ("lr", json!(3e-4)),
+                    ("n_epochs", json!(2)),
+                    ("batch_size", json!(4)),
+                    ("seed", json!(42)),
+                    ("device", json!("cpu")),
+                ]),
+            },
+
+            // =================================================================
+            // 12. Experimental (OchreML v1.0.1) (4)
+            // =================================================================
+            supervised_tpl(
+                "ResoHDClassifier",
+                "ResoHD Classifier",
+                G_EXP,
+                "Resonant Boosted Hyperdimensional Machine classifier (experimental ochreml v1.0.1).",
+                &[
+                    ("n_stages", json!(4)),
+                    ("probe_dim", json!(128)),
+                    ("stage_dim", json!(256)),
+                    ("z_threshold", json!(2.5)),
+                    ("enable_3rd_order", json!(false)),
+                    ("seed", json!(42)),
+                    ("device", json!("cpu")),
+                ],
+            ),
+            supervised_tpl(
+                "ResoHDRegressor",
+                "ResoHD Regressor",
+                G_EXP,
+                "Resonant Boosted Hyperdimensional Machine regressor with Huber/MSE loss (experimental).",
+                &[
+                    ("loss", json!("huber")),
+                    ("huber_k", json!(1.5)),
+                    ("n_stages", json!(4)),
+                    ("probe_dim", json!(128)),
+                    ("stage_dim", json!(256)),
+                    ("z_threshold", json!(2.5)),
+                    ("seed", json!(42)),
+                    ("device", json!("cpu")),
+                ],
+            ),
+            supervised_tpl(
+                "EntroSketchClassifier",
+                "EntroSketch Classifier",
+                G_EXP,
+                "Linear-time multi-order byte/entropy context-sketch classifier (experimental ochreml v1.0.1).",
+                &[
+                    ("max_order", json!(3)),
+                    ("sketch_bits", json!(12)),
+                    ("numeric_aware", json!(true)),
+                    ("max_bytes", json!(512)),
+                    ("calibrate", json!(true)),
+                    ("device", json!("cpu")),
+                ],
+            ),
+            NodeTemplate {
+                kind: "EntroSketchAnomalyDetector".to_string(),
+                title: "EntroSketch Anomaly".to_string(),
+                group: G_EXP.to_string(),
+                category: NodeCategory::ClassicalMl,
+                description: "Linear-time byte/entropy context-sketch unsupervised anomaly detector (experimental).".to_string(),
+                inputs: vec![
+                    PortSpec::input("data", "Dataset", PortType::Dataset, true),
+                    PortSpec::input("test", "Test Dataset", PortType::Dataset, false),
+                ],
+                outputs: vec![
+                    PortSpec::output("data", "Labeled Dataset", PortType::Dataset),
+                    PortSpec::output("model", "Model", PortType::Model),
+                    PortSpec::output("metrics", "Anomaly Metrics", PortType::Metrics),
+                ],
+                default_params: params_map(&[
+                    ("max_order", json!(3)),
+                    ("sketch_bits", json!(12)),
+                    ("numeric_aware", json!(true)),
+                    ("max_bytes", json!(512)),
+                    ("window_size", json!(32)),
                 ]),
             },
         ];

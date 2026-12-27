@@ -58,6 +58,7 @@ use crate::classical_nodes::{
     NativeEstimator, try_execute_extended_node, wrap_hgb_cls, wrap_hgb_reg,
     wrap_logistic_regression, wrap_rf_cls, wrap_rf_reg, wrap_ridge,
 };
+use crate::extended_nodes::try_execute_v101_node;
 use crate::preflight::{
     param_bool, param_f64, param_str, param_str_list, param_u64, param_usize, param_usize_list,
 };
@@ -403,6 +404,10 @@ pub(crate) enum RlAgentRuntime {
         agent: ExpectedSARSA,
         n_states: usize,
     },
+    Serialized {
+        kind: &'static str,
+        dit_bytes: Vec<u8>,
+    },
 }
 
 fn obs_to_state_idx(obs: &[f32], n_states: usize) -> usize {
@@ -431,6 +436,7 @@ impl RlAgentRuntime {
             Self::QLearning { .. } => "QLearning",
             Self::Sarsa { .. } => "SARSA",
             Self::ExpectedSarsa { .. } => "ExpectedSARSA",
+            Self::Serialized { kind, .. } => kind,
         }
     }
 
@@ -447,6 +453,7 @@ impl RlAgentRuntime {
             Self::QLearning { agent, .. } => agent.to_bytes(),
             Self::Sarsa { agent, .. } => agent.to_bytes(),
             Self::ExpectedSarsa { agent, .. } => agent.to_bytes(),
+            Self::Serialized { dit_bytes, .. } => dit_bytes.clone(),
         }
     }
 
@@ -552,6 +559,9 @@ impl RlAgentRuntime {
                     Self::Sac(_) | Self::Td3(_) => Err(OkureError::CanvasValidation(
                         "SAC and TD3 require a continuous environment such as Pendulum".to_string(),
                     )),
+                    Self::Serialized { kind, .. } => Err(OkureError::CanvasValidation(format!(
+                        "{kind} trains directly inside its own node and connects directly to SaveDit"
+                    ))),
                     Self::QLearning { .. } | Self::Sarsa { .. } | Self::ExpectedSarsa { .. } => {
                         Err(OkureError::CanvasValidation(
                             "Tabular RL agents require GridWorld discrete state environment"
@@ -611,6 +621,9 @@ impl RlAgentRuntime {
                     Self::Sac(_) | Self::Td3(_) => Err(OkureError::CanvasValidation(
                         "SAC and TD3 require a continuous environment such as Pendulum".to_string(),
                     )),
+                    Self::Serialized { kind, .. } => Err(OkureError::CanvasValidation(format!(
+                        "{kind} trains directly inside its own node and connects directly to SaveDit"
+                    ))),
                 }
             }
         }
@@ -740,6 +753,11 @@ impl RlAgentRuntime {
                         let idx = map_ochre(agent.select_action(s, true))?;
                         map_ochre(env.step_discrete(idx))?
                     }
+                    Self::Serialized { kind, .. } => {
+                        return Err(OkureError::CanvasValidation(format!(
+                            "{kind} is already trained and does not evaluate on RustEnv"
+                        )));
+                    }
                 };
                 ep_reward += reward;
                 obs = next_obs;
@@ -770,7 +788,7 @@ pub(crate) fn map_ochre<T>(res: Result<T, OchreError>) -> OkureResult<T> {
     res.map_err(|err| OkureError::CanvasValidation(format!("ochreml error: {err}")))
 }
 
-fn resolve_node_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_node_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     let p = Path::new(raw.trim());
     if p.is_absolute() {
         p.to_path_buf()
@@ -818,6 +836,8 @@ fn execute_single_node(
         "RlTrainEvalNode" => exec_rl_train_eval_node(node, inputs),
         other => {
             if let Some(res) = try_execute_extended_node(node, inputs)? {
+                Ok(res)
+            } else if let Some(res) = try_execute_v101_node(node, inputs, base_dir)? {
                 Ok(res)
             } else {
                 Err(OkureError::CanvasValidation(format!(
@@ -1386,7 +1406,7 @@ fn exec_column_select(
     Ok((outputs, Some(preview)))
 }
 
-fn slice_dataset(ds: &TabularDataset, indices: &[usize]) -> OkureResult<TabularDataset> {
+pub(crate) fn slice_dataset(ds: &TabularDataset, indices: &[usize]) -> OkureResult<TabularDataset> {
     let cols = ds.x.cols;
     let mut data = Vec::with_capacity(indices.len() * cols);
     for &row_idx in indices {
