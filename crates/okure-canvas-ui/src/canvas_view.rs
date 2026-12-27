@@ -14,9 +14,9 @@ use gpui_kit::{
     TextAlign, TextRun, Window, canvas, div, fill, hsla, point, px, quad, size,
 };
 use okure_canvas::{
-    CanvasExecEvent, CanvasGraph, CodegenTarget, NodeCatalog, NodeId, NodePreview, NodeSpec,
-    NodeStatus, NodeTemplate, PortDirection, PortType, PreflightEstimator, PreflightReport,
-    WarningSeverity,
+    CanvasExecEvent, CanvasGraph, CodegenTarget, EdgeId, NodeCatalog, NodeId, NodePreview,
+    NodeSpec, NodeStatus, NodeTemplate, PortDirection, PortType, PreflightEstimator,
+    PreflightReport, WarningSeverity,
 };
 
 use crate::colors::{CanvasPalette, category_accent, port_color, status_color};
@@ -24,17 +24,22 @@ use crate::state::{
     CanvasViewportState, DEFAULT_NODE_WIDTH, GRID_SPACING_WORLD, NODE_HEADER_HEIGHT,
     NODE_PREVIEW_HEIGHT, PORT_DRAW_RADIUS_WORLD, PORT_ROW_HEIGHT, PendingWire,
     bezier_control_points, find_port_anchor_world, input_port_anchor_world, node_bounds_world,
-    output_port_anchor_world,
+    output_port_anchor_world, snap_world_pos,
 };
 
 /// Minimum on-screen grid spacing in pixels before LOD doubles world step size.
 const MIN_GRID_STEP_PX: f32 = 24.0;
 const MAX_SHAPED_TEXT_CACHE_ENTRIES: usize = 512;
+const MAX_UNDO_HISTORY: usize = 50;
+const EDGE_HIT_THRESHOLD_PX: f32 = 8.0;
+const MINIMAP_WIDTH: f32 = 164.0;
+const MINIMAP_HEIGHT: f32 = 104.0;
 
 /// Events emitted by [`CanvasView`] for the host application (`okure-app`).
 #[derive(Debug, Clone)]
 pub enum CanvasViewEvent {
     RunNativeRequested(CanvasGraph),
+    RunSubgraphRequested(CanvasGraph),
     StopRequested,
     ExportNotebookRequested(CanvasGraph, CodegenTarget),
     RunKaggleOvernightRequested(CanvasGraph),
@@ -47,10 +52,15 @@ enum DragMode {
     Pan {
         last_screen: [f32; 2],
     },
-    MoveNode {
-        node_id: NodeId,
-        last_world: [f32; 2],
+    MoveNodes {
+        origins: Vec<(NodeId, [f32; 2])>,
+        start_world: [f32; 2],
         moved: bool,
+        snapshot_before: CanvasGraph,
+    },
+    Marquee {
+        start_screen: [f32; 2],
+        cur_screen: [f32; 2],
     },
     Wire(PendingWire),
 }
@@ -118,13 +128,20 @@ impl ShapedLineCache {
     }
 }
 
-/// Interactive 120 FPS GPUI pan/zoom Bezier node canvas and compact top execution bar.
+/// Interactive 120 FPS GPUI pan/zoom Bezier node canvas.
 pub struct CanvasView {
     focus_handle: FocusHandle,
     scene: Rc<RefCell<CanvasSceneData>>,
     text_cache: Rc<RefCell<ShapedLineCache>>,
     viewport: CanvasViewportState,
-    selected_node: Option<NodeId>,
+    selected_nodes: HashSet<NodeId>,
+    primary_selected: Option<NodeId>,
+    selected_edge: Option<EdgeId>,
+    hovered_edge: Option<EdgeId>,
+    undo_stack: Vec<CanvasGraph>,
+    redo_stack: Vec<CanvasGraph>,
+    snap_to_grid: bool,
+    show_minimap: bool,
     preflight: PreflightReport,
     is_running: bool,
     export_target: CodegenTarget,
@@ -132,6 +149,10 @@ pub struct CanvasView {
     right_press_screen: Option<[f32; 2]>,
     context_menu_pos: Option<[f32; 2]>,
     context_menu_group: Option<String>,
+    context_menu_edge: Option<EdgeId>,
+    quick_add_pos: Option<[f32; 2]>,
+    quick_add_query: String,
+    quick_add_selected: usize,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     needs_initial_fit: bool,
 }
@@ -158,7 +179,14 @@ impl CanvasView {
             })),
             text_cache: Rc::new(RefCell::new(ShapedLineCache::default())),
             viewport: CanvasViewportState::new(),
-            selected_node: None,
+            selected_nodes: HashSet::new(),
+            primary_selected: None,
+            selected_edge: None,
+            hovered_edge: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            snap_to_grid: true,
+            show_minimap: false,
             preflight,
             is_running: false,
             export_target: CodegenTarget::PythonLocal,
@@ -166,6 +194,10 @@ impl CanvasView {
             right_press_screen: None,
             context_menu_pos: None,
             context_menu_group: None,
+            context_menu_edge: None,
+            quick_add_pos: None,
+            quick_add_query: String::new(),
+            quick_add_selected: 0,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             needs_initial_fit: true,
         }
@@ -192,13 +224,176 @@ impl CanvasView {
             scene.node_messages.clear();
             scene.graph.clone()
         };
-        self.selected_node = None;
+        self.selected_nodes.clear();
+        self.primary_selected = None;
+        self.selected_edge = None;
+        self.hovered_edge = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.drag_mode = None;
         self.needs_initial_fit = true;
         self.refresh_preflight();
         cx.emit(CanvasViewEvent::SelectionChanged(None));
         cx.emit(CanvasViewEvent::GraphChanged(emitted));
         cx.notify();
+    }
+
+    fn push_undo_snapshot(&mut self, snapshot: CanvasGraph) {
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+    }
+
+    /// Returns `true` when at least one undo step is available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns `true` when at least one redo step is available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Restores the previous graph snapshot from the undo stack.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.scene.borrow().graph.clone();
+        self.redo_stack.push(current);
+        self.apply_restored_graph(prev, cx);
+        true
+    }
+
+    /// Re-applies the next graph snapshot from the redo stack.
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.scene.borrow().graph.clone();
+        self.undo_stack.push(current);
+        self.apply_restored_graph(next, cx);
+        true
+    }
+
+    fn apply_restored_graph(&mut self, restored: CanvasGraph, cx: &mut Context<Self>) {
+        let emitted = {
+            let mut scene = self.scene.borrow_mut();
+            scene.graph = restored;
+            let live_ids: HashSet<NodeId> = scene.graph.nodes.iter().map(|n| n.id).collect();
+            scene.node_statuses.retain(|id, _| live_ids.contains(id));
+            scene.node_previews.retain(|id, _| live_ids.contains(id));
+            scene.node_messages.retain(|id, _| live_ids.contains(id));
+            scene.graph.clone()
+        };
+        self.selected_nodes.retain(|id| emitted.node(*id).is_some());
+        if self
+            .primary_selected
+            .is_some_and(|id| !self.selected_nodes.contains(&id))
+        {
+            self.primary_selected = self.selected_nodes.iter().next().copied();
+            cx.emit(CanvasViewEvent::SelectionChanged(self.primary_selected));
+        }
+        self.selected_edge = None;
+        self.hovered_edge = None;
+        self.refresh_preflight();
+        cx.emit(CanvasViewEvent::GraphChanged(emitted));
+        cx.notify();
+    }
+
+    /// Automatically lays out all nodes left-to-right by topological layer and fits the viewport.
+    pub fn auto_layout(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.scene.borrow().graph.clone();
+        if snapshot.nodes.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot(snapshot);
+        let emitted = {
+            let mut scene = self.scene.borrow_mut();
+            scene.graph.auto_layout_dag();
+            scene.graph.clone()
+        };
+        self.refresh_preflight();
+        self.fit_view(cx);
+        cx.emit(CanvasViewEvent::GraphChanged(emitted));
+    }
+
+    /// Duplicates all currently selected nodes (including internal edges) and selects the copies.
+    pub fn duplicate_selected(&mut self, cx: &mut Context<Self>) -> usize {
+        let ids: Vec<NodeId> = self.selected_nodes.iter().copied().collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        let snapshot = self.scene.borrow().graph.clone();
+        self.push_undo_snapshot(snapshot);
+        let (created, emitted) = {
+            let mut scene = self.scene.borrow_mut();
+            let offset = if self.snap_to_grid {
+                [GRID_SPACING_WORLD * 2.0, GRID_SPACING_WORLD * 2.0]
+            } else {
+                [36.0, 36.0]
+            };
+            let created = scene.graph.duplicate_nodes(&ids, offset);
+            for &id in &created {
+                scene.node_statuses.insert(id, NodeStatus::Idle);
+            }
+            (created, scene.graph.clone())
+        };
+        if created.is_empty() {
+            return 0;
+        }
+        self.selected_nodes = created.iter().copied().collect();
+        self.primary_selected = created.first().copied();
+        self.selected_edge = None;
+        self.refresh_preflight();
+        cx.emit(CanvasViewEvent::SelectionChanged(self.primary_selected));
+        cx.emit(CanvasViewEvent::GraphChanged(emitted));
+        cx.notify();
+        created.len()
+    }
+
+    /// Opens the floating Quick-Add node search palette at the viewport center.
+    pub fn open_quick_add_at_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        let sz = self.current_viewport_size();
+        self.open_quick_add_at([sz[0] * 0.5, sz[1] * 0.35], cx);
+    }
+
+    fn open_quick_add_at(&mut self, screen: [f32; 2], cx: &mut Context<Self>) {
+        self.context_menu_pos = None;
+        self.context_menu_group = None;
+        self.context_menu_edge = None;
+        self.quick_add_pos = Some(screen);
+        self.quick_add_query.clear();
+        self.quick_add_selected = 0;
+        cx.notify();
+    }
+
+    /// Toggles snap-to-grid alignment during node dragging and insertion.
+    pub fn toggle_snap_to_grid(&mut self, cx: &mut Context<Self>) {
+        self.snap_to_grid = !self.snap_to_grid;
+        cx.notify();
+    }
+
+    /// Toggles the floating bottom-left minimap overlay.
+    pub fn toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        self.show_minimap = !self.show_minimap;
+        cx.notify();
+    }
+
+    /// Cycles the active notebook export target (`Python Local` -> `Rust Evcxr` -> `Kaggle`).
+    pub fn cycle_export_target(&mut self, cx: &mut Context<Self>) -> CodegenTarget {
+        self.export_target = match self.export_target {
+            CodegenTarget::PythonLocal => CodegenTarget::RustEvcxr,
+            CodegenTarget::RustEvcxr => CodegenTarget::PythonKaggleOvernight,
+            CodegenTarget::PythonKaggleOvernight | CodegenTarget::PythonColab => {
+                CodegenTarget::PythonLocal
+            }
+        };
+        cx.notify();
+        self.export_target
     }
 
     /// Instantiates a node from `template` near the viewport center and selects it.
@@ -219,6 +414,7 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let target_world = self.viewport.screen_to_world(screen);
+        let snapshot_before = self.scene.borrow().graph.clone();
 
         let added = {
             let mut scene = self.scene.borrow_mut();
@@ -227,10 +423,15 @@ impl CanvasView {
             } else {
                 0.0
             };
-            let pos = [
+            let raw_pos = [
                 target_world[0] - DEFAULT_NODE_WIDTH * 0.5 + stagger,
                 target_world[1] - 40.0 + stagger,
             ];
+            let pos = if self.snap_to_grid {
+                snap_world_pos(raw_pos, GRID_SPACING_WORLD)
+            } else {
+                raw_pos
+            };
             let node = template.instantiate(pos);
             let node_id = node.id;
             if scene.graph.add_node(node).is_ok() {
@@ -242,7 +443,11 @@ impl CanvasView {
         };
 
         if let Some((node_id, emitted)) = added {
-            self.selected_node = Some(node_id);
+            self.push_undo_snapshot(snapshot_before);
+            self.selected_nodes.clear();
+            self.selected_nodes.insert(node_id);
+            self.primary_selected = Some(node_id);
+            self.selected_edge = None;
             self.refresh_preflight();
             cx.emit(CanvasViewEvent::SelectionChanged(Some(node_id)));
             cx.emit(CanvasViewEvent::GraphChanged(emitted));
@@ -258,6 +463,7 @@ impl CanvasView {
         val: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        let snapshot_before = self.scene.borrow().graph.clone();
         let emitted = {
             let mut scene = self.scene.borrow_mut();
             if let Some(node) = scene.graph.node_mut(id) {
@@ -268,6 +474,7 @@ impl CanvasView {
             }
         };
         if let Some(graph_copy) = emitted {
+            self.push_undo_snapshot(snapshot_before);
             self.refresh_preflight();
             cx.emit(CanvasViewEvent::GraphChanged(graph_copy));
             cx.notify();
@@ -305,9 +512,9 @@ impl CanvasView {
         &self.preflight
     }
 
-    /// Returns the currently selected [`NodeId`], if any.
+    /// Returns the primary selected [`NodeId`], if any.
     pub fn selected_node(&self) -> Option<NodeId> {
-        self.selected_node
+        self.primary_selected
     }
 
     /// Returns the execution [`NodeStatus`] of `id` (defaults to [`NodeStatus::Idle`]).
@@ -409,9 +616,85 @@ impl CanvasView {
     }
 
     fn set_selection(&mut self, next: Option<NodeId>, cx: &mut Context<Self>) {
-        if self.selected_node != next {
-            self.selected_node = next;
+        self.selected_nodes.clear();
+        if let Some(id) = next {
+            self.selected_nodes.insert(id);
+        }
+        if self.primary_selected != next {
+            self.primary_selected = next;
             cx.emit(CanvasViewEvent::SelectionChanged(next));
+        }
+    }
+
+    fn toggle_node_selection(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if self.selected_nodes.contains(&id) {
+            self.selected_nodes.remove(&id);
+            if self.primary_selected == Some(id) {
+                self.primary_selected = self.selected_nodes.iter().next().copied();
+                cx.emit(CanvasViewEvent::SelectionChanged(self.primary_selected));
+            }
+        } else {
+            self.selected_nodes.insert(id);
+            self.primary_selected = Some(id);
+            cx.emit(CanvasViewEvent::SelectionChanged(Some(id)));
+        }
+    }
+
+    fn delete_selected_nodes(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<NodeId> = self.selected_nodes.iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let snapshot_before = self.scene.borrow().graph.clone();
+        let removed_any = {
+            let mut scene = self.scene.borrow_mut();
+            let mut any = false;
+            for id in &ids {
+                if scene.graph.remove_node(*id) {
+                    scene.node_statuses.remove(id);
+                    scene.node_previews.remove(id);
+                    scene.node_messages.remove(id);
+                    any = true;
+                }
+            }
+            any.then(|| scene.graph.clone())
+        };
+        if let Some(snapshot) = removed_any {
+            self.push_undo_snapshot(snapshot_before);
+            self.selected_nodes.clear();
+            self.primary_selected = None;
+            self.selected_edge = None;
+            cx.emit(CanvasViewEvent::SelectionChanged(None));
+            self.refresh_preflight();
+            cx.emit(CanvasViewEvent::GraphChanged(snapshot));
+            cx.notify();
+        }
+    }
+
+    fn disconnect_edge_by_id(&mut self, edge_id: EdgeId, cx: &mut Context<Self>) {
+        let snapshot_before = self.scene.borrow().graph.clone();
+        let updated = {
+            let mut scene = self.scene.borrow_mut();
+            scene.graph.disconnect(edge_id).then(|| scene.graph.clone())
+        };
+        if let Some(snapshot) = updated {
+            self.push_undo_snapshot(snapshot_before);
+            if self.selected_edge == Some(edge_id) {
+                self.selected_edge = None;
+            }
+            if self.hovered_edge == Some(edge_id) {
+                self.hovered_edge = None;
+            }
+            self.refresh_preflight();
+            cx.emit(CanvasViewEvent::GraphChanged(snapshot));
+            cx.notify();
+        }
+    }
+
+    fn run_up_to_node(&mut self, node_id: NodeId, cx: &mut Context<Self>) {
+        let sub = self.scene.borrow().graph.subgraph_up_to(node_id);
+        if !sub.nodes.is_empty() {
+            cx.emit(CanvasViewEvent::RunSubgraphRequested(sub));
         }
     }
 
@@ -434,13 +717,18 @@ impl CanvasView {
         self.focus_handle.focus(window, cx);
         self.context_menu_pos = None;
         self.context_menu_group = None;
+        self.context_menu_edge = None;
+        self.quick_add_pos = None;
         let screen = self.local_screen_pos(event.position);
+        let shift = event.modifiers.shift;
+        let alt = event.modifiers.alt;
 
         enum HitOutcome {
             StartOutputWire(PendingWire, NodeId),
-            RerouteInputWire(PendingWire, CanvasGraph),
+            RerouteInputWire(PendingWire, CanvasGraph, CanvasGraph),
             MoveNode(NodeId),
-            Pan,
+            SelectEdge(EdgeId),
+            EmptyCanvas,
         }
 
         let outcome = {
@@ -466,6 +754,7 @@ impl CanvasView {
                             })
                             .cloned();
                         if let Some(edge) = existing {
+                            let before = scene.graph.clone();
                             let start_world = scene
                                 .graph
                                 .node(edge.from_node)
@@ -486,47 +775,92 @@ impl CanvasView {
                                 start_world,
                             );
                             wire.update_cursor(&scene.graph, &self.viewport, screen);
-                            HitOutcome::RerouteInputWire(wire, scene.graph.clone())
+                            HitOutcome::RerouteInputWire(wire, before, scene.graph.clone())
                         } else if let Some(node_id) =
                             self.viewport.hit_test_node(&scene.graph, screen)
                         {
                             HitOutcome::MoveNode(node_id)
                         } else {
-                            HitOutcome::Pan
+                            HitOutcome::EmptyCanvas
                         }
                     }
                 }
             } else if let Some(node_id) = self.viewport.hit_test_node(&scene.graph, screen) {
                 HitOutcome::MoveNode(node_id)
+            } else if let Some(edge_id) =
+                self.viewport
+                    .hit_test_edge(&scene.graph, screen, EDGE_HIT_THRESHOLD_PX)
+            {
+                HitOutcome::SelectEdge(edge_id)
             } else {
-                HitOutcome::Pan
+                HitOutcome::EmptyCanvas
             }
         };
 
         match outcome {
             HitOutcome::StartOutputWire(wire, node_id) => {
+                self.selected_edge = None;
                 self.set_selection(Some(node_id), cx);
                 self.drag_mode = Some(DragMode::Wire(wire));
             }
-            HitOutcome::RerouteInputWire(wire, updated_graph) => {
+            HitOutcome::RerouteInputWire(wire, before_graph, updated_graph) => {
+                self.selected_edge = None;
+                self.push_undo_snapshot(before_graph);
                 self.refresh_preflight();
                 cx.emit(CanvasViewEvent::GraphChanged(updated_graph));
                 self.drag_mode = Some(DragMode::Wire(wire));
             }
             HitOutcome::MoveNode(node_id) => {
-                self.set_selection(Some(node_id), cx);
+                self.selected_edge = None;
+                if shift {
+                    self.toggle_node_selection(node_id, cx);
+                } else if !self.selected_nodes.contains(&node_id) {
+                    self.set_selection(Some(node_id), cx);
+                } else if self.primary_selected != Some(node_id) {
+                    self.primary_selected = Some(node_id);
+                    cx.emit(CanvasViewEvent::SelectionChanged(Some(node_id)));
+                }
                 let world = self.viewport.screen_to_world(screen);
-                self.drag_mode = Some(DragMode::MoveNode {
-                    node_id,
-                    last_world: world,
+                let (origins, snapshot_before) = {
+                    let scene = self.scene.borrow();
+                    let origins = self
+                        .selected_nodes
+                        .iter()
+                        .filter_map(|&id| scene.graph.node(id).map(|n| (id, n.position)))
+                        .collect();
+                    (origins, scene.graph.clone())
+                };
+                self.drag_mode = Some(DragMode::MoveNodes {
+                    origins,
+                    start_world: world,
                     moved: false,
+                    snapshot_before,
                 });
             }
-            HitOutcome::Pan => {
+            HitOutcome::SelectEdge(edge_id) => {
                 self.set_selection(None, cx);
-                self.drag_mode = Some(DragMode::Pan {
-                    last_screen: screen,
-                });
+                self.selected_edge = Some(edge_id);
+                self.drag_mode = None;
+            }
+            HitOutcome::EmptyCanvas => {
+                self.selected_edge = None;
+                if event.click_count >= 2 && !alt && !shift {
+                    self.open_quick_add_at(screen, cx);
+                    return;
+                }
+                if alt {
+                    self.drag_mode = Some(DragMode::Pan {
+                        last_screen: screen,
+                    });
+                } else {
+                    if !shift {
+                        self.set_selection(None, cx);
+                    }
+                    self.drag_mode = Some(DragMode::Marquee {
+                        start_screen: screen,
+                        cur_screen: screen,
+                    });
+                }
             }
         }
         cx.notify();
@@ -541,6 +875,8 @@ impl CanvasView {
         self.focus_handle.focus(window, cx);
         self.context_menu_pos = None;
         self.context_menu_group = None;
+        self.context_menu_edge = None;
+        self.quick_add_pos = None;
         let screen = self.local_screen_pos(event.position);
         if event.button == MouseButton::Right {
             self.right_press_screen = Some(screen);
@@ -564,12 +900,28 @@ impl CanvasView {
             let dx = screen[0] - start[0];
             let dy = screen[1] - start[1];
             if dx * dx + dy * dy < 16.0 {
-                let hit_node = {
+                let (hit_node, hit_edge) = {
                     let scene = self.scene.borrow();
-                    self.viewport.hit_test_node(&scene.graph, screen)
+                    let n = self.viewport.hit_test_node(&scene.graph, screen);
+                    let e = if n.is_none() {
+                        self.viewport
+                            .hit_test_edge(&scene.graph, screen, EDGE_HIT_THRESHOLD_PX)
+                    } else {
+                        None
+                    };
+                    (n, e)
                 };
                 if let Some(node_id) = hit_node {
-                    self.set_selection(Some(node_id), cx);
+                    if !self.selected_nodes.contains(&node_id) {
+                        self.set_selection(Some(node_id), cx);
+                    }
+                    self.selected_edge = None;
+                    self.context_menu_edge = None;
+                } else if let Some(edge_id) = hit_edge {
+                    self.selected_edge = Some(edge_id);
+                    self.context_menu_edge = Some(edge_id);
+                } else {
+                    self.context_menu_edge = None;
                 }
                 self.context_menu_pos = Some(screen);
                 self.context_menu_group = None;
@@ -584,10 +936,23 @@ impl CanvasView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let screen = self.local_screen_pos(event.position);
         let Some(mode) = self.drag_mode.take() else {
+            let next_hovered = {
+                let scene = self.scene.borrow();
+                if self.viewport.hit_test_node(&scene.graph, screen).is_some() {
+                    None
+                } else {
+                    self.viewport
+                        .hit_test_edge(&scene.graph, screen, EDGE_HIT_THRESHOLD_PX)
+                }
+            };
+            if self.hovered_edge != next_hovered {
+                self.hovered_edge = next_hovered;
+                cx.notify();
+            }
             return;
         };
-        let screen = self.local_screen_pos(event.position);
 
         match mode {
             DragMode::Pan { last_screen } => {
@@ -598,26 +963,52 @@ impl CanvasView {
                 });
                 cx.notify();
             }
-            DragMode::MoveNode {
-                node_id,
-                last_world,
+            DragMode::MoveNodes {
+                origins,
+                start_world,
                 mut moved,
+                snapshot_before,
             } => {
                 let world = self.viewport.screen_to_world(screen);
-                let dx = world[0] - last_world[0];
-                let dy = world[1] - last_world[1];
-                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                let dx = world[0] - start_world[0];
+                let dy = world[1] - start_world[1];
+                if dx.abs() > 0.5 || dy.abs() > 0.5 {
                     let mut scene = self.scene.borrow_mut();
-                    if let Some(node) = scene.graph.node_mut(node_id) {
-                        node.position[0] += dx;
-                        node.position[1] += dy;
-                        moved = true;
+                    for &(node_id, origin_pos) in &origins {
+                        if let Some(node) = scene.graph.node_mut(node_id) {
+                            let raw = [origin_pos[0] + dx, origin_pos[1] + dy];
+                            node.position = if self.snap_to_grid {
+                                snap_world_pos(raw, GRID_SPACING_WORLD)
+                            } else {
+                                raw
+                            };
+                            moved = true;
+                        }
                     }
                 }
-                self.drag_mode = Some(DragMode::MoveNode {
-                    node_id,
-                    last_world: world,
+                self.drag_mode = Some(DragMode::MoveNodes {
+                    origins,
+                    start_world,
                     moved,
+                    snapshot_before,
+                });
+                cx.notify();
+            }
+            DragMode::Marquee { start_screen, .. } => {
+                let rect = [start_screen[0], start_screen[1], screen[0], screen[1]];
+                let hits = {
+                    let scene = self.scene.borrow();
+                    self.viewport.nodes_in_screen_rect(&scene.graph, rect)
+                };
+                self.selected_nodes = hits.iter().copied().collect();
+                let next_primary = hits.first().copied();
+                if self.primary_selected != next_primary {
+                    self.primary_selected = next_primary;
+                    cx.emit(CanvasViewEvent::SelectionChanged(next_primary));
+                }
+                self.drag_mode = Some(DragMode::Marquee {
+                    start_screen,
+                    cur_screen: screen,
                 });
                 cx.notify();
             }
@@ -637,9 +1028,14 @@ impl CanvasView {
             return;
         };
         match mode {
-            DragMode::Pan { .. } => {}
-            DragMode::MoveNode { moved, .. } => {
+            DragMode::Pan { .. } | DragMode::Marquee { .. } => {}
+            DragMode::MoveNodes {
+                moved,
+                snapshot_before,
+                ..
+            } => {
                 if moved {
+                    self.push_undo_snapshot(snapshot_before);
                     self.refresh_preflight();
                     let snapshot = self.scene.borrow().graph.clone();
                     cx.emit(CanvasViewEvent::GraphChanged(snapshot));
@@ -647,6 +1043,7 @@ impl CanvasView {
             }
             DragMode::Wire(wire) => {
                 if wire.is_compatible {
+                    let snapshot_before = self.scene.borrow().graph.clone();
                     let committed = {
                         let mut scene = self.scene.borrow_mut();
                         if wire.commit(&mut scene.graph).is_ok() {
@@ -656,6 +1053,7 @@ impl CanvasView {
                         }
                     };
                     if let Some(snapshot) = committed {
+                        self.push_undo_snapshot(snapshot_before);
                         self.refresh_preflight();
                         cx.emit(CanvasViewEvent::GraphChanged(snapshot));
                     }
@@ -690,6 +1088,7 @@ impl CanvasView {
     }
 
     fn delete_node_by_id(&mut self, node_id: NodeId, cx: &mut Context<Self>) {
+        let snapshot_before = self.scene.borrow().graph.clone();
         let removed_graph = {
             let mut scene = self.scene.borrow_mut();
             if scene.graph.remove_node(node_id) {
@@ -702,14 +1101,27 @@ impl CanvasView {
             }
         };
         if let Some(snapshot) = removed_graph {
-            if self.selected_node == Some(node_id) {
-                self.selected_node = None;
-                cx.emit(CanvasViewEvent::SelectionChanged(None));
+            self.push_undo_snapshot(snapshot_before);
+            self.selected_nodes.remove(&node_id);
+            if self.primary_selected == Some(node_id) {
+                self.primary_selected = self.selected_nodes.iter().next().copied();
+                cx.emit(CanvasViewEvent::SelectionChanged(self.primary_selected));
             }
             self.refresh_preflight();
             cx.emit(CanvasViewEvent::GraphChanged(snapshot));
             cx.notify();
         }
+    }
+
+    fn filtered_quick_add_templates(&self) -> Vec<NodeTemplate> {
+        let catalog = NodeCatalog::builtin();
+        let q = self.quick_add_query.trim();
+        let items: Vec<NodeTemplate> = if q.is_empty() {
+            catalog.all().iter().take(12).cloned().collect()
+        } else {
+            catalog.search(q).into_iter().take(12).cloned().collect()
+        };
+        items
     }
 
     fn handle_key_down(
@@ -719,22 +1131,167 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
+
+        // Quick-Add Search Overlay captures typing and navigation while open.
+        if let Some(pos) = self.quick_add_pos {
+            match key {
+                "escape" => {
+                    self.quick_add_pos = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    let len = self.filtered_quick_add_templates().len();
+                    if len > 0 {
+                        self.quick_add_selected = (self.quick_add_selected + 1) % len;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    let len = self.filtered_quick_add_templates().len();
+                    if len > 0 {
+                        self.quick_add_selected = if self.quick_add_selected == 0 {
+                            len - 1
+                        } else {
+                            self.quick_add_selected - 1
+                        };
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    let matches = self.filtered_quick_add_templates();
+                    if let Some(tpl) = matches.get(self.quick_add_selected) {
+                        self.quick_add_pos = None;
+                        self.add_node_at_screen(tpl, pos, false, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    self.quick_add_query.pop();
+                    self.quick_add_selected = 0;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if !ctrl_or_cmd
+                        && !alt
+                        && let Some(ref ch_str) = event.keystroke.key_char
+                        && !ch_str.chars().any(char::is_control)
+                    {
+                        self.quick_add_query.push_str(ch_str);
+                        self.quick_add_selected = 0;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+
         if key == "escape" {
             self.drag_mode = None;
             self.right_press_screen = None;
             self.context_menu_pos = None;
             self.context_menu_group = None;
+            self.context_menu_edge = None;
+            self.quick_add_pos = None;
+            self.selected_edge = None;
             cx.notify();
             return;
         }
-        if (key == "delete" || key == "backspace")
-            && !event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.platform
-            && !event.keystroke.modifiers.alt
-            && let Some(node_id) = self.selected_node
-        {
-            self.delete_node_by_id(node_id, cx);
-            cx.stop_propagation();
+
+        if ctrl_or_cmd && !alt {
+            match key {
+                "z" if shift => {
+                    self.redo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "z" => {
+                    self.undo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "y" => {
+                    self.redo(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "d" => {
+                    self.duplicate_selected(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "a" => {
+                    let ids: Vec<NodeId> = self
+                        .scene
+                        .borrow()
+                        .graph
+                        .nodes
+                        .iter()
+                        .map(|n| n.id)
+                        .collect();
+                    self.selected_nodes = ids.iter().copied().collect();
+                    self.primary_selected = ids.first().copied();
+                    self.selected_edge = None;
+                    cx.emit(CanvasViewEvent::SelectionChanged(self.primary_selected));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !ctrl_or_cmd && !alt {
+            match key {
+                "delete" | "backspace" => {
+                    if let Some(edge_id) = self.selected_edge {
+                        self.disconnect_edge_by_id(edge_id, cx);
+                        cx.stop_propagation();
+                    } else if !self.selected_nodes.is_empty() {
+                        self.delete_selected_nodes(cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "a" if shift => {
+                    let sz = self.current_viewport_size();
+                    self.open_quick_add_at([sz[0] * 0.5, sz[1] * 0.35], cx);
+                    cx.stop_propagation();
+                }
+                "space" => {
+                    let sz = self.current_viewport_size();
+                    self.open_quick_add_at([sz[0] * 0.5, sz[1] * 0.35], cx);
+                    cx.stop_propagation();
+                }
+                "l" => {
+                    self.auto_layout(cx);
+                    cx.stop_propagation();
+                }
+                "g" => {
+                    self.toggle_snap_to_grid(cx);
+                    cx.stop_propagation();
+                }
+                "m" => {
+                    self.toggle_minimap(cx);
+                    cx.stop_propagation();
+                }
+                "f" => {
+                    self.fit_view(cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -763,36 +1320,27 @@ impl CanvasView {
 
         let warn_count = self.preflight.warnings.len();
         let preflight_label = if warn_count > 0 {
-            format!(
-                "RAM {:.0}MB  VRAM {:.0}MB  {}  ({}w)",
-                self.preflight.peak_ram_mb,
-                self.preflight.peak_vram_mb,
-                format_param_count(self.preflight.total_params),
-                warn_count,
-            )
+            format!("{:.0}MB · {}w", self.preflight.peak_ram_mb, warn_count)
         } else {
-            format!(
-                "RAM {:.0}MB  VRAM {:.0}MB  {}",
-                self.preflight.peak_ram_mb,
-                self.preflight.peak_vram_mb,
-                format_param_count(self.preflight.total_params),
-            )
+            format!("{:.0}MB", self.preflight.peak_ram_mb)
         };
+        let snap_on = self.snap_to_grid;
+        let map_on = self.show_minimap;
 
         div()
             .id("canvas-floating-viewport-hud")
             .absolute()
-            .bottom(px(10.0))
-            .right(px(10.0))
+            .bottom(px(12.0))
+            .right(px(12.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .h_flex()
-            .h(px(24.0))
+            .h(px(28.0))
             .px(px(8.0))
             .gap(px(6.0))
             .items_center()
-            .rounded(px(4.0))
-            .bg(theme_colors.tab_bar.opacity(0.95))
+            .rounded(px(6.0))
+            .bg(theme_colors.tab_bar.opacity(0.94))
             .border_1()
             .border_color(theme_colors.border)
             .child(
@@ -812,11 +1360,11 @@ impl CanvasView {
             .child(
                 div()
                     .id("canvas-zoom-out")
-                    .px(px(4.0))
-                    .h(px(18.0))
+                    .px(px(5.0))
+                    .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(2.0))
+                    .rounded(px(3.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme_colors.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -841,11 +1389,11 @@ impl CanvasView {
             .child(
                 div()
                     .id("canvas-zoom-in")
-                    .px(px(4.0))
-                    .h(px(18.0))
+                    .px(px(5.0))
+                    .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(2.0))
+                    .rounded(px(3.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme_colors.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -865,10 +1413,10 @@ impl CanvasView {
                 div()
                     .id("canvas-fit-view")
                     .px(px(5.0))
-                    .h(px(18.0))
+                    .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(2.0))
+                    .rounded(px(3.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme_colors.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -881,6 +1429,271 @@ impl CanvasView {
                             .child("Fit"),
                     ),
             )
+            .child(div().w(px(1.0)).h(px(12.0)).bg(theme_colors.border))
+            .child(
+                div()
+                    .id("canvas-toggle-snap")
+                    .px(px(5.0))
+                    .h(px(20.0))
+                    .h_flex()
+                    .items_center()
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .when(snap_on, |d| d.bg(theme_colors.accent.opacity(0.65)))
+                    .hover(|s| s.bg(theme_colors.accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_snap_to_grid(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if snap_on {
+                                theme_colors.foreground
+                            } else {
+                                theme_colors.muted_foreground
+                            })
+                            .child("Snap"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("canvas-toggle-map")
+                    .px(px(5.0))
+                    .h(px(20.0))
+                    .h_flex()
+                    .items_center()
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .when(map_on, |d| d.bg(theme_colors.accent.opacity(0.65)))
+                    .hover(|s| s.bg(theme_colors.accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_minimap(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if map_on {
+                                theme_colors.foreground
+                            } else {
+                                theme_colors.muted_foreground
+                            })
+                            .child("Map"),
+                    ),
+            )
+    }
+
+    fn render_quick_add_overlay(&self, pos: [f32; 2], cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_colors = cx.theme().colors;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let is_dark = cx.theme().is_dark();
+        let bounds_sz = self.current_viewport_size();
+        let left_px = (pos[0] - 135.0).clamp(12.0, (bounds_sz[0] - 282.0).max(12.0));
+        let top_px = (pos[1] - 20.0).clamp(12.0, (bounds_sz[1] - 320.0).max(12.0));
+        let matches = self.filtered_quick_add_templates();
+        let selected_ix = self.quick_add_selected.min(matches.len().saturating_sub(1));
+        let query_display = if self.quick_add_query.is_empty() {
+            "Search 74 nodes (e.g. Ridge, PCA, LoRA)...".to_string()
+        } else {
+            self.quick_add_query.clone()
+        };
+        let query_empty = self.quick_add_query.is_empty();
+
+        div()
+            .id("canvas-quick-add-overlay")
+            .absolute()
+            .left(px(left_px))
+            .top(px(top_px))
+            .w(px(270.0))
+            .v_flex()
+            .p(px(6.0))
+            .gap(px(4.0))
+            .rounded(px(6.0))
+            .bg(theme_colors.popover)
+            .border_1()
+            .border_color(theme_colors.border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .h(px(26.0))
+                    .px_2()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(4.0))
+                    .bg(theme_colors.background)
+                    .border_1()
+                    .border_color(theme_colors.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if query_empty {
+                                theme_colors.muted_foreground
+                            } else {
+                                theme_colors.foreground
+                            })
+                            .truncate()
+                            .child(query_display),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_size(px(9.5))
+                            .text_color(theme_colors.muted_foreground)
+                            .child("Enter"),
+                    ),
+            )
+            .when(matches.is_empty(), |box_el| {
+                box_el.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme_colors.muted_foreground)
+                        .child("No matching node found."),
+                )
+            })
+            .children(matches.into_iter().enumerate().map(|(ix, tpl)| {
+                let is_sel = ix == selected_ix;
+                let dot = category_accent(tpl.category, is_dark);
+                let title = tpl.title.clone();
+                let group = tpl.group.clone();
+                div()
+                    .id(("quick-add-item", ix))
+                    .h(px(24.0))
+                    .px_2()
+                    .gap_2()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .when(is_sel, |d| d.bg(theme_colors.accent))
+                    .hover(|s| s.bg(theme_colors.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.quick_add_pos = None;
+                        this.add_node_at_screen(&tpl, pos, false, cx);
+                    }))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(dot))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme_colors.foreground)
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme_colors.muted_foreground)
+                            .truncate()
+                            .child(group),
+                    )
+            }))
+    }
+
+    fn render_minimap(&self, palette: &CanvasPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_colors = cx.theme().colors;
+        let scene_rc = Rc::clone(&self.scene);
+        let viewport = self.viewport;
+        let viewport_sz = self.current_viewport_size();
+        let palette_copy = *palette;
+
+        div()
+            .id("canvas-minimap")
+            .absolute()
+            .bottom(px(12.0))
+            .left(px(12.0))
+            .w(px(MINIMAP_WIDTH))
+            .h(px(MINIMAP_HEIGHT))
+            .rounded(px(6.0))
+            .bg(theme_colors.tab_bar.opacity(0.92))
+            .border_1()
+            .border_color(theme_colors.border)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let bounds = this.canvas_bounds.get();
+                    let local_x = f32::from(ev.position.x - bounds.origin.x) - 12.0;
+                    let local_y = f32::from(ev.position.y - bounds.origin.y)
+                        - (f32::from(bounds.size.height) - 12.0 - MINIMAP_HEIGHT);
+                    let scene = this.scene.borrow();
+                    if let Some((min_x, min_y, scale, pad_x, pad_y)) =
+                        compute_minimap_transform(&scene.graph)
+                    {
+                        let world_x = min_x + (local_x - pad_x) / scale;
+                        let world_y = min_y + (local_y - pad_y) / scale;
+                        let vs = this.current_viewport_size();
+                        this.viewport.pan = [
+                            vs[0] * 0.5 - world_x * this.viewport.zoom,
+                            vs[1] * 0.5 - world_y * this.viewport.zoom,
+                        ];
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let scene = scene_rc.borrow();
+                        let Some((min_x, min_y, scale, pad_x, pad_y)) =
+                            compute_minimap_transform(&scene.graph)
+                        else {
+                            return;
+                        };
+                        let ox = f32::from(bounds.origin.x);
+                        let oy = f32::from(bounds.origin.y);
+
+                        for node in &scene.graph.nodes {
+                            let rect = node_bounds_world(node);
+                            let nx = ox + pad_x + (rect.x - min_x) * scale;
+                            let ny = oy + pad_y + (rect.y - min_y) * scale;
+                            let nw = (rect.width * scale).max(4.0);
+                            let nh = (rect.height * scale).max(3.0);
+                            let accent = category_accent(node.category, palette_copy.is_dark);
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(px(nx), px(ny)),
+                                    size: size(px(nw), px(nh)),
+                                },
+                                accent.opacity(0.85),
+                            ));
+                        }
+
+                        // Paint current viewport rectangle
+                        let vp_tl = viewport.screen_to_world([0.0, 0.0]);
+                        let vp_br = viewport.screen_to_world(viewport_sz);
+                        let vx = ox + pad_x + (vp_tl[0] - min_x) * scale;
+                        let vy = oy + pad_y + (vp_tl[1] - min_y) * scale;
+                        let vw = ((vp_br[0] - vp_tl[0]) * scale).clamp(8.0, MINIMAP_WIDTH);
+                        let vh = ((vp_br[1] - vp_tl[1]) * scale).clamp(8.0, MINIMAP_HEIGHT);
+                        window.paint_quad(quad(
+                            Bounds {
+                                origin: point(px(vx), px(vy)),
+                                size: size(px(vw), px(vh)),
+                            },
+                            Corners::all(px(2.0)),
+                            palette_copy.node_selected_border.opacity(0.12),
+                            Edges::all(px(1.0)),
+                            palette_copy.node_selected_border.opacity(0.85),
+                            BorderStyle::Solid,
+                        ));
+                    },
+                )
+                .size_full(),
+            )
     }
 
     fn render_context_menu(&self, pos: [f32; 2], cx: &mut Context<Self>) -> impl IntoElement {
@@ -889,8 +1702,9 @@ impl CanvasView {
         let catalog = NodeCatalog::builtin();
         let bounds_sz = self.current_viewport_size();
         let left_px = pos[0].clamp(8.0, (bounds_sz[0] - 246.0).max(8.0));
-        let top_px = pos[1].clamp(8.0, (bounds_sz[1] - 320.0).max(8.0));
-        let selected_id = self.selected_node;
+        let top_px = pos[1].clamp(8.0, (bounds_sz[1] - 360.0).max(8.0));
+        let selected_id = self.primary_selected;
+        let selected_edge = self.context_menu_edge;
         let active_group = self.context_menu_group.clone();
         let groups = catalog.groups();
 
@@ -1038,6 +1852,48 @@ impl CanvasView {
         )
         .child(
             div()
+                .id("ctx-quick-add")
+                .h(px(22.0))
+                .px_2()
+                .h_flex()
+                .items_center()
+                .rounded(px(2.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme_colors.accent))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_quick_add_at(pos, cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_colors.foreground)
+                        .child("Search & Add Node (Shift+A)"),
+                ),
+        )
+        .child(
+            div()
+                .id("ctx-auto-layout")
+                .h(px(22.0))
+                .px_2()
+                .h_flex()
+                .items_center()
+                .rounded(px(2.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme_colors.accent))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.context_menu_pos = None;
+                    this.context_menu_group = None;
+                    this.auto_layout(cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme_colors.foreground)
+                        .child("Auto-Layout DAG (L)"),
+                ),
+        )
+        .child(
+            div()
                 .id("ctx-fit-view")
                 .h(px(22.0))
                 .px_2()
@@ -1055,11 +1911,77 @@ impl CanvasView {
                     div()
                         .text_xs()
                         .text_color(theme_colors.foreground)
-                        .child("Fit Graph to View"),
+                        .child("Fit Graph to View (F)"),
                 ),
         )
+        .when_some(selected_edge, |menu, edge_id| {
+            menu.child(
+                div()
+                    .id("ctx-disconnect-edge")
+                    .h(px(22.0))
+                    .px_2()
+                    .h_flex()
+                    .items_center()
+                    .rounded(px(2.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme_colors.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu_pos = None;
+                        this.context_menu_edge = None;
+                        this.disconnect_edge_by_id(edge_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(status_color(NodeStatus::Error, is_dark))
+                            .child("Disconnect Edge (Del)"),
+                    ),
+            )
+        })
         .when_some(selected_id, |menu, node_id| {
             menu.child(
+                div()
+                    .id("ctx-run-up-to")
+                    .h(px(22.0))
+                    .px_2()
+                    .h_flex()
+                    .items_center()
+                    .rounded(px(2.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme_colors.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu_pos = None;
+                        this.run_up_to_node(node_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(status_color(NodeStatus::Done, is_dark))
+                            .child("Run Up To Here"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ctx-dup-node")
+                    .h(px(22.0))
+                    .px_2()
+                    .h_flex()
+                    .items_center()
+                    .rounded(px(2.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme_colors.accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.context_menu_pos = None;
+                        this.duplicate_selected(cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme_colors.foreground)
+                            .child("Duplicate Selection (Ctrl+D)"),
+                    ),
+            )
+            .child(
                 div()
                     .id("ctx-delete-node")
                     .h(px(22.0))
@@ -1071,17 +1993,45 @@ impl CanvasView {
                     .hover(|s| s.bg(theme_colors.accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.context_menu_pos = None;
-                        this.delete_node_by_id(node_id, cx);
+                        if this.selected_nodes.len() > 1 {
+                            this.delete_selected_nodes(cx);
+                        } else {
+                            this.delete_node_by_id(node_id, cx);
+                        }
                     }))
                     .child(
                         div()
                             .text_xs()
                             .text_color(status_color(NodeStatus::Error, is_dark))
-                            .child("Delete Selected Node"),
+                            .child("Delete Selection (Del)"),
                     ),
             )
         })
     }
+}
+
+fn compute_minimap_transform(graph: &CanvasGraph) -> Option<(f32, f32, f32, f32, f32)> {
+    if graph.nodes.is_empty() {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for node in &graph.nodes {
+        let r = node_bounds_world(node);
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_x = max_x.max(r.right());
+        max_y = max_y.max(r.bottom());
+    }
+    let pad = 8.0;
+    let gw = (max_x - min_x).max(200.0);
+    let gh = (max_y - min_y).max(140.0);
+    let scale = ((MINIMAP_WIDTH - pad * 2.0) / gw).min((MINIMAP_HEIGHT - pad * 2.0) / gh);
+    let pad_x = (MINIMAP_WIDTH - gw * scale) * 0.5;
+    let pad_y = (MINIMAP_HEIGHT - gh * scale) * 0.5;
+    Some((min_x, min_y, scale, pad_x, pad_y))
 }
 
 impl Render for CanvasView {
@@ -1092,9 +2042,24 @@ impl Render for CanvasView {
         let scene_rc = Rc::clone(&self.scene);
         let text_cache_rc = Rc::clone(&self.text_cache);
         let mut viewport_snapshot = self.viewport;
-        let selected_node = self.selected_node;
+        let selected_nodes = self.selected_nodes.clone();
+        let selected_edge = self.selected_edge;
+        let hovered_edge = self.hovered_edge;
+        let is_empty_graph = self.scene.borrow().graph.nodes.is_empty();
         let pending_wire_snapshot = match &self.drag_mode {
             Some(DragMode::Wire(wire)) => Some(wire.clone()),
+            _ => None,
+        };
+        let marquee_snapshot = match &self.drag_mode {
+            Some(DragMode::Marquee {
+                start_screen,
+                cur_screen,
+            }) => Some([
+                start_screen[0],
+                start_screen[1],
+                cur_screen[0],
+                cur_screen[1],
+            ]),
             _ => None,
         };
         let canvas_bounds_cell = Rc::clone(&self.canvas_bounds);
@@ -1116,6 +2081,9 @@ impl Render for CanvasView {
         }
 
         let context_menu_pos = self.context_menu_pos;
+        let quick_add_pos = self.quick_add_pos;
+        let show_minimap = self.show_minimap && !is_empty_graph;
+        let muted_fg = cx.theme().colors.muted_foreground;
 
         div()
             .id("okure-canvas-surface")
@@ -1177,8 +2145,11 @@ impl Render for CanvasView {
                             bounds,
                             &scene,
                             &viewport_snapshot,
-                            selected_node,
+                            &selected_nodes,
+                            selected_edge,
+                            hovered_edge,
                             pending_wire_snapshot.as_ref(),
+                            marquee_snapshot,
                             &palette,
                             &mut text_cache,
                             window,
@@ -1188,7 +2159,29 @@ impl Render for CanvasView {
                 )
                 .size_full(),
             )
+            .when(is_empty_graph && quick_add_pos.is_none(), |surface| {
+                surface.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("Double-click or press Shift+A to add your first node"),
+                        ),
+                )
+            })
+            .when(show_minimap, |surface| {
+                surface.child(self.render_minimap(&palette, cx))
+            })
             .child(self.render_floating_viewport_hud(cx))
+            .when_some(quick_add_pos, |surface, pos| {
+                surface.child(self.render_quick_add_overlay(pos, cx))
+            })
             .when_some(context_menu_pos, |surface, pos| {
                 surface.child(self.render_context_menu(pos, cx))
             })
@@ -1200,8 +2193,11 @@ fn paint_canvas_scene(
     bounds: Bounds<Pixels>,
     scene: &CanvasSceneData,
     viewport: &CanvasViewportState,
-    selected_node: Option<NodeId>,
+    selected_nodes: &HashSet<NodeId>,
+    selected_edge: Option<EdgeId>,
+    hovered_edge: Option<EdgeId>,
     pending_wire: Option<&PendingWire>,
+    marquee_rect: Option<[f32; 4]>,
     palette: &CanvasPalette,
     text_cache: &mut ShapedLineCache,
     window: &mut Window,
@@ -1230,7 +2226,9 @@ fn paint_canvas_scene(
     paint_batched_edges(
         bounds,
         &scene.graph,
-        selected_node,
+        selected_nodes,
+        selected_edge,
+        hovered_edge,
         palette,
         &to_window_pt,
         window,
@@ -1296,7 +2294,7 @@ fn paint_canvas_scene(
 
     let base_font = window.text_style().font();
     for node in &scene.graph.nodes {
-        let is_selected = selected_node == Some(node.id);
+        let is_selected = selected_nodes.contains(&node.id);
         let status = scene
             .node_statuses
             .get(&node.id)
@@ -1321,6 +2319,29 @@ fn paint_canvas_scene(
             window,
             cx,
         );
+    }
+
+    // 6. Marquee box-select overlay
+    if let Some(rect) = marquee_rect {
+        let min_x = origin_x + rect[0].min(rect[2]);
+        let max_x = origin_x + rect[0].max(rect[2]);
+        let min_y = origin_y + rect[1].min(rect[3]);
+        let max_y = origin_y + rect[1].max(rect[3]);
+        let rw = max_x - min_x;
+        let rh = max_y - min_y;
+        if rw > 2.0 && rh > 2.0 {
+            window.paint_quad(quad(
+                Bounds {
+                    origin: point(px(min_x), px(min_y)),
+                    size: size(px(rw), px(rh)),
+                },
+                Corners::all(px(3.0)),
+                palette.node_selected_border.opacity(0.12),
+                Edges::all(px(1.0)),
+                palette.node_selected_border.opacity(0.85),
+                BorderStyle::Solid,
+            ));
+        }
     }
 }
 
@@ -1393,10 +2414,13 @@ fn paint_world_grid(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_batched_edges(
     bounds: Bounds<Pixels>,
     graph: &CanvasGraph,
-    selected_node: Option<NodeId>,
+    selected_nodes: &HashSet<NodeId>,
+    selected_edge: Option<EdgeId>,
+    hovered_edge: Option<EdgeId>,
     palette: &CanvasPalette,
     to_window_pt: &dyn Fn([f32; 2]) -> Point<Pixels>,
     window: &mut Window,
@@ -1412,6 +2436,7 @@ fn paint_batched_edges(
     let mut casing_builder = PathBuilder::stroke(px(4.2));
     let mut normal_builders: HashMap<PortType, PathBuilder> = HashMap::with_capacity(8);
     let mut highlight_builders: HashMap<PortType, PathBuilder> = HashMap::with_capacity(4);
+    let mut active_edge_builder: Option<PathBuilder> = None;
     let mut has_visible = false;
 
     for edge in &graph.edges {
@@ -1450,8 +2475,20 @@ fn paint_batched_edges(
         casing_builder.move_to(p0);
         casing_builder.cubic_bezier_to(p3, c1, c2);
 
+        if selected_edge == Some(edge.id) || hovered_edge == Some(edge.id) {
+            let stroke_w = if selected_edge == Some(edge.id) {
+                px(3.0)
+            } else {
+                px(2.6)
+            };
+            let b = active_edge_builder.get_or_insert_with(|| PathBuilder::stroke(stroke_w));
+            b.move_to(p0);
+            b.cubic_bezier_to(p3, c1, c2);
+            continue;
+        }
+
         let is_selected_edge =
-            selected_node == Some(edge.from_node) || selected_node == Some(edge.to_node);
+            selected_nodes.contains(&edge.from_node) || selected_nodes.contains(&edge.to_node);
         let builder = if is_selected_edge {
             highlight_builders
                 .entry(edge.port_type)
@@ -1481,6 +2518,11 @@ fn paint_batched_edges(
         if let Ok(path) = builder.build() {
             window.paint_path(path, port_color(port_type, palette.is_dark));
         }
+    }
+    if let Some(builder) = active_edge_builder
+        && let Ok(path) = builder.build()
+    {
+        window.paint_path(path, palette.node_selected_border);
     }
 }
 

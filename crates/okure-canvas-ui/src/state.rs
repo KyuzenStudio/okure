@@ -341,6 +341,119 @@ impl CanvasViewportState {
 
         best.map(|(_, hit)| hit)
     }
+
+    /// Returns the closest Bezier edge within `threshold_px` screen pixels of `screen_pos`.
+    pub fn hit_test_edge(
+        &self,
+        graph: &CanvasGraph,
+        screen_pos: [f32; 2],
+        threshold_px: f32,
+    ) -> Option<EdgeId> {
+        let max_dist_sq = threshold_px * threshold_px;
+        let mut best: Option<(f32, EdgeId)> = None;
+
+        for edge in &graph.edges {
+            let Some(src_node) = graph.node(edge.from_node) else {
+                continue;
+            };
+            let Some(dst_node) = graph.node(edge.to_node) else {
+                continue;
+            };
+            let Some((start_world, _)) =
+                find_port_anchor_world(src_node, PortDirection::Output, &edge.from_port)
+            else {
+                continue;
+            };
+            let Some((end_world, _)) =
+                find_port_anchor_world(dst_node, PortDirection::Input, &edge.to_port)
+            else {
+                continue;
+            };
+
+            let (ctrl_a_world, ctrl_b_world) = bezier_control_points(start_world, end_world);
+            let p0 = self.world_to_screen(start_world);
+            let p1 = self.world_to_screen(ctrl_a_world);
+            let p2 = self.world_to_screen(ctrl_b_world);
+            let p3 = self.world_to_screen(end_world);
+
+            let mut prev = p0;
+            const STEPS: usize = 16;
+            for step in 1..=STEPS {
+                let t = (step as f32) / (STEPS as f32);
+                let cur = eval_cubic_bezier(p0, p1, p2, p3, t);
+                let dist_sq = point_to_segment_dist_sq(screen_pos, prev, cur);
+                if dist_sq <= max_dist_sq
+                    && best.as_ref().is_none_or(|(best_sq, _)| dist_sq < *best_sq)
+                {
+                    best = Some((dist_sq, edge.id));
+                }
+                prev = cur;
+            }
+        }
+
+        best.map(|(_, id)| id)
+    }
+
+    /// Returns all nodes whose screen bounding boxes intersect the screen rectangle `[x0, y0, x1, y1]`.
+    pub fn nodes_in_screen_rect(&self, graph: &CanvasGraph, rect_screen: [f32; 4]) -> Vec<NodeId> {
+        let min_x = rect_screen[0].min(rect_screen[2]);
+        let max_x = rect_screen[0].max(rect_screen[2]);
+        let min_y = rect_screen[1].min(rect_screen[3]);
+        let max_y = rect_screen[1].max(rect_screen[3]);
+
+        graph
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let world = node_bounds_world(node);
+                let tl = self.world_to_screen([world.x, world.y]);
+                let br = self.world_to_screen([world.right(), world.bottom()]);
+                let intersects =
+                    br[0] >= min_x && tl[0] <= max_x && br[1] >= min_y && tl[1] <= max_y;
+                intersects.then_some(node.id)
+            })
+            .collect()
+    }
+}
+
+/// Snaps a world-space `[x, y]` coordinate to the nearest `grid_step` multiple.
+pub fn snap_world_pos(pos: [f32; 2], grid_step: f32) -> [f32; 2] {
+    if !grid_step.is_finite() || grid_step <= 0.0 {
+        return pos;
+    }
+    [
+        (pos[0] / grid_step).round() * grid_step,
+        (pos[1] / grid_step).round() * grid_step,
+    ]
+}
+
+fn eval_cubic_bezier(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    [
+        uuu * p0[0] + 3.0 * uu * t * p1[0] + 3.0 * u * tt * p2[0] + ttt * p3[0],
+        uuu * p0[1] + 3.0 * uu * t * p1[1] + 3.0 * u * tt * p2[1] + ttt * p3[1],
+    ]
+}
+
+fn point_to_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        let dx = p[0] - a[0];
+        let dy = p[1] - a[1];
+        return dx * dx + dy * dy;
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a[0] + t * abx;
+    let proj_y = a[1] + t * aby;
+    let dx = p[0] - proj_x;
+    let dy = p[1] - proj_y;
+    dx * dx + dy * dy
 }
 
 /// Returns `[width, height]` of `node` in world space.

@@ -21,7 +21,7 @@ pub use state::{
     NODE_BOTTOM_PADDING, NODE_HEADER_HEIGHT, NODE_PREVIEW_HEIGHT, PORT_DRAW_RADIUS_WORLD,
     PORT_HIT_RADIUS_WORLD, PORT_ROW_HEIGHT, PendingWire, PortHit, WorldRect, bezier_control_points,
     find_port_anchor_world, input_port_anchor_world, node_bounds_world, node_size_world,
-    output_port_anchor_world,
+    output_port_anchor_world, snap_world_pos,
 };
 
 #[cfg(test)]
@@ -263,5 +263,40 @@ mod tests {
         let empty = CanvasGraph::new("Empty");
         vp.fit_to_graph(&empty, viewport_size, padding);
         assert_eq!(vp, CanvasViewportState::new());
+    }
+
+    #[test]
+    fn hit_test_edge_marquee_and_snap_helpers_work() {
+        let catalog = NodeCatalog::builtin();
+        let mut graph = CanvasGraph::new("Interaction Test");
+        let n1 = graph
+            .add_node(catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap())
+            .unwrap();
+        let n2 = graph
+            .add_node(catalog.instantiate("StandardScaler", [320.0, 0.0]).unwrap())
+            .unwrap();
+        let edge_id = graph.connect(n1, "data", n2, "data").unwrap();
+
+        let vp = CanvasViewportState::new();
+        let start = output_port_anchor_world(graph.node(n1).unwrap(), 0).unwrap();
+        let end = input_port_anchor_world(graph.node(n2).unwrap(), 0).unwrap();
+        let mid_world = [(start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5];
+        let mid_screen = vp.world_to_screen(mid_world);
+
+        assert_eq!(vp.hit_test_edge(&graph, mid_screen, 8.0), Some(edge_id));
+        assert_eq!(
+            vp.hit_test_edge(&graph, [mid_screen[0], mid_screen[1] + 80.0], 8.0),
+            None
+        );
+
+        let tl = vp.world_to_screen([-10.0, -10.0]);
+        let br1 = vp.world_to_screen([260.0, 200.0]);
+        let br_both = vp.world_to_screen([400.0, 200.0]);
+        let boxed = vp.nodes_in_screen_rect(&graph, [tl[0], tl[1], br1[0], br1[1]]);
+        assert_eq!(boxed, vec![n1]);
+        let both = vp.nodes_in_screen_rect(&graph, [tl[0], tl[1], br_both[0], br_both[1]]);
+        assert_eq!(both.len(), 2);
+
+        assert_eq!(snap_world_pos([31.2, -49.8], 20.0), [40.0, -40.0]);
     }
 }

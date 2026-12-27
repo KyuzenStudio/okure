@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AppContext, Context, Entity, EventEmitter, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    AppContext, Context, Entity, EventEmitter, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px, rems,
 };
 use okure_canvas::{
     CanvasExecEvent, CanvasGraph, CodegenTarget, NativeCanvasExecutor, NodeCatalog, NodeId,
@@ -25,6 +25,7 @@ use crate::theme::OkurePalette;
 pub enum CanvasTabEvent {
     DirtyChanged(bool),
     Saved(PathBuf),
+    SaveAsRequested,
     SelectionChanged(Option<NodeId>),
     ExecutionEvent(CanvasExecEvent),
     ExportedNotebook {
@@ -51,8 +52,6 @@ pub struct CanvasTabView {
     dirty: bool,
     cancel_flag: Option<Arc<AtomicBool>>,
     status_hint: Option<String>,
-    show_guide_banner: bool,
-    has_completed_run: bool,
     _sub: Subscription,
 }
 
@@ -67,7 +66,6 @@ impl CanvasTabView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let show_guide_banner = file_path.is_none() || !graph.description.trim().is_empty();
         let canvas = cx.new(|cx| CanvasView::new(graph, cx));
         let sub = cx.subscribe_in(&canvas, window, |this, _, event, window, cx| {
             this.handle_canvas_event(event, window, cx);
@@ -80,8 +78,6 @@ impl CanvasTabView {
             dirty: false,
             cancel_flag: None,
             status_hint: None,
-            show_guide_banner,
-            has_completed_run: false,
             _sub: sub,
         }
     }
@@ -191,11 +187,10 @@ impl CanvasTabView {
         }
     }
 
-    /// Saves the current [`CanvasGraph`] as `.ochre` JSON.
+    /// Saves the current [`CanvasGraph`] as `.ochre` JSON, requesting Save As when untitled.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(ref path) = self.file_path else {
-            self.status_hint = Some("No .ochre path assigned".to_string());
-            cx.notify();
+            cx.emit(CanvasTabEvent::SaveAsRequested);
             return;
         };
 
@@ -204,7 +199,7 @@ impl CanvasTabView {
             Ok(body) => match fs::write(path, body) {
                 Ok(()) => {
                     self.dirty = false;
-                    self.status_hint = Some("Saved .ochre graph".to_string());
+                    self.status_hint = Some("Saved".to_string());
                     cx.emit(CanvasTabEvent::DirtyChanged(false));
                     cx.emit(CanvasTabEvent::Saved(path.clone()));
                     cx.notify();
@@ -225,6 +220,19 @@ impl CanvasTabView {
         }
     }
 
+    /// Assigns `path` (appending `.ochre` if needed) and saves the canvas graph to disk.
+    pub fn save_to_path(&mut self, mut path: PathBuf, cx: &mut Context<Self>) {
+        let has_ochre_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ochre"));
+        if !has_ochre_ext {
+            path.set_extension("ochre");
+        }
+        self.file_path = Some(path);
+        self.save(cx);
+    }
+
     fn handle_canvas_event(
         &mut self,
         event: &CanvasViewEvent,
@@ -232,7 +240,8 @@ impl CanvasTabView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            CanvasViewEvent::RunNativeRequested(graph) => {
+            CanvasViewEvent::RunNativeRequested(graph)
+            | CanvasViewEvent::RunSubgraphRequested(graph) => {
                 self.start_native_execution(graph.clone(), window, cx);
             }
             CanvasViewEvent::StopRequested => {
@@ -360,9 +369,7 @@ impl CanvasTabView {
                                 view.canvas.update(cx, |cv, cx| cv.set_running(false, cx));
                                 match res {
                                     Ok(count) => {
-                                        view.has_completed_run = true;
-                                        let msg =
-                                            format!("Native ochreml DAG completed ({count} nodes)");
+                                        let msg = format!("Done ({count} nodes)");
                                         view.status_hint = Some(msg.clone());
                                         cx.emit(CanvasTabEvent::StatusMessage(msg));
                                     }
@@ -395,215 +402,196 @@ impl Render for CanvasTabView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let palette = OkurePalette::from_theme(theme);
-        let path_label = self
-            .file_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Unsaved Pipeline".to_string());
-
-        let (graph_name, graph_desc, node_count) = self
-            .canvas
-            .read(cx)
-            .with_graph(|g| (g.name.clone(), g.description.clone(), g.nodes.len()));
-        let is_running = self.is_running(cx);
-        let has_completed = self.has_completed_run;
-        let show_meta_bar = (self.file_path.is_some() && self.dirty) || self.status_hint.is_some();
+        let (is_running, can_undo, can_redo, export_target) = {
+            let cv = self.canvas.read(cx);
+            (
+                cv.is_running(),
+                cv.can_undo(),
+                cv.can_redo(),
+                cv.export_target(),
+            )
+        };
+        let target_label = match export_target {
+            CodegenTarget::PythonLocal => "Python",
+            CodegenTarget::RustEvcxr => "Rust",
+            CodegenTarget::PythonKaggleOvernight => "Kaggle",
+            CodegenTarget::PythonColab => "Colab",
+        };
 
         v_flex()
             .size_full()
             .bg(theme.background)
-            .when(self.show_guide_banner, |col| {
-                let subtitle = if has_completed {
-                    "Finished natively in Rust (ochreml). Click any node to inspect metrics/outputs, or click View Code (.ipynb) to open the generated notebook side-by-side."
-                        .to_string()
-                } else if !graph_desc.trim().is_empty() {
-                    graph_desc.clone()
-                } else {
-                    "Connect nodes left-to-right, click any node to edit parameters or pick a CSV/Parquet file, then click Run Pipeline."
-                        .to_string()
-                };
-
-                col.child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py(px(7.))
-                        .gap_3()
-                        .items_center()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(if has_completed {
-                            palette.surface_card
-                        } else {
-                            theme.tab_bar
-                        })
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded(px(3.))
-                                                .bg(if has_completed {
-                                                    palette.badge_ok_fg
-                                                } else {
-                                                    palette.ochre_accent
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .child(if has_completed {
-                                                    format!("{graph_name} — Ready!")
-                                                } else {
-                                                    format!("{graph_name} ({node_count} nodes)")
-                                                }),
+            .child(
+                // Whisper-quiet editorial canvas toolbar matching NotebookView
+                h_flex()
+                    .w_full()
+                    .h(rems(2.25))
+                    .px_3()
+                    .gap(px(2.))
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.45))
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .child(
+                                Button::new("cv-add-node")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .label("Node")
+                                    .tooltip("Search & Add Node (Shift+A / Double-click)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.canvas.update(cx, |cv, cx| {
+                                            cv.open_quick_add_at_center(window, cx);
+                                        });
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(12.))
+                                    .mx_1()
+                                    .bg(theme.border.opacity(0.75)),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("cv-run-toggle")
+                                    .h(rems(1.5))
+                                    .px(px(6.))
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_running {
+                                            this.trigger_stop(cx);
+                                        } else {
+                                            this.trigger_run(window, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(if is_running {
+                                            IconName::Square
+                                        } else {
+                                            IconName::Play
+                                        })
+                                        .size(rems(0.8))
+                                        .text_color(
+                                            if is_running {
+                                                palette.badge_err_fg
+                                            } else {
+                                                palette.badge_ok_fg
+                                            },
                                         ),
-                                )
-                                .child(
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .child(if is_running { "Stop" } else { "Run" }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("cv-tidy")
+                                    .small()
+                                    .ghost()
+                                    .label("Tidy")
+                                    .tooltip("Auto-Layout DAG (L)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.canvas.update(cx, |cv, cx| cv.auto_layout(cx));
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(12.))
+                                    .mx_1()
+                                    .bg(theme.border.opacity(0.75)),
+                            )
+                            .child(
+                                Button::new("cv-undo")
+                                    .small()
+                                    .ghost()
+                                    .label("Undo")
+                                    .tooltip("Undo (Ctrl+Z)")
+                                    .disabled(!can_undo)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.canvas.update(cx, |cv, cx| {
+                                            cv.undo(cx);
+                                        });
+                                    })),
+                            )
+                            .child(
+                                Button::new("cv-redo")
+                                    .small()
+                                    .ghost()
+                                    .label("Redo")
+                                    .tooltip("Redo (Ctrl+Shift+Z)")
+                                    .disabled(!can_redo)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.canvas.update(cx, |cv, cx| {
+                                            cv.redo(cx);
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .when_some(self.status_hint.clone(), |row, hint| {
+                                row.child(
                                     div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(subtitle),
-                                )
-                                .when(!has_completed, |guide| {
-                                    guide.child(
-                                        h_flex()
-                                            .w_full()
-                                            .flex_wrap()
-                                            .gap_3()
-                                            .pt(px(2.))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.foreground)
-                                                    .child("1. Run Pipeline (sample data built-in)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("2. Click a node to pick your CSV / tune params"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("3. Export .ipynb for Python / Rust code"),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .when(!has_completed, |actions| {
-                                    actions.child(
-                                        Button::new("guide-run-now")
-                                            .xsmall()
-                                            .primary()
-                                            .icon(IconName::Play)
-                                            .label(if is_running { "Running..." } else { "Run Now" })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.trigger_run(window, cx);
-                                            })),
-                                    )
-                                })
-                                .when(has_completed, |actions| {
-                                    actions.child(
-                                        Button::new("guide-view-code")
-                                            .xsmall()
-                                            .primary()
-                                            .icon(IconName::BookOpen)
-                                            .label("View Code (.ipynb)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_export_notebook(cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .id("guide-dismiss-btn")
-                                        .w(px(20.))
-                                        .h(px(20.))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(3.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.accent))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_guide_banner = false;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::Close)
-                                                .size(px(11.))
-                                                .text_color(theme.muted_foreground),
-                                        ),
-                                ),
-                        ),
-                )
-            })
-            .child(div().flex_1().min_h_0().w_full().child(self.canvas.clone()))
-            .when(show_meta_bar, |col| {
-                col.child(
-                    h_flex()
-                        .w_full()
-                        .h(px(22.))
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.tab_bar)
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .min_w_0()
-                                .child(
-                                    div()
+                                        .max_w(px(180.))
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .truncate()
-                                        .child(path_label),
+                                        .child(hint),
                                 )
-                                .when_some(self.status_hint.clone(), |row, hint| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(hint),
-                                    )
-                                }),
-                        )
-                        .when(self.file_path.is_some(), |bar| {
-                            bar.child(
-                                Button::new("canvas-save")
-                                    .xsmall()
+                                .child(div().w(px(1.)).h(px(12.)).bg(theme.border.opacity(0.75)))
+                            })
+                            .child(
+                                Button::new("cv-target")
+                                    .small()
                                     .ghost()
-                                    .label(if self.dirty { "Save *" } else { "Saved" })
+                                    .label(target_label)
+                                    .tooltip("Switch Export Target (Python / Rust / Kaggle)")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save(cx);
+                                        this.canvas.update(cx, |cv, cx| {
+                                            cv.cycle_export_target(cx);
+                                        });
                                     })),
                             )
-                        }),
-                )
-            })
+                            .child(
+                                Button::new("cv-export-ipynb")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::BookOpen)
+                                    .label(".ipynb")
+                                    .tooltip("Export Graph to Notebook")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_export_notebook(cx);
+                                    })),
+                            )
+                            .when(self.dirty || self.file_path.is_none(), |row| {
+                                row.child(
+                                    Button::new("cv-save")
+                                        .small()
+                                        .ghost()
+                                        .label("Save")
+                                        .tooltip("Save Pipeline (Ctrl+S)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save(cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().w_full().child(self.canvas.clone()))
     }
 }
