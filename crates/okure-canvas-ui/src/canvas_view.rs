@@ -26,11 +26,12 @@ use crate::colors::{CanvasPalette, category_accent, port_color, status_color};
 use crate::state::{
     CanvasViewportState, DEFAULT_NODE_WIDTH, GRID_SPACING_WORLD, MAX_COLLAPSED_PARAMS,
     NODE_HEADER_HEIGHT, NODE_PREVIEW_HEIGHT, PORT_DRAW_RADIUS_WORLD, ParamWidgetAction,
-    PendingWire, bezier_control_points, expand_toggle_rect_world, find_port_anchor_world,
+    PendingWire, PortHit, bezier_control_points, expand_toggle_rect_world, find_port_anchor_world,
     format_param_value, input_port_anchor_world, is_path_param_key, node_bounds_world_expanded,
-    output_port_anchor_world, param_enum_choices, param_row_rect_world, param_section_top_world,
-    param_value_rect_world, parse_inline_param_value, pretty_param_label,
-    preview_section_top_world, snap_world_pos, step_numeric_value, visible_param_keys,
+    node_bounds_world_with_footer, node_header_run_rect_world, output_port_anchor_world,
+    param_enum_choices, param_row_rect_world, param_value_rect_world, parse_inline_param_value,
+    pretty_param_label, preview_section_top_world, snap_world_pos, step_numeric_value,
+    visible_param_keys,
 };
 
 /// Minimum on-screen grid spacing in pixels before LOD doubles world step size.
@@ -161,9 +162,13 @@ pub struct CanvasView {
     scene: Rc<RefCell<CanvasSceneData>>,
     text_cache: Rc<RefCell<ShapedLineCache>>,
     viewport: CanvasViewportState,
+    target_viewport: Option<CanvasViewportState>,
+    camera_anim_scheduled: bool,
     selected_nodes: HashSet<NodeId>,
     primary_selected: Option<NodeId>,
     selected_edge: Option<EdgeId>,
+    hovered_node: Option<NodeId>,
+    hovered_port: Option<PortHit>,
     hovered_edge: Option<EdgeId>,
     expanded_nodes: HashSet<NodeId>,
     hovered_param: Option<(NodeId, String)>,
@@ -210,9 +215,13 @@ impl CanvasView {
             })),
             text_cache: Rc::new(RefCell::new(ShapedLineCache::default())),
             viewport: CanvasViewportState::new(),
+            target_viewport: None,
+            camera_anim_scheduled: false,
             selected_nodes: HashSet::new(),
             primary_selected: None,
             selected_edge: None,
+            hovered_node: None,
+            hovered_port: None,
             hovered_edge: None,
             expanded_nodes: HashSet::new(),
             hovered_param: None,
@@ -262,7 +271,10 @@ impl CanvasView {
         self.selected_nodes.clear();
         self.primary_selected = None;
         self.selected_edge = None;
+        self.hovered_node = None;
+        self.hovered_port = None;
         self.hovered_edge = None;
+        self.target_viewport = None;
         self.expanded_nodes.clear();
         self.hovered_param = None;
         self.inline_edit = None;
@@ -742,6 +754,7 @@ impl CanvasView {
     }
 
     fn fit_view(&mut self, cx: &mut Context<Self>) {
+        self.target_viewport = None;
         let size = self.current_viewport_size();
         {
             let scene = self.scene.borrow();
@@ -750,6 +763,71 @@ impl CanvasView {
         }
         self.needs_initial_fit = false;
         cx.notify();
+    }
+
+    fn animate_fit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let size = self.current_viewport_size();
+        let mut target = self.viewport;
+        {
+            let scene = self.scene.borrow();
+            target.fit_to_graph_expanded(&scene.graph, &self.expanded_nodes, size, 48.0);
+        }
+        self.needs_initial_fit = false;
+        self.animate_viewport_to(target, window, cx);
+    }
+
+    fn animate_viewport_to(
+        &mut self,
+        target: CanvasViewportState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cx.reduce_motion() {
+            self.viewport = target;
+            self.target_viewport = None;
+            cx.notify();
+            return;
+        }
+        self.target_viewport = Some(target);
+        self.schedule_camera_animation(window, cx);
+    }
+
+    fn schedule_camera_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.camera_anim_scheduled {
+            return;
+        }
+        self.camera_anim_scheduled = true;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.camera_anim_scheduled = false;
+                this.tick_camera_animation(window, cx);
+            });
+        });
+    }
+
+    fn tick_camera_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.target_viewport else {
+            return;
+        };
+        let dx = target.pan[0] - self.viewport.pan[0];
+        let dy = target.pan[1] - self.viewport.pan[1];
+        let dz = target.zoom - self.viewport.zoom;
+
+        if dx.abs() < 0.35 && dy.abs() < 0.35 && dz.abs() < 0.0015 {
+            self.viewport = target;
+            self.target_viewport = None;
+            cx.notify();
+            return;
+        }
+
+        // Smooth critically-damped feel (~28% per frame at 60-120fps)
+        const ALPHA: f32 = 0.28;
+        self.viewport.pan[0] += dx * ALPHA;
+        self.viewport.pan[1] += dy * ALPHA;
+        self.viewport.zoom += dz * ALPHA;
+        cx.notify();
+        self.schedule_camera_animation(window, cx);
     }
 
     fn commit_inline_edit(
@@ -897,6 +975,7 @@ impl CanvasView {
     ) {
         self.commit_inline_edit(false, window, cx);
         self.enum_popup = None;
+        self.target_viewport = None;
         self.focus_handle.focus(window, cx);
         self.context_menu_pos = None;
         self.context_menu_group = None;
@@ -1011,6 +1090,9 @@ impl CanvasView {
                 self.set_selection(Some(hit.node_id), cx);
                 self.drag_mode = None;
                 match hit.action {
+                    ParamWidgetAction::RunNode => {
+                        self.run_up_to_node(hit.node_id, cx);
+                    }
                     ParamWidgetAction::ToggleExpand => {
                         if !self.expanded_nodes.remove(&hit.node_id) {
                             self.expanded_nodes.insert(hit.node_id);
@@ -1154,6 +1236,7 @@ impl CanvasView {
     ) {
         self.commit_inline_edit(false, window, cx);
         self.enum_popup = None;
+        self.target_viewport = None;
         self.focus_handle.focus(window, cx);
         self.context_menu_pos = None;
         self.context_menu_group = None;
@@ -1224,26 +1307,36 @@ impl CanvasView {
     ) {
         let screen = self.local_screen_pos(event.position);
         let Some(mode) = self.drag_mode.take() else {
-            let (next_hovered_edge, next_hovered_param) = {
+            let (next_hovered_node, next_hovered_port, next_hovered_edge, next_hovered_param) = {
                 let scene = self.scene.borrow();
-                let param = self
-                    .viewport
-                    .hit_test_param(&scene.graph, &self.expanded_nodes, screen)
-                    .map(|h| (h.node_id, h.key));
-                let edge = if param.is_some()
-                    || self
-                        .viewport
-                        .hit_test_node_expanded(&scene.graph, &self.expanded_nodes, screen)
-                        .is_some()
-                {
-                    None
+                let port = self.viewport.hit_test_port(&scene.graph, screen);
+                let param = if port.is_none() {
+                    self.viewport
+                        .hit_test_param(&scene.graph, &self.expanded_nodes, screen)
+                        .map(|h| (h.node_id, h.key))
                 } else {
+                    None
+                };
+                let node = self.viewport.hit_test_node_expanded(
+                    &scene.graph,
+                    &self.expanded_nodes,
+                    screen,
+                );
+                let edge = if port.is_none() && param.is_none() && node.is_none() {
                     self.viewport
                         .hit_test_edge(&scene.graph, screen, EDGE_HIT_THRESHOLD_PX)
+                } else {
+                    None
                 };
-                (edge, param)
+                (node, port, edge, param)
             };
-            if self.hovered_edge != next_hovered_edge || self.hovered_param != next_hovered_param {
+            if self.hovered_node != next_hovered_node
+                || self.hovered_port != next_hovered_port
+                || self.hovered_edge != next_hovered_edge
+                || self.hovered_param != next_hovered_param
+            {
+                self.hovered_node = next_hovered_node;
+                self.hovered_port = next_hovered_port;
                 self.hovered_edge = next_hovered_edge;
                 self.hovered_param = next_hovered_param;
                 cx.notify();
@@ -1273,12 +1366,8 @@ impl CanvasView {
                     let mut scene = self.scene.borrow_mut();
                     for &(node_id, origin_pos) in &origins {
                         if let Some(node) = scene.graph.node_mut(node_id) {
-                            let raw = [origin_pos[0] + dx, origin_pos[1] + dy];
-                            node.position = if self.snap_to_grid {
-                                snap_world_pos(raw, GRID_SPACING_WORLD)
-                            } else {
-                                raw
-                            };
+                            // Drag smoothly 1:1 with the cursor; snap gently on drop when Snap is enabled.
+                            node.position = [origin_pos[0] + dx, origin_pos[1] + dy];
                             moved = true;
                         }
                     }
@@ -1331,11 +1420,20 @@ impl CanvasView {
         match mode {
             DragMode::Pan { .. } | DragMode::Marquee { .. } => {}
             DragMode::MoveNodes {
+                origins,
                 moved,
                 snapshot_before,
                 ..
             } => {
                 if moved {
+                    if self.snap_to_grid {
+                        let mut scene = self.scene.borrow_mut();
+                        for &(node_id, _) in &origins {
+                            if let Some(node) = scene.graph.node_mut(node_id) {
+                                node.position = snap_world_pos(node.position, GRID_SPACING_WORLD);
+                            }
+                        }
+                    }
                     self.push_undo_snapshot(snapshot_before);
                     self.refresh_preflight();
                     let snapshot = self.scene.borrow().graph.clone();
@@ -1375,14 +1473,16 @@ impl CanvasView {
         if dy.abs() < f32::EPSILON {
             return;
         }
-        let factor = (1.0 + dy * 0.0025).clamp(0.75, 1.35);
-        self.viewport.zoom_at_point(screen, factor);
-        cx.notify();
+        let factor = (1.0 + dy * 0.0022).clamp(0.78, 1.28);
+        let mut target = self.target_viewport.unwrap_or(self.viewport);
+        target.zoom_at_point(screen, factor);
+        self.animate_viewport_to(target, window, cx);
     }
 
     fn handle_pinch(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_inline_edit(false, window, cx);
         self.enum_popup = None;
+        self.target_viewport = None;
         if !event.delta.is_finite() || event.delta.abs() < f32::EPSILON {
             return;
         }
@@ -1657,7 +1757,7 @@ impl CanvasView {
                     cx.stop_propagation();
                 }
                 "f" => {
-                    self.fit_view(cx);
+                    self.animate_fit_view(window, cx);
                     cx.stop_propagation();
                 }
                 _ => {}
@@ -1705,14 +1805,15 @@ impl CanvasView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .h_flex()
-            .h(px(28.0))
-            .px(px(8.0))
+            .h(px(30.0))
+            .px(px(10.0))
             .gap(px(6.0))
             .items_center()
-            .rounded(px(6.0))
-            .bg(theme_colors.tab_bar.opacity(0.94))
+            .rounded(px(999.0))
+            .bg(theme_colors.tab_bar.opacity(0.92))
             .border_1()
-            .border_color(theme_colors.border)
+            .border_color(theme_colors.border.opacity(0.55))
+            .shadow_sm()
             .child(
                 div()
                     .h_flex()
@@ -1726,21 +1827,27 @@ impl CanvasView {
                             .text_color(theme_colors.muted_foreground),
                     ),
             )
-            .child(div().w(px(1.0)).h(px(12.0)).bg(theme_colors.border))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(12.0))
+                    .bg(theme_colors.border.opacity(0.55)),
+            )
             .child(
                 div()
                     .id("canvas-zoom-out")
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(3.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme_colors.accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let c = this.current_viewport_size();
-                        this.viewport.zoom_at_point([c[0] * 0.5, c[1] * 0.5], 0.85);
-                        cx.notify();
+                        let mut target = this.target_viewport.unwrap_or(this.viewport);
+                        target.zoom_at_point([c[0] * 0.5, c[1] * 0.5], 0.85);
+                        this.animate_viewport_to(target, window, cx);
                     }))
                     .child(
                         div()
@@ -1759,17 +1866,18 @@ impl CanvasView {
             .child(
                 div()
                     .id("canvas-zoom-in")
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(3.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme_colors.accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         let c = this.current_viewport_size();
-                        this.viewport.zoom_at_point([c[0] * 0.5, c[1] * 0.5], 1.18);
-                        cx.notify();
+                        let mut target = this.target_viewport.unwrap_or(this.viewport);
+                        target.zoom_at_point([c[0] * 0.5, c[1] * 0.5], 1.18);
+                        this.animate_viewport_to(target, window, cx);
                     }))
                     .child(
                         div()
@@ -1782,15 +1890,15 @@ impl CanvasView {
             .child(
                 div()
                     .id("canvas-fit-view")
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(3.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme_colors.accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.fit_view(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.animate_fit_view(window, cx);
                     }))
                     .child(
                         div()
@@ -1799,17 +1907,22 @@ impl CanvasView {
                             .child("Fit"),
                     ),
             )
-            .child(div().w(px(1.0)).h(px(12.0)).bg(theme_colors.border))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(12.0))
+                    .bg(theme_colors.border.opacity(0.55)),
+            )
             .child(
                 div()
                     .id("canvas-toggle-snap")
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(3.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
-                    .when(snap_on, |d| d.bg(theme_colors.accent.opacity(0.65)))
+                    .when(snap_on, |d| d.bg(theme_colors.accent.opacity(0.75)))
                     .hover(|s| s.bg(theme_colors.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_snap_to_grid(cx);
@@ -1828,13 +1941,13 @@ impl CanvasView {
             .child(
                 div()
                     .id("canvas-toggle-map")
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .h(px(20.0))
                     .h_flex()
                     .items_center()
-                    .rounded(px(3.0))
+                    .rounded(px(999.0))
                     .cursor_pointer()
-                    .when(map_on, |d| d.bg(theme_colors.accent.opacity(0.65)))
+                    .when(map_on, |d| d.bg(theme_colors.accent.opacity(0.75)))
                     .hover(|s| s.bg(theme_colors.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_minimap(cx);
@@ -1875,12 +1988,13 @@ impl CanvasView {
             .top(px(top_px))
             .w(px(270.0))
             .v_flex()
-            .p(px(6.0))
+            .p(px(8.0))
             .gap(px(4.0))
-            .rounded(px(6.0))
+            .rounded(px(10.0))
             .bg(theme_colors.popover)
             .border_1()
-            .border_color(theme_colors.border)
+            .border_color(theme_colors.border.opacity(0.65))
+            .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
@@ -2100,24 +2214,31 @@ impl CanvasView {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let bounds = this.canvas_bounds.get();
                     let local_x = f32::from(ev.position.x - bounds.origin.x) - 12.0;
                     let local_y = f32::from(ev.position.y - bounds.origin.y)
                         - (f32::from(bounds.size.height) - 12.0 - MINIMAP_HEIGHT);
-                    let scene = this.scene.borrow();
-                    if let Some((min_x, min_y, scale, pad_x, pad_y)) =
-                        compute_minimap_transform(&scene.graph)
-                    {
-                        let world_x = min_x + (local_x - pad_x) / scale;
-                        let world_y = min_y + (local_y - pad_y) / scale;
-                        let vs = this.current_viewport_size();
-                        this.viewport.pan = [
-                            vs[0] * 0.5 - world_x * this.viewport.zoom,
-                            vs[1] * 0.5 - world_y * this.viewport.zoom,
-                        ];
-                        cx.notify();
+                    let target = {
+                        let scene = this.scene.borrow();
+                        compute_minimap_transform(&scene.graph).map(
+                            |(min_x, min_y, scale, pad_x, pad_y)| {
+                                let world_x = min_x + (local_x - pad_x) / scale;
+                                let world_y = min_y + (local_y - pad_y) / scale;
+                                let vs = this.current_viewport_size();
+                                CanvasViewportState {
+                                    pan: [
+                                        vs[0] * 0.5 - world_x * this.viewport.zoom,
+                                        vs[1] * 0.5 - world_y * this.viewport.zoom,
+                                    ],
+                                    zoom: this.viewport.zoom,
+                                }
+                            },
+                        )
+                    };
+                    if let Some(target_vp) = target {
+                        this.animate_viewport_to(target_vp, window, cx);
                     }
                 }),
             )
@@ -2523,6 +2644,8 @@ impl Render for CanvasView {
         let mut viewport_snapshot = self.viewport;
         let selected_nodes = self.selected_nodes.clone();
         let selected_edge = self.selected_edge;
+        let hovered_node = self.hovered_node;
+        let hovered_port = self.hovered_port.clone();
         let hovered_edge = self.hovered_edge;
         let expanded_nodes = self.expanded_nodes.clone();
         let hovered_param = self.hovered_param.clone();
@@ -2631,6 +2754,8 @@ impl Render for CanvasView {
                             &scene,
                             &viewport_snapshot,
                             &selected_nodes,
+                            hovered_node,
+                            hovered_port.as_ref(),
                             &expanded_nodes,
                             hovered_param.as_ref(),
                             editing_param.as_ref(),
@@ -2688,6 +2813,8 @@ fn paint_canvas_scene(
     scene: &CanvasSceneData,
     viewport: &CanvasViewportState,
     selected_nodes: &HashSet<NodeId>,
+    hovered_node: Option<NodeId>,
+    hovered_port: Option<&PortHit>,
     expanded_nodes: &HashSet<NodeId>,
     hovered_param: Option<&(NodeId, String)>,
     editing_param: Option<&(NodeId, String)>,
@@ -2724,6 +2851,7 @@ fn paint_canvas_scene(
         bounds,
         &scene.graph,
         selected_nodes,
+        hovered_node,
         selected_edge,
         hovered_edge,
         palette,
@@ -2792,6 +2920,7 @@ fn paint_canvas_scene(
     let base_font = window.text_style().font();
     for node in &scene.graph.nodes {
         let is_selected = selected_nodes.contains(&node.id);
+        let is_hovered = hovered_node == Some(node.id);
         let is_expanded = expanded_nodes.contains(&node.id);
         let status = scene
             .node_statuses
@@ -2806,7 +2935,9 @@ fn paint_canvas_scene(
             node,
             viewport,
             is_selected,
+            is_hovered,
             is_expanded,
+            hovered_port,
             hovered_param,
             editing_param,
             status,
@@ -2920,6 +3051,7 @@ fn paint_batched_edges(
     bounds: Bounds<Pixels>,
     graph: &CanvasGraph,
     selected_nodes: &HashSet<NodeId>,
+    hovered_node: Option<NodeId>,
     selected_edge: Option<EdgeId>,
     hovered_edge: Option<EdgeId>,
     palette: &CanvasPalette,
@@ -2934,9 +3066,10 @@ fn paint_batched_edges(
     let max_x = f32::from(bounds.origin.x + bounds.size.width) + 120.0;
     let max_y = f32::from(bounds.origin.y + bounds.size.height) + 120.0;
 
-    let mut casing_builder = PathBuilder::stroke(px(4.2));
+    let mut casing_builder = PathBuilder::stroke(px(4.0));
     let mut normal_builders: HashMap<PortType, PathBuilder> = HashMap::with_capacity(8);
     let mut highlight_builders: HashMap<PortType, PathBuilder> = HashMap::with_capacity(4);
+    let mut active_edge_halo: Option<PathBuilder> = None;
     let mut active_edge_builder: Option<PathBuilder> = None;
     let mut has_visible = false;
 
@@ -2978,26 +3111,31 @@ fn paint_batched_edges(
 
         if selected_edge == Some(edge.id) || hovered_edge == Some(edge.id) {
             let stroke_w = if selected_edge == Some(edge.id) {
-                px(3.0)
+                px(2.8)
             } else {
-                px(2.6)
+                px(2.4)
             };
+            let halo = active_edge_halo.get_or_insert_with(|| PathBuilder::stroke(px(7.0)));
+            halo.move_to(p0);
+            halo.cubic_bezier_to(p3, c1, c2);
             let b = active_edge_builder.get_or_insert_with(|| PathBuilder::stroke(stroke_w));
             b.move_to(p0);
             b.cubic_bezier_to(p3, c1, c2);
             continue;
         }
 
-        let is_selected_edge =
-            selected_nodes.contains(&edge.from_node) || selected_nodes.contains(&edge.to_node);
-        let builder = if is_selected_edge {
+        let is_emphasized = selected_nodes.contains(&edge.from_node)
+            || selected_nodes.contains(&edge.to_node)
+            || hovered_node == Some(edge.from_node)
+            || hovered_node == Some(edge.to_node);
+        let builder = if is_emphasized {
             highlight_builders
                 .entry(edge.port_type)
-                .or_insert_with(|| PathBuilder::stroke(px(2.5)))
+                .or_insert_with(|| PathBuilder::stroke(px(2.3)))
         } else {
             normal_builders
                 .entry(edge.port_type)
-                .or_insert_with(|| PathBuilder::stroke(px(1.8)))
+                .or_insert_with(|| PathBuilder::stroke(px(1.7)))
         };
         builder.move_to(p0);
         builder.cubic_bezier_to(p3, c1, c2);
@@ -3012,13 +3150,18 @@ fn paint_batched_edges(
     }
     for (port_type, builder) in normal_builders {
         if let Ok(path) = builder.build() {
-            window.paint_path(path, port_color(port_type, palette.is_dark));
+            window.paint_path(path, port_color(port_type, palette.is_dark).opacity(0.58));
         }
     }
     for (port_type, builder) in highlight_builders {
         if let Ok(path) = builder.build() {
             window.paint_path(path, port_color(port_type, palette.is_dark));
         }
+    }
+    if let Some(halo_builder) = active_edge_halo
+        && let Ok(path) = halo_builder.build()
+    {
+        window.paint_path(path, palette.wire_valid_halo);
     }
     if let Some(builder) = active_edge_builder
         && let Ok(path) = builder.build()
@@ -3033,7 +3176,9 @@ fn paint_node_card(
     node: &NodeSpec,
     viewport: &CanvasViewportState,
     is_selected: bool,
+    is_hovered: bool,
     is_expanded: bool,
+    hovered_port: Option<&PortHit>,
     hovered_param: Option<&(NodeId, String)>,
     editing_param: Option<&(NodeId, String)>,
     status: NodeStatus,
@@ -3050,8 +3195,10 @@ fn paint_node_card(
     let origin_x = f32::from(canvas_bounds.origin.x);
     let origin_y = f32::from(canvas_bounds.origin.y);
     let zoom = viewport.zoom;
+    let has_output_strip =
+        preview.is_some() || matches!(status, NodeStatus::Running | NodeStatus::Error);
 
-    let rect_world = node_bounds_world_expanded(node, is_expanded);
+    let rect_world = node_bounds_world_with_footer(node, is_expanded, has_output_strip);
     let top_left = viewport.world_to_screen([rect_world.x, rect_world.y]);
     let bottom_right = viewport.world_to_screen([rect_world.right(), rect_world.bottom()]);
 
@@ -3073,31 +3220,32 @@ fn paint_node_card(
         origin: point(px(card_x), px(card_y)),
         size: size(px(card_w), px(card_h)),
     };
-    let radius = px((6.0 * zoom).clamp(2.5, 10.0));
+    let radius = px((10.0 * zoom).clamp(4.0, 14.0));
     let border_color = if is_selected {
-        palette.node_selected_border
+        palette.node_selected_border.opacity(0.92)
     } else if status == NodeStatus::Error {
-        status_color(NodeStatus::Error, palette.is_dark)
-    } else {
+        status_color(NodeStatus::Error, palette.is_dark).opacity(0.85)
+    } else if is_hovered {
         palette.node_border
+    } else {
+        palette.node_border.opacity(0.58)
     };
     let border_w = if is_selected { 1.5 } else { 1.0 };
 
-    // Subtle 2-layer physical elevation shadow
-    for (ox, oy, alpha_scale) in [(4.0_f32, 6.0_f32, 0.45_f32), (2.0_f32, 3.0_f32, 0.85_f32)] {
-        window.paint_quad(quad(
-            Bounds {
-                origin: point(px(card_x + ox * zoom), px(card_y + oy * zoom)),
-                size: size(px(card_w), px(card_h)),
-            },
-            Corners::all(radius),
-            palette.node_shadow.opacity(alpha_scale),
-            Edges::default(),
-            palette.node_shadow,
-            BorderStyle::Solid,
-        ));
-    }
+    // Soft diffused editorial shadow (lightweight & airy like Notebook cards)
+    window.paint_quad(quad(
+        Bounds {
+            origin: point(px(card_x + 1.0 * zoom), px(card_y + 4.0 * zoom)),
+            size: size(px(card_w), px(card_h)),
+        },
+        Corners::all(radius),
+        palette.node_shadow,
+        Edges::default(),
+        palette.node_shadow,
+        BorderStyle::Solid,
+    ));
 
+    // Unified warm editorial card surface (no separate dark header box or divider walls)
     window.paint_quad(quad(
         card_bounds,
         Corners::all(radius),
@@ -3107,81 +3255,56 @@ fn paint_node_card(
         BorderStyle::Solid,
     ));
 
-    // Category-tinted header fill + 2px top edge highlight + 1px bottom divider
-    let header_h = NODE_HEADER_HEIGHT * zoom;
-    let accent_color = category_accent(node.category, palette.is_dark);
-    let header_bounds = Bounds {
-        origin: point(px(card_x + 1.0), px(card_y + 1.0)),
-        size: size(px((card_w - 2.0).max(1.0)), px(header_h)),
-    };
-    window.paint_quad(quad(
-        header_bounds,
-        Corners {
-            top_left: radius,
-            top_right: radius,
-            bottom_left: px(0.0),
-            bottom_right: px(0.0),
-        },
-        palette.node_header_bg,
-        Edges::default(),
-        palette.node_border,
-        BorderStyle::Solid,
-    ));
-    window.paint_quad(quad(
-        header_bounds,
-        Corners {
-            top_left: radius,
-            top_right: radius,
-            bottom_left: px(0.0),
-            bottom_right: px(0.0),
-        },
-        accent_color.opacity(0.04),
-        Edges::default(),
-        palette.node_border,
-        BorderStyle::Solid,
-    ));
-    window.paint_quad(fill(
-        Bounds {
-            origin: point(px(card_x + 1.0), px(card_y + 1.0)),
-            size: size(
-                px((card_w - 2.0).max(1.0)),
-                px((2.0 * zoom).clamp(1.5, 3.0)),
-            ),
-        },
-        accent_color,
-    ));
-    window.paint_quad(fill(
-        Bounds {
-            origin: point(px(card_x + 1.0), px(card_y + header_h)),
-            size: size(px((card_w - 2.0).max(1.0)), px(1.0)),
-        },
-        palette.node_border,
-    ));
-
-    // Crisp status dot + compact title (text status shown only when Running or Error)
-    let status_fg = status_color(status, palette.is_dark);
-    if zoom >= 0.4 {
-        let dot_d = (7.0 * zoom).clamp(4.0, 10.0);
-        let dot_x = card_x + card_w - dot_d - 10.0 * zoom;
-        let dot_y = card_y + (header_h - dot_d) * 0.5 + 1.0;
-
+    // Notebook-style subtle left Ochre focus rail when selected or running
+    if is_selected || status == NodeStatus::Running {
+        let rail_w = (3.0 * zoom).clamp(2.0, 4.5);
+        let rail_pad = (10.0 * zoom).min(card_h * 0.25);
+        let rail_color = if status == NodeStatus::Running {
+            status_color(NodeStatus::Running, palette.is_dark)
+        } else {
+            palette.node_selected_border
+        };
         window.paint_quad(quad(
             Bounds {
-                origin: point(px(dot_x), px(dot_y)),
-                size: size(px(dot_d), px(dot_d)),
+                origin: point(px(card_x + 2.0 * zoom), px(card_y + rail_pad)),
+                size: size(px(rail_w), px((card_h - rail_pad * 2.0).max(6.0))),
             },
-            Corners::all(px(dot_d * 0.5)),
-            status_fg,
+            Corners::all(px(rail_w * 0.5)),
+            rail_color,
             Edges::default(),
-            status_fg,
+            rail_color,
+            BorderStyle::Solid,
+        ));
+    }
+
+    // Airy unified header: soft category dot + title + hover/select Run pill + quiet status dot
+    let header_h = NODE_HEADER_HEIGHT * zoom;
+    let accent_color = category_accent(node.category, palette.is_dark);
+    let status_fg = status_color(status, palette.is_dark);
+    if zoom >= 0.4 {
+        let cat_d = (7.0 * zoom).clamp(4.0, 10.0);
+        let cat_x = card_x + 13.0 * zoom;
+        let cat_y = card_y + (header_h - cat_d) * 0.5;
+        window.paint_quad(quad(
+            Bounds {
+                origin: point(px(cat_x), px(cat_y)),
+                size: size(px(cat_d), px(cat_d)),
+            },
+            Corners::all(px(cat_d * 0.5)),
+            accent_color.opacity(0.9),
+            Edges::default(),
+            accent_color,
             BorderStyle::Solid,
         ));
 
-        let title_font_sz = (12.0 * zoom).clamp(7.0, 20.0);
-        let title_text = truncate_single_line(&node.title, 22);
+        let title_font_sz = (12.5 * zoom).clamp(7.5, 21.0);
+        let title_text = truncate_single_line(&node.title, 20);
         let _ = paint_cached_line(
             &title_text,
-            point(px(card_x + 10.0 * zoom), px(card_y + 9.0 * zoom)),
+            point(
+                px(cat_x + cat_d + 7.0 * zoom),
+                px(card_y + (header_h - title_font_sz) * 0.46),
+            ),
             title_font_sz,
             palette.text_primary,
             base_font,
@@ -3190,30 +3313,74 @@ fn paint_node_card(
             cx,
         );
 
-        if matches!(status, NodeStatus::Running | NodeStatus::Error) && zoom >= 0.6 {
-            let label = match status {
-                NodeStatus::Running => "running",
-                NodeStatus::Error => "error",
-                _ => "",
-            };
-            let status_sz = (9.5 * zoom).clamp(6.5, 14.0);
-            let approx_x = dot_x - (label.len() as f32) * status_sz * 0.58 - 6.0 * zoom;
+        // Subtle Notebook-style Run action revealed on hover or selection
+        if (is_hovered || is_selected) && zoom >= 0.55 {
+            let run_w = node_header_run_rect_world(node);
+            let rtl = viewport.world_to_screen([run_w.x, run_w.y]);
+            let rbr = viewport.world_to_screen([run_w.right(), run_w.bottom()]);
+            let rx = origin_x + rtl[0];
+            let ry = origin_y + rtl[1];
+            let rw = (rbr[0] - rtl[0]).max(12.0);
+            let rh = (rbr[1] - rtl[1]).max(12.0);
+            let is_run_hovered =
+                hovered_param.is_some_and(|(nid, k)| *nid == node.id && k == "__run__");
+            window.paint_quad(quad(
+                Bounds {
+                    origin: point(px(rx), px(ry)),
+                    size: size(px(rw), px(rh)),
+                },
+                Corners::all(px(rh * 0.5)),
+                if is_run_hovered {
+                    palette.node_selected_border.opacity(0.22)
+                } else {
+                    palette.node_header_bg.opacity(0.9)
+                },
+                Edges::default(),
+                palette.node_border,
+                BorderStyle::Solid,
+            ));
+            let play_sz = (9.5 * zoom).clamp(6.0, 14.0);
             let _ = paint_cached_line(
-                label,
-                point(px(approx_x), px(card_y + 10.5 * zoom)),
-                status_sz,
-                status_fg,
+                "▶",
+                point(px(rx + rw * 0.32), px(ry + (rh - play_sz) * 0.42)),
+                play_sz,
+                if is_run_hovered {
+                    palette.node_selected_border
+                } else {
+                    status_color(NodeStatus::Done, palette.is_dark)
+                },
                 base_font,
                 text_cache,
                 window,
                 cx,
             );
         }
+
+        // Status indicator dot on far right (quiet when idle, luminous when active)
+        let dot_d = (6.5 * zoom).clamp(3.5, 9.0);
+        let dot_x = card_x + card_w - dot_d - 12.0 * zoom;
+        let dot_y = card_y + (header_h - dot_d) * 0.5;
+        let dot_fill = if status == NodeStatus::Idle {
+            status_fg.opacity(0.45)
+        } else {
+            status_fg
+        };
+        window.paint_quad(quad(
+            Bounds {
+                origin: point(px(dot_x), px(dot_y)),
+                size: size(px(dot_d), px(dot_d)),
+            },
+            Corners::all(px(dot_d * 0.5)),
+            dot_fill,
+            Edges::default(),
+            dot_fill,
+            BorderStyle::Solid,
+        ));
     }
 
-    // Ports & port labels
+    // Ports & port labels (with magnetic hover halo)
     let port_r = (PORT_DRAW_RADIUS_WORLD * zoom).max(3.0);
-    let port_font_sz = (10.5 * zoom).clamp(6.5, 18.0);
+    let port_font_sz = (11.0 * zoom).clamp(6.5, 18.0);
 
     for (idx, port) in node.inputs.iter().enumerate() {
         let Some(anchor_world) = input_port_anchor_world(node, idx) else {
@@ -3224,11 +3391,33 @@ fn paint_node_card(
         let px_y = origin_y + anchor_screen[1];
         let color = port_color(port.port_type, palette.is_dark);
         let is_connected = connected_inputs.contains(&(node.id, port.id.as_str()));
+        let is_port_hovered = hovered_port.is_some_and(|h| {
+            h.node_id == node.id && h.direction == PortDirection::Input && h.port_id == port.id
+        });
+
+        if is_port_hovered {
+            let halo_r = port_r + 4.0 * zoom;
+            window.paint_quad(quad(
+                Bounds {
+                    origin: point(px(px_x - halo_r), px(px_y - halo_r)),
+                    size: size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                },
+                Corners::all(px(halo_r)),
+                color.opacity(0.24),
+                Edges::default(),
+                color,
+                BorderStyle::Solid,
+            ));
+        }
 
         paint_port_circle(
             px_x,
             px_y,
-            port_r,
+            if is_port_hovered {
+                port_r + 1.0 * zoom
+            } else {
+                port_r
+            },
             is_connected,
             color,
             palette.node_bg,
@@ -3240,11 +3429,15 @@ fn paint_node_card(
             let _ = paint_cached_line(
                 &truncate_single_line(&port.label, 14),
                 point(
-                    px(px_x + port_r + 6.0 * zoom),
-                    px(px_y - port_font_sz * 0.6),
+                    px(px_x + port_r + 7.0 * zoom),
+                    px(px_y - port_font_sz * 0.58),
                 ),
                 port_font_sz,
-                palette.text_secondary,
+                if is_port_hovered {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
                 base_font,
                 text_cache,
                 window,
@@ -3262,11 +3455,33 @@ fn paint_node_card(
         let px_y = origin_y + anchor_screen[1];
         let color = port_color(port.port_type, palette.is_dark);
         let is_connected = connected_outputs.contains(&(node.id, port.id.as_str()));
+        let is_port_hovered = hovered_port.is_some_and(|h| {
+            h.node_id == node.id && h.direction == PortDirection::Output && h.port_id == port.id
+        });
+
+        if is_port_hovered {
+            let halo_r = port_r + 4.0 * zoom;
+            window.paint_quad(quad(
+                Bounds {
+                    origin: point(px(px_x - halo_r), px(px_y - halo_r)),
+                    size: size(px(halo_r * 2.0), px(halo_r * 2.0)),
+                },
+                Corners::all(px(halo_r)),
+                color.opacity(0.24),
+                Edges::default(),
+                color,
+                BorderStyle::Solid,
+            ));
+        }
 
         paint_port_circle(
             px_x,
             px_y,
-            port_r,
+            if is_port_hovered {
+                port_r + 1.0 * zoom
+            } else {
+                port_r
+            },
             is_connected,
             color,
             palette.node_bg,
@@ -3279,15 +3494,19 @@ fn paint_node_card(
             let shaped = text_cache.get_or_shape(
                 &label,
                 port_font_sz,
-                palette.text_secondary,
+                if is_port_hovered {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
                 base_font,
                 window,
             );
             let exact_w = f32::from(shaped.width());
             let _ = shaped.paint(
                 point(
-                    px(px_x - port_r - 6.0 * zoom - exact_w),
-                    px(px_y - port_font_sz * 0.6),
+                    px(px_x - port_r - 7.0 * zoom - exact_w),
+                    px(px_y - port_font_sz * 0.58),
                 ),
                 px(port_font_sz * 1.25),
                 TextAlign::Left,
@@ -3298,375 +3517,344 @@ fn paint_node_card(
         }
     }
 
-    // Inline directly-editable parameter rows inside the block
+    // Airy, borderless inline parameter rows (soft tinted pills that lift smoothly on hover)
     let (visible_params, hidden_params) = visible_param_keys(node, is_expanded);
-    if !visible_params.is_empty() {
-        let sep_world_y = param_section_top_world(node) - 3.0;
-        let sep_y = origin_y + viewport.world_to_screen([node.position[0], sep_world_y])[1];
-        window.paint_quad(fill(
-            Bounds {
-                origin: point(px(card_x + 1.0), px(sep_y)),
-                size: size(px((card_w - 2.0).max(1.0)), px(1.0)),
-            },
-            palette.node_border.opacity(0.45),
-        ));
+    if !visible_params.is_empty() && zoom >= 0.45 {
+        let label_sz = (11.0 * zoom).clamp(6.5, 17.0);
+        let value_sz = (11.0 * zoom).clamp(6.5, 17.0);
+        let pill_r = px((6.0 * zoom).clamp(2.5, 9.0));
 
-        if zoom >= 0.45 {
-            let label_sz = (9.5 * zoom).clamp(6.0, 15.0);
-            let value_sz = (9.5 * zoom).clamp(6.0, 15.0);
-            let pill_r = px((3.5 * zoom).clamp(1.5, 6.0));
+        for (row_idx, key) in visible_params.iter().enumerate() {
+            let Some(val) = node.params.get(key) else {
+                continue;
+            };
+            let row_w = param_row_rect_world(node, row_idx);
+            let val_w = param_value_rect_world(node, row_idx);
 
-            for (row_idx, key) in visible_params.iter().enumerate() {
-                let Some(val) = node.params.get(key) else {
-                    continue;
+            let row_tl = viewport.world_to_screen([row_w.x, row_w.y]);
+            let val_tl = viewport.world_to_screen([val_w.x, val_w.y]);
+            let val_br = viewport.world_to_screen([val_w.right(), val_w.bottom()]);
+
+            let vx = origin_x + val_tl[0];
+            let vy = origin_y + val_tl[1];
+            let vw = (val_br[0] - val_tl[0]).max(14.0);
+            let vh = (val_br[1] - val_tl[1]).max(10.0);
+
+            let is_hovered = hovered_param.is_some_and(|(nid, k)| *nid == node.id && k == key);
+            let is_editing = editing_param.is_some_and(|(nid, k)| *nid == node.id && k == key);
+
+            // Clean editorial parameter label on left
+            let lbl = truncate_single_line(&pretty_param_label(key), 14);
+            let _ = paint_cached_line(
+                &lbl,
+                point(px(origin_x + row_tl[0]), px(vy + (vh - label_sz) * 0.44)),
+                label_sz,
+                if is_hovered || is_editing {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                },
+                base_font,
+                text_cache,
+                window,
+                cx,
+            );
+
+            if let Some(b) = val.as_bool() {
+                // Soft rounded boolean switch pill (no extra boxy chrome)
+                let track_w = (30.0 * zoom).clamp(16.0, 48.0);
+                let track_h = (15.0 * zoom).clamp(9.0, 24.0);
+                let track_x = vx + vw - track_w;
+                let track_y = vy + (vh - track_h) * 0.5;
+                let track_bg = if b {
+                    status_color(NodeStatus::Done, palette.is_dark).opacity(0.88)
+                } else {
+                    palette.node_header_bg
                 };
-                let row_w = param_row_rect_world(node, row_idx);
-                let val_w = param_value_rect_world(node, row_idx);
-
-                let row_tl = viewport.world_to_screen([row_w.x, row_w.y]);
-                let val_tl = viewport.world_to_screen([val_w.x, val_w.y]);
-                let val_br = viewport.world_to_screen([val_w.right(), val_w.bottom()]);
-
-                let vx = origin_x + val_tl[0];
-                let vy = origin_y + val_tl[1];
-                let vw = (val_br[0] - val_tl[0]).max(12.0);
-                let vh = (val_br[1] - val_tl[1]).max(8.0);
-
-                // Parameter label on left
-                let lbl = truncate_single_line(&pretty_param_label(key), 14);
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(track_x), px(track_y)),
+                        size: size(px(track_w), px(track_h)),
+                    },
+                    Corners::all(px(track_h * 0.5)),
+                    track_bg,
+                    Edges::all(px(if is_hovered { 1.0 } else { 0.0 })),
+                    palette.node_selected_border.opacity(0.75),
+                    BorderStyle::Solid,
+                ));
+                let thumb_d = (track_h - 3.5 * zoom).max(5.0);
+                let thumb_x = if b {
+                    track_x + track_w - thumb_d - 1.75 * zoom
+                } else {
+                    track_x + 1.75 * zoom
+                };
+                let thumb_y = track_y + (track_h - thumb_d) * 0.5;
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(thumb_x), px(thumb_y)),
+                        size: size(px(thumb_d), px(thumb_d)),
+                    },
+                    Corners::all(px(thumb_d * 0.5)),
+                    palette.node_bg,
+                    Edges::default(),
+                    palette.node_bg,
+                    BorderStyle::Solid,
+                ));
+                let state_lbl = if b { "On" } else { "Off" };
                 let _ = paint_cached_line(
-                    &lbl,
-                    point(
-                        px(origin_x + row_tl[0] + 2.0 * zoom),
-                        px(vy + (vh - label_sz) * 0.42),
-                    ),
-                    label_sz,
-                    palette.text_secondary,
+                    state_lbl,
+                    point(px(vx + 4.0 * zoom), px(vy + (vh - value_sz) * 0.44)),
+                    value_sz,
+                    if b {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
                     base_font,
                     text_cache,
                     window,
                     cx,
                 );
-
-                let is_hovered = hovered_param.is_some_and(|(nid, k)| *nid == node.id && k == key);
-                let is_editing = editing_param.is_some_and(|(nid, k)| *nid == node.id && k == key);
-
-                let pill_border = if is_editing || is_hovered {
-                    palette.node_selected_border.opacity(0.85)
-                } else {
-                    palette.node_border.opacity(0.75)
-                };
-                let pill_bg = if is_hovered {
+            } else {
+                // Soft borderless tinted pill; subtle Ochre hairline appears only on hover or active edit
+                let pill_bg = if is_hovered || is_editing {
                     palette.node_header_bg
                 } else {
-                    palette.canvas_bg.opacity(0.55)
+                    palette.node_header_bg.opacity(0.68)
                 };
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(vx), px(vy)),
+                        size: size(px(vw), px(vh)),
+                    },
+                    Corners::all(pill_r),
+                    pill_bg,
+                    Edges::all(px(if is_hovered || is_editing { 1.0 } else { 0.0 })),
+                    palette.node_selected_border.opacity(0.75),
+                    BorderStyle::Solid,
+                ));
 
-                if let Some(b) = val.as_bool() {
-                    // Boolean toggle switch pill
-                    let track_w = (26.0 * zoom).clamp(14.0, 44.0);
-                    let track_h = (13.0 * zoom).clamp(8.0, 22.0);
-                    let track_x = vx + vw - track_w - 2.0 * zoom;
-                    let track_y = vy + (vh - track_h) * 0.5;
-                    let track_bg = if b {
-                        status_color(NodeStatus::Done, palette.is_dark).opacity(0.85)
-                    } else {
-                        palette.node_border.opacity(0.9)
-                    };
-                    window.paint_quad(quad(
-                        Bounds {
-                            origin: point(px(track_x), px(track_y)),
-                            size: size(px(track_w), px(track_h)),
-                        },
-                        Corners::all(px(track_h * 0.5)),
-                        track_bg,
-                        Edges::all(px(if is_hovered { 1.0 } else { 0.0 })),
-                        palette.node_selected_border,
-                        BorderStyle::Solid,
-                    ));
-                    let thumb_d = (track_h - 3.0 * zoom).max(4.0);
-                    let thumb_x = if b {
-                        track_x + track_w - thumb_d - 1.5 * zoom
-                    } else {
-                        track_x + 1.5 * zoom
-                    };
-                    let thumb_y = track_y + (track_h - thumb_d) * 0.5;
-                    window.paint_quad(quad(
-                        Bounds {
-                            origin: point(px(thumb_x), px(thumb_y)),
-                            size: size(px(thumb_d), px(thumb_d)),
-                        },
-                        Corners::all(px(thumb_d * 0.5)),
-                        palette.node_bg,
-                        Edges::default(),
-                        palette.node_bg,
-                        BorderStyle::Solid,
-                    ));
-                    let state_lbl = if b { "true" } else { "false" };
+                if is_editing {
+                    continue;
+                }
+
+                let choices = param_enum_choices(&node.kind, key);
+                if !choices.is_empty() {
+                    let txt = truncate_single_line(&format_param_value(val), 13);
                     let _ = paint_cached_line(
-                        state_lbl,
-                        point(px(vx + 4.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
+                        &txt,
+                        point(px(vx + 7.0 * zoom), px(vy + (vh - value_sz) * 0.44)),
                         value_sz,
-                        if b {
-                            palette.text_primary
-                        } else {
-                            palette.text_secondary
-                        },
+                        palette.text_primary,
+                        base_font,
+                        text_cache,
+                        window,
+                        cx,
+                    );
+                    let _ = paint_cached_line(
+                        "▾",
+                        point(px(vx + vw - 12.0 * zoom), px(vy + (vh - value_sz) * 0.44)),
+                        (value_sz * 0.9).max(6.0),
+                        palette.text_secondary,
+                        base_font,
+                        text_cache,
+                        window,
+                        cx,
+                    );
+                } else if val.is_number() {
+                    let step_w = (18.0 * zoom).min(vw * 0.24);
+                    let step_color = if is_hovered {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary.opacity(0.65)
+                    };
+                    let _ = paint_cached_line(
+                        "−",
+                        point(px(vx + step_w * 0.32), px(vy + (vh - value_sz) * 0.42)),
+                        value_sz,
+                        step_color,
+                        base_font,
+                        text_cache,
+                        window,
+                        cx,
+                    );
+                    let _ = paint_cached_line(
+                        "+",
+                        point(px(vx + vw - step_w * 0.72), px(vy + (vh - value_sz) * 0.42)),
+                        value_sz,
+                        step_color,
+                        base_font,
+                        text_cache,
+                        window,
+                        cx,
+                    );
+                    let num_txt = truncate_single_line(&format_param_value(val), 10);
+                    let shaped = text_cache.get_or_shape(
+                        &num_txt,
+                        value_sz,
+                        palette.text_primary,
+                        base_font,
+                        window,
+                    );
+                    let tw = f32::from(shaped.width());
+                    let center_x = vx + step_w + ((vw - step_w * 2.0) - tw) * 0.5;
+                    let _ = shaped.paint(
+                        point(
+                            px(center_x.max(vx + step_w + 2.0)),
+                            px(vy + (vh - value_sz) * 0.44),
+                        ),
+                        px(value_sz * 1.25),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                } else if is_path_param_key(key) {
+                    let browse_w = (20.0 * zoom).min(vw * 0.26);
+                    let raw = format_param_value(val);
+                    let compact = if raw.is_empty() || raw.eq_ignore_ascii_case("synthetic") {
+                        raw
+                    } else {
+                        std::path::Path::new(&raw)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&raw)
+                            .to_string()
+                    };
+                    let _ = paint_cached_line(
+                        &truncate_single_line(&compact, 12),
+                        point(px(vx + 7.0 * zoom), px(vy + (vh - value_sz) * 0.44)),
+                        value_sz,
+                        palette.text_primary,
+                        base_font,
+                        text_cache,
+                        window,
+                        cx,
+                    );
+                    let _ = paint_cached_line(
+                        "…",
+                        point(
+                            px(vx + vw - browse_w + 6.0 * zoom),
+                            px(vy + (vh - value_sz) * 0.44),
+                        ),
+                        value_sz,
+                        palette.node_selected_border,
                         base_font,
                         text_cache,
                         window,
                         cx,
                     );
                 } else {
-                    // Recessed value pill for numbers, enums, paths, strings, arrays
-                    window.paint_quad(quad(
-                        Bounds {
-                            origin: point(px(vx), px(vy)),
-                            size: size(px(vw), px(vh)),
-                        },
-                        Corners::all(pill_r),
-                        pill_bg,
-                        Edges::all(px(1.0)),
-                        pill_border,
-                        BorderStyle::Solid,
-                    ));
-
-                    if is_editing {
-                        continue;
-                    }
-
-                    let choices = param_enum_choices(&node.kind, key);
-                    if !choices.is_empty() {
-                        let txt = truncate_single_line(&format_param_value(val), 14);
-                        let _ = paint_cached_line(
-                            &txt,
-                            point(px(vx + 5.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
-                            value_sz,
-                            palette.text_primary,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                        let _ = paint_cached_line(
-                            "v",
-                            point(px(vx + vw - 10.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
-                            (value_sz * 0.85).max(5.5),
-                            palette.text_secondary,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                    } else if val.is_number() {
-                        let step_w = (18.0 * zoom).min(vw * 0.25);
-                        // Subtle dividers for - | val | +
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin: point(px(vx + step_w), px(vy + 2.0)),
-                                size: size(px(1.0), px((vh - 4.0).max(2.0))),
-                            },
-                            palette.node_border.opacity(0.55),
-                        ));
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin: point(px(vx + vw - step_w), px(vy + 2.0)),
-                                size: size(px(1.0), px((vh - 4.0).max(2.0))),
-                            },
-                            palette.node_border.opacity(0.55),
-                        ));
-                        let _ = paint_cached_line(
-                            "-",
-                            point(px(vx + step_w * 0.35), px(vy + (vh - value_sz) * 0.4)),
-                            value_sz,
-                            palette.text_secondary,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                        let _ = paint_cached_line(
-                            "+",
-                            point(px(vx + vw - step_w * 0.68), px(vy + (vh - value_sz) * 0.4)),
-                            value_sz,
-                            palette.text_secondary,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                        let num_txt = truncate_single_line(&format_param_value(val), 10);
-                        let shaped = text_cache.get_or_shape(
-                            &num_txt,
-                            value_sz,
-                            palette.text_primary,
-                            base_font,
-                            window,
-                        );
-                        let tw = f32::from(shaped.width());
-                        let center_x = vx + step_w + ((vw - step_w * 2.0) - tw) * 0.5;
-                        let _ = shaped.paint(
-                            point(
-                                px(center_x.max(vx + step_w + 2.0)),
-                                px(vy + (vh - value_sz) * 0.42),
-                            ),
-                            px(value_sz * 1.25),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    } else if is_path_param_key(key) {
-                        let browse_w = (20.0 * zoom).min(vw * 0.28);
-                        let raw = format_param_value(val);
-                        let compact = if raw.is_empty() || raw.eq_ignore_ascii_case("synthetic") {
-                            raw
-                        } else {
-                            std::path::Path::new(&raw)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&raw)
-                                .to_string()
-                        };
-                        let _ = paint_cached_line(
-                            &truncate_single_line(&compact, 12),
-                            point(px(vx + 5.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
-                            value_sz,
-                            palette.text_primary,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin: point(px(vx + vw - browse_w), px(vy + 2.0)),
-                                size: size(px(1.0), px((vh - 4.0).max(2.0))),
-                            },
-                            palette.node_border.opacity(0.55),
-                        ));
-                        let _ = paint_cached_line(
-                            "...",
-                            point(
-                                px(vx + vw - browse_w + 4.0 * zoom),
-                                px(vy + (vh - value_sz) * 0.42),
-                            ),
-                            value_sz,
-                            palette.node_selected_border,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        let txt = truncate_single_line(&format_param_value(val), 15);
-                        let _ = paint_cached_line(
-                            &txt,
-                            point(px(vx + 5.0 * zoom), px(vy + (vh - value_sz) * 0.42)),
-                            value_sz,
-                            palette.text_primary,
-                            base_font,
-                            text_cache,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-            }
-
-            // Optional "+N more" / "Show less" expand toggle row
-            if let Some(toggle_w) = expand_toggle_rect_world(node, is_expanded) {
-                let tl = viewport.world_to_screen([toggle_w.x, toggle_w.y]);
-                let br = viewport.world_to_screen([toggle_w.right(), toggle_w.bottom()]);
-                let tx = origin_x + tl[0];
-                let ty = origin_y + tl[1];
-                let tw = (br[0] - tl[0]).max(12.0);
-                let th = (br[1] - tl[1]).max(8.0);
-                let is_toggle_hovered =
-                    hovered_param.is_some_and(|(nid, k)| *nid == node.id && k.is_empty());
-                if is_toggle_hovered {
-                    window.paint_quad(quad(
-                        Bounds {
-                            origin: point(px(tx), px(ty)),
-                            size: size(px(tw), px(th)),
-                        },
-                        Corners::all(pill_r),
-                        palette.node_header_bg,
-                        Edges::default(),
-                        palette.node_border,
-                        BorderStyle::Solid,
-                    ));
-                }
-                let toggle_label = if hidden_params > 0 {
-                    format!("+{hidden_params} more")
-                } else if is_expanded && node.params.len() > MAX_COLLAPSED_PARAMS {
-                    "Show less".to_string()
-                } else {
-                    String::new()
-                };
-                if !toggle_label.is_empty() {
-                    let toggle_sz = (9.0 * zoom).clamp(6.0, 14.0);
-                    let shaped = text_cache.get_or_shape(
-                        &toggle_label,
-                        toggle_sz,
-                        if is_toggle_hovered {
-                            palette.node_selected_border
-                        } else {
-                            palette.text_secondary
-                        },
+                    let txt = truncate_single_line(&format_param_value(val), 14);
+                    let _ = paint_cached_line(
+                        &txt,
+                        point(px(vx + 7.0 * zoom), px(vy + (vh - value_sz) * 0.44)),
+                        value_sz,
+                        palette.text_primary,
                         base_font,
-                        window,
-                    );
-                    let lw = f32::from(shaped.width());
-                    let _ = shaped.paint(
-                        point(px(tx + (tw - lw) * 0.5), px(ty + (th - toggle_sz) * 0.4)),
-                        px(toggle_sz * 1.25),
-                        TextAlign::Left,
-                        None,
+                        text_cache,
                         window,
                         cx,
                     );
                 }
             }
         }
+
+        // Optional "+N more" / "Show less" expand toggle row
+        if let Some(toggle_w) = expand_toggle_rect_world(node, is_expanded) {
+            let tl = viewport.world_to_screen([toggle_w.x, toggle_w.y]);
+            let br = viewport.world_to_screen([toggle_w.right(), toggle_w.bottom()]);
+            let tx = origin_x + tl[0];
+            let ty = origin_y + tl[1];
+            let tw = (br[0] - tl[0]).max(12.0);
+            let th = (br[1] - tl[1]).max(8.0);
+            let is_toggle_hovered =
+                hovered_param.is_some_and(|(nid, k)| *nid == node.id && k.is_empty());
+            if is_toggle_hovered {
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(tx), px(ty)),
+                        size: size(px(tw), px(th)),
+                    },
+                    Corners::all(pill_r),
+                    palette.node_header_bg.opacity(0.75),
+                    Edges::default(),
+                    palette.node_border,
+                    BorderStyle::Solid,
+                ));
+            }
+            let toggle_label = if hidden_params > 0 {
+                format!("+{hidden_params} more ▾")
+            } else if is_expanded && node.params.len() > MAX_COLLAPSED_PARAMS {
+                "Show less ▴".to_string()
+            } else {
+                String::new()
+            };
+            if !toggle_label.is_empty() {
+                let toggle_sz = (10.0 * zoom).clamp(6.0, 15.0);
+                let shaped = text_cache.get_or_shape(
+                    &toggle_label,
+                    toggle_sz,
+                    if is_toggle_hovered {
+                        palette.node_selected_border
+                    } else {
+                        palette.text_secondary
+                    },
+                    base_font,
+                    window,
+                );
+                let lw = f32::from(shaped.width());
+                let _ = shaped.paint(
+                    point(px(tx + (tw - lw) * 0.5), px(ty + (th - toggle_sz) * 0.42)),
+                    px(toggle_sz * 1.25),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
     }
 
-    // Quiet hairline footer showing live execution preview, error, or hint
-    let preview_top_world = preview_section_top_world(node, is_expanded);
-    let preview_top_screen = viewport.world_to_screen([node.position[0], preview_top_world]);
-    let preview_y = origin_y + preview_top_screen[1];
-    let preview_h = (NODE_PREVIEW_HEIGHT * zoom).max(8.0);
-
-    window.paint_quad(fill(
-        Bounds {
-            origin: point(px(card_x + 1.0), px(preview_y)),
-            size: size(px((card_w - 2.0).max(1.0)), px(1.0)),
-        },
-        palette.node_border.opacity(0.65),
-    ));
-
-    if zoom >= 0.45 {
-        let summary =
-            if preview.is_some() || matches!(status, NodeStatus::Running | NodeStatus::Error) {
-                summarize_node_preview(node, status, preview, message)
-            } else if visible_params.is_empty() {
-                node.kind.clone()
-            } else {
-                "Ready · click values to edit".to_string()
-            };
-        let summary_font_sz = (9.5 * zoom).clamp(6.0, 15.0);
+    // Progressive output strip: only shown when Running, Error, or Preview exists (just like Notebook cell outputs!)
+    if has_output_strip && zoom >= 0.45 {
+        let preview_top_world = preview_section_top_world(node, is_expanded);
+        let preview_top_screen = viewport.world_to_screen([node.position[0], preview_top_world]);
+        let preview_y = origin_y + preview_top_screen[1];
+        let preview_h = ((NODE_PREVIEW_HEIGHT - 4.0) * zoom).max(12.0);
+        let strip_r = px((6.0 * zoom).clamp(2.5, 9.0));
+        let strip_bg = if status == NodeStatus::Error {
+            palette.badge_critical_bg
+        } else if status == NodeStatus::Running {
+            palette.badge_warning_bg
+        } else {
+            palette.node_header_bg.opacity(0.72)
+        };
+        window.paint_quad(quad(
+            Bounds {
+                origin: point(px(card_x + 12.0 * zoom), px(preview_y)),
+                size: size(px((card_w - 24.0 * zoom).max(12.0)), px(preview_h)),
+            },
+            Corners::all(strip_r),
+            strip_bg,
+            Edges::default(),
+            palette.node_border,
+            BorderStyle::Solid,
+        ));
+        let summary = summarize_node_preview(node, status, preview, message);
+        let summary_font_sz = (10.5 * zoom).clamp(6.5, 16.0);
         let summary_color = if status == NodeStatus::Error {
             status_color(NodeStatus::Error, palette.is_dark)
-        } else if preview.is_some() {
-            palette.text_primary
+        } else if status == NodeStatus::Running {
+            status_color(NodeStatus::Running, palette.is_dark)
         } else {
-            palette.text_secondary.opacity(0.75)
+            palette.text_primary
         };
         let _ = paint_cached_line(
-            &truncate_single_line(&summary, 32),
+            &truncate_single_line(&summary, 30),
             point(
-                px(card_x + 10.0 * zoom),
-                px(preview_y + (preview_h - summary_font_sz) * 0.45),
+                px(card_x + 19.0 * zoom),
+                px(preview_y + (preview_h - summary_font_sz) * 0.44),
             ),
             summary_font_sz,
             summary_color,

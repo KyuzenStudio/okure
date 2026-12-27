@@ -8,31 +8,31 @@ pub const MIN_ZOOM: f32 = 0.25;
 /// Maximum allowed canvas zoom factor (250%).
 pub const MAX_ZOOM: f32 = 2.5;
 /// Default world-space width of a node card.
-pub const DEFAULT_NODE_WIDTH: f32 = 256.0;
+pub const DEFAULT_NODE_WIDTH: f32 = 272.0;
 /// World-space height of the node header strip.
-pub const NODE_HEADER_HEIGHT: f32 = 34.0;
+pub const NODE_HEADER_HEIGHT: f32 = 38.0;
 /// World-space vertical spacing per port row.
 pub const PORT_ROW_HEIGHT: f32 = 24.0;
 /// World-space vertical height per inline parameter row inside a node card.
-pub const PARAM_ROW_HEIGHT: f32 = 22.0;
+pub const PARAM_ROW_HEIGHT: f32 = 26.0;
 /// World-space vertical padding above/below the inline parameter section.
-pub const PARAM_SECTION_GAP: f32 = 6.0;
+pub const PARAM_SECTION_GAP: f32 = 8.0;
 /// Maximum number of inline parameter rows shown before showing a "+N more" toggle.
 pub const MAX_COLLAPSED_PARAMS: usize = 4;
 /// World-space height of the "+N more" / "Show less" expand row.
-pub const EXPAND_ROW_HEIGHT: f32 = 18.0;
-/// World-space height reserved for live execution preview / status footer.
-pub const NODE_PREVIEW_HEIGHT: f32 = 26.0;
+pub const EXPAND_ROW_HEIGHT: f32 = 22.0;
+/// World-space height reserved for live execution preview / error output strip (shown when active).
+pub const NODE_PREVIEW_HEIGHT: f32 = 28.0;
 /// World-space bottom padding inside a node card.
-pub const NODE_BOTTOM_PADDING: f32 = 6.0;
+pub const NODE_BOTTOM_PADDING: f32 = 10.0;
 /// Minimum zoom at which inline parameter widgets become directly clickable.
 pub const MIN_INLINE_PARAM_ZOOM: f32 = 0.55;
 /// Horizontal split ratio (0..1) where the inline parameter value pill starts inside a node card.
 pub const PARAM_VALUE_SPLIT: f32 = 0.44;
 /// World-space visual radius of a port circle.
-pub const PORT_DRAW_RADIUS_WORLD: f32 = 5.5;
+pub const PORT_DRAW_RADIUS_WORLD: f32 = 5.0;
 /// World-space base hit-testing radius around a port anchor.
-pub const PORT_HIT_RADIUS_WORLD: f32 = 12.0;
+pub const PORT_HIT_RADIUS_WORLD: f32 = 13.0;
 /// World-space minor grid spacing.
 pub const GRID_SPACING_WORLD: f32 = 24.0;
 
@@ -83,6 +83,7 @@ pub struct PortHit {
 /// Interactive action corresponding to a direct click inside an inline node parameter row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamWidgetAction {
+    RunNode,
     ToggleBool,
     OpenEnumMenu,
     StepMinus,
@@ -362,6 +363,23 @@ impl CanvasViewportState {
                 continue;
             }
 
+            let run_rect = node_header_run_rect_world(node);
+            if run_rect.contains(world) {
+                let tl = self.world_to_screen([run_rect.x, run_rect.y]);
+                let br = self.world_to_screen([run_rect.right(), run_rect.bottom()]);
+                return Some(ParamHit {
+                    node_id: node.id,
+                    key: "__run__".to_string(),
+                    action: ParamWidgetAction::RunNode,
+                    value_rect_screen: [
+                        tl[0],
+                        tl[1],
+                        (br[0] - tl[0]).max(1.0),
+                        (br[1] - tl[1]).max(1.0),
+                    ],
+                });
+            }
+
             if let Some(toggle_rect) = expand_toggle_rect_world(node, expanded)
                 && toggle_rect.contains(world)
             {
@@ -626,23 +644,29 @@ pub fn node_size_world(node: &NodeSpec) -> [f32; 2] {
 
 /// Returns `[width, height]` of `node` in world space, including inline parameter rows.
 pub fn node_size_world_expanded(node: &NodeSpec, expanded: bool) -> [f32; 2] {
+    node_size_world_with_footer(node, expanded, false)
+}
+
+/// Returns `[width, height]` of `node` in world space, optionally reserving space for live output.
+pub fn node_size_world_with_footer(node: &NodeSpec, expanded: bool, has_footer: bool) -> [f32; 2] {
     let port_rows = node.inputs.len().max(node.outputs.len()).max(1);
     let (visible, hidden) = visible_param_keys(node, expanded);
     let params_h = if visible.is_empty() {
         0.0
     } else {
-        PARAM_SECTION_GAP + (visible.len() as f32) * PARAM_ROW_HEIGHT + PARAM_SECTION_GAP
+        PARAM_SECTION_GAP + (visible.len() as f32) * PARAM_ROW_HEIGHT + PARAM_SECTION_GAP * 0.5
     };
     let expand_h = if hidden > 0 || (expanded && node.params.len() > MAX_COLLAPSED_PARAMS) {
         EXPAND_ROW_HEIGHT
     } else {
         0.0
     };
+    let footer_h = if has_footer { NODE_PREVIEW_HEIGHT } else { 0.0 };
     let height = NODE_HEADER_HEIGHT
         + (port_rows as f32) * PORT_ROW_HEIGHT
         + params_h
         + expand_h
-        + NODE_PREVIEW_HEIGHT
+        + footer_h
         + NODE_BOTTOM_PADDING;
     [DEFAULT_NODE_WIDTH, height]
 }
@@ -654,12 +678,31 @@ pub fn node_bounds_world(node: &NodeSpec) -> WorldRect {
 
 /// Returns the world-space bounding [`WorldRect`] for `node`, accounting for expansion state.
 pub fn node_bounds_world_expanded(node: &NodeSpec, expanded: bool) -> WorldRect {
-    let [width, height] = node_size_world_expanded(node, expanded);
+    node_bounds_world_with_footer(node, expanded, false)
+}
+
+/// Returns the world-space bounding [`WorldRect`] for `node`, accounting for expansion and output strip.
+pub fn node_bounds_world_with_footer(
+    node: &NodeSpec,
+    expanded: bool,
+    has_footer: bool,
+) -> WorldRect {
+    let [width, height] = node_size_world_with_footer(node, expanded, has_footer);
     WorldRect {
         x: node.position[0],
         y: node.position[1],
         width,
         height,
+    }
+}
+
+/// Returns the world-space rectangle for the subtle inline Run button in a node's header.
+pub fn node_header_run_rect_world(node: &NodeSpec) -> WorldRect {
+    WorldRect {
+        x: node.position[0] + DEFAULT_NODE_WIDTH - 46.0,
+        y: node.position[1] + 9.0,
+        width: 20.0,
+        height: 20.0,
     }
 }
 
@@ -673,10 +716,10 @@ pub fn param_section_top_world(node: &NodeSpec) -> f32 {
 pub fn param_row_rect_world(node: &NodeSpec, row_index: usize) -> WorldRect {
     let y = param_section_top_world(node) + (row_index as f32) * PARAM_ROW_HEIGHT;
     WorldRect {
-        x: node.position[0] + 8.0,
-        y: y + 1.0,
-        width: DEFAULT_NODE_WIDTH - 16.0,
-        height: PARAM_ROW_HEIGHT - 2.0,
+        x: node.position[0] + 12.0,
+        y: y + 1.5,
+        width: DEFAULT_NODE_WIDTH - 24.0,
+        height: PARAM_ROW_HEIGHT - 3.0,
     }
 }
 
@@ -687,8 +730,8 @@ pub fn param_value_rect_world(node: &NodeSpec, row_index: usize) -> WorldRect {
     WorldRect {
         x: value_x,
         y: row.y + 1.0,
-        width: (row.right() - value_x).max(24.0),
-        height: (row.height - 2.0).max(14.0),
+        width: (row.right() - value_x).max(28.0),
+        height: (row.height - 2.0).max(16.0),
     }
 }
 
@@ -700,19 +743,19 @@ pub fn expand_toggle_rect_world(node: &NodeSpec, expanded: bool) -> Option<World
     }
     let y = param_section_top_world(node)
         + (visible.len() as f32) * PARAM_ROW_HEIGHT
-        + PARAM_SECTION_GAP * 0.5;
+        + PARAM_SECTION_GAP * 0.35;
     Some(WorldRect {
-        x: node.position[0] + 8.0,
+        x: node.position[0] + 12.0,
         y,
-        width: DEFAULT_NODE_WIDTH - 16.0,
+        width: DEFAULT_NODE_WIDTH - 24.0,
         height: EXPAND_ROW_HEIGHT - 2.0,
     })
 }
 
 /// Returns the world-space Y coordinate where the live execution preview footer begins.
 pub fn preview_section_top_world(node: &NodeSpec, expanded: bool) -> f32 {
-    let [_, total_h] = node_size_world_expanded(node, expanded);
-    node.position[1] + total_h - NODE_PREVIEW_HEIGHT - NODE_BOTTOM_PADDING
+    let [_, total_h] = node_size_world_with_footer(node, expanded, true);
+    node.position[1] + total_h - NODE_PREVIEW_HEIGHT - NODE_BOTTOM_PADDING + 2.0
 }
 
 /// Orders parameter keys so primary hyperparameters surface first inside compact node blocks.

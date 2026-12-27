@@ -23,11 +23,12 @@ pub use state::{
     PARAM_VALUE_SPLIT, PORT_DRAW_RADIUS_WORLD, PORT_HIT_RADIUS_WORLD, PORT_ROW_HEIGHT, ParamHit,
     ParamWidgetAction, PendingWire, PortHit, WorldRect, bezier_control_points,
     expand_toggle_rect_world, find_port_anchor_world, format_param_value, input_port_anchor_world,
-    is_path_param_key, node_bounds_world, node_bounds_world_expanded, node_size_world,
-    node_size_world_expanded, ordered_node_param_keys, output_port_anchor_world,
-    param_enum_choices, param_row_rect_world, param_section_top_world, param_value_rect_world,
-    parse_inline_param_value, pretty_param_label, preview_section_top_world, snap_world_pos,
-    step_numeric_value, visible_param_keys,
+    is_path_param_key, node_bounds_world, node_bounds_world_expanded,
+    node_bounds_world_with_footer, node_header_run_rect_world, node_size_world,
+    node_size_world_expanded, node_size_world_with_footer, ordered_node_param_keys,
+    output_port_anchor_world, param_enum_choices, param_row_rect_world, param_section_top_world,
+    param_value_rect_world, parse_inline_param_value, pretty_param_label,
+    preview_section_top_world, snap_world_pos, step_numeric_value, visible_param_keys,
 };
 
 #[cfg(test)]
