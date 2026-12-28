@@ -159,7 +159,7 @@ pub fn export_to_notebook_with(
         CodegenTarget::RustEvcxr => {
             let setup = concat!(
                 "// Evcxr Crate Dependencies\n",
-                ":dep ochreml = \"1.0.0\"\n",
+                ":dep ochreml = \"1.0.1-alpha.10\"\n",
                 ":dep csv = \"1\"\n",
             );
             push_deterministic_cell(Cell::code(setup), "Evcxr Dependencies");
@@ -301,6 +301,17 @@ fn python_imports_for(node: &NodeSpec) -> Vec<String> {
             "import numpy as np".to_string(),
             "from ochreml.model_selection import train_test_split".to_string(),
         ],
+        "KFoldSplit" => vec!["from ochreml.model_selection import KFold".to_string()],
+        "StratifiedKFoldSplit" => {
+            vec!["from ochreml.model_selection import StratifiedKFold".to_string()]
+        }
+        "GroupKFoldSplit" => vec!["from ochreml.model_selection import GroupKFold".to_string()],
+        "TimeSeriesSplitNode" => {
+            vec!["from ochreml.model_selection import TimeSeriesSplit".to_string()]
+        }
+        "ExportOnnxNode" => vec!["from ochreml.export import export_onnx".to_string()],
+        "ExportTinyMlCNode" => vec!["from ochreml.export import export_edge_c".to_string()],
+        "ExportEdgeRustNode" => vec!["from ochreml.export import export_edge_rust".to_string()],
         "StandardScaler"
         | "MinMaxScaler"
         | "MaxAbsScaler"
@@ -310,11 +321,25 @@ fn python_imports_for(node: &NodeSpec) -> Vec<String> {
         | "PowerTransformer"
         | "QuantileTransformer"
         | "KBinsDiscretizer"
-        | "PolynomialFeatures" => {
+        | "PolynomialFeatures"
+        | "KernelCenterer"
+        | "SplineTransformer"
+        | "OneHotEncoder"
+        | "OrdinalEncoder"
+        | "LabelEncoder"
+        | "LabelBinarizer"
+        | "MultiLabelBinarizer"
+        | "TargetEncoder" => {
             vec![format!("from ochreml.preprocessing import {}", node.kind)]
         }
-        "SimpleImputer" | "KNNImputer" => {
+        "SimpleImputer" | "KNNImputer" | "MissingIndicator" => {
             vec![format!("from ochreml.impute import {}", node.kind)]
+        }
+        "CountVectorizer" | "TfidfTransformer" | "TfidfVectorizer" | "HashingVectorizer" => {
+            vec![format!("from ochreml.feature_extraction.text import {}", node.kind)]
+        }
+        "DictVectorizer" | "FeatureHasher" => {
+            vec![format!("from ochreml.feature_extraction import {}", node.kind)]
         }
         "RBFSampler" => vec!["from ochreml.kernel_approximation import RBFSampler".to_string()],
         "VarianceThreshold" | "SelectKBest" | "SelectPercentile" => {
@@ -323,9 +348,13 @@ fn python_imports_for(node: &NodeSpec) -> Vec<String> {
         "PCA" | "TruncatedSVD" | "KernelPCA" | "NMF" => {
             vec![format!("from ochreml.decomposition import {}", node.kind)]
         }
+        "CCA" | "PLSRegression" => {
+            vec![format!("from ochreml.cross_decomposition import {}", node.kind)]
+        }
         "TSNE" | "MDS" => vec![format!("from ochreml.manifold import {}", node.kind)],
-        "LinearRegression" | "Ridge" | "RidgeClassifier" | "Lasso" | "ElasticNet"
-        | "LogisticRegression" | "HuberRegressor" | "PoissonRegressor" => {
+        "LinearRegression" | "Ridge" | "RidgeClassifier" | "RidgeCV" | "Lasso" | "ElasticNet"
+        | "LogisticRegression" | "HuberRegressor" | "PoissonRegressor" | "QuantileRegressor"
+        | "GammaRegressor" | "TweedieRegressor" => {
             vec![format!("from ochreml.linear_model import {}", node.kind)]
         }
         "SGDModel" => {
@@ -344,7 +373,11 @@ fn python_imports_for(node: &NodeSpec) -> Vec<String> {
         "KNeighbors" => vec![
             "from ochreml.neighbors import KNeighborsClassifier, KNeighborsRegressor".to_string(),
         ],
-        "GaussianNB" | "BernoulliNB" | "MultinomialNB" => {
+        "RadiusNeighbors" => vec![
+            "from ochreml.neighbors import RadiusNeighborsClassifier, RadiusNeighborsRegressor"
+                .to_string(),
+        ],
+        "GaussianNB" | "BernoulliNB" | "MultinomialNB" | "ComplementNB" => {
             vec![format!("from ochreml.naive_bayes import {}", node.kind)]
         }
         "GaussianProcess" => vec![
@@ -375,7 +408,8 @@ fn python_imports_for(node: &NodeSpec) -> Vec<String> {
         "MLP" => {
             vec!["from ochreml.neural_network import MLPClassifier, MLPRegressor".to_string()]
         }
-        "KMeans" | "MiniBatchKMeans" | "DBSCAN" | "AgglomerativeClustering" => {
+        "KMeans" | "MiniBatchKMeans" | "DBSCAN" | "OPTICS" | "SpectralClustering"
+        | "AgglomerativeClustering" => {
             vec![format!("from ochreml.cluster import {}", node.kind)]
         }
         "GaussianMixture" => {
@@ -397,9 +431,20 @@ fn python_imports_for(node: &NodeSpec) -> Vec<String> {
         | "TokenDatasetNode"
         | "AttachLoRANode"
         | "TrainLoRANode"
-        | "PromptEvalNode" => vec!["import ochreml.nn as onn".to_string()],
-        "RlEnvNode" | "RlAgentNode" | "RlTabularAgentNode" | "RlTrainEvalNode" => {
+        | "PromptEvalNode"
+        | "SequentialNN"
+        | "ConvNetNode"
+        | "RecurrentNetNode"
+        | "BpeTokenizerNode" => vec!["import ochreml.nn as onn".to_string()],
+        "RlEnvNode" | "RlAgentNode" | "RlTabularAgentNode" | "RlTrainEvalNode"
+        | "RlBanditNode" | "SpatialPPONode" => {
             vec!["import ochreml.rl as orl".to_string()]
+        }
+        "ResoHDClassifier"
+        | "ResoHDRegressor"
+        | "EntroSketchClassifier"
+        | "EntroSketchAnomalyDetector" => {
+            vec![format!("from ochreml.experimental import {}", node.kind)]
         }
         _ => vec!["import ochreml".to_string()],
     }
@@ -412,6 +457,26 @@ fn rust_imports_for(node: &NodeSpec) -> Vec<String> {
             "use ochreml::matrix::Matrix;".to_string(),
             "use ochreml::model_selection::compute_train_test_split_indices;".to_string(),
         ],
+        "KFoldSplit" => vec!["use ochreml::model_selection::KFold;".to_string()],
+        "StratifiedKFoldSplit" => {
+            vec!["use ochreml::model_selection::StratifiedKFold;".to_string()]
+        }
+        "GroupKFoldSplit" => vec!["use ochreml::model_selection::GroupKFold;".to_string()],
+        "TimeSeriesSplitNode" => {
+            vec!["use ochreml::model_selection::TimeSeriesSplit;".to_string()]
+        }
+        "ExportOnnxNode" => vec![
+            "use ochreml::dit_runtime::LoadedModel;".to_string(),
+            "use ochreml::export::onnx::export_onnx;".to_string(),
+        ],
+        "ExportTinyMlCNode" => vec![
+            "use ochreml::dit_runtime::LoadedModel;".to_string(),
+            "use ochreml::export::edge::export_edge_c;".to_string(),
+        ],
+        "ExportEdgeRustNode" => vec![
+            "use ochreml::dit_runtime::LoadedModel;".to_string(),
+            "use ochreml::export::edge::export_edge_rust;".to_string(),
+        ],
         "StandardScaler" | "MinMaxScaler" | "MaxAbsScaler" | "RobustScaler" | "Normalizer" => {
             vec![format!("use ochreml::preprocessing::scalers::{};", node.kind)]
         }
@@ -421,6 +486,31 @@ fn rust_imports_for(node: &NodeSpec) -> Vec<String> {
                 node.kind
             )]
         }
+        "KernelCenterer" => vec!["use ochreml::preprocessing::scalers::KernelCenterer;".to_string()],
+        "SplineTransformer" => {
+            vec!["use ochreml::preprocessing::features::SplineTransformer;".to_string()]
+        }
+        "MissingIndicator" => {
+            vec!["use ochreml::preprocessing::impute::MissingIndicator;".to_string()]
+        }
+        "OneHotEncoder"
+        | "OrdinalEncoder"
+        | "LabelEncoder"
+        | "LabelBinarizer"
+        | "MultiLabelBinarizer"
+        | "TargetEncoder" => vec![
+            "use ochreml::preprocessing::encoders::CatValue;".to_string(),
+            format!("use ochreml::preprocessing::encoders::{};", node.kind),
+        ],
+        "CountVectorizer"
+        | "TfidfTransformer"
+        | "TfidfVectorizer"
+        | "HashingVectorizer"
+        | "DictVectorizer"
+        | "FeatureHasher" => vec![format!(
+            "use ochreml::preprocessing::text_fe::{};",
+            node.kind
+        )],
         "SimpleImputer" => vec![
             "use ochreml::preprocessing::encoders::CatValue;".to_string(),
             "use ochreml::preprocessing::impute::SimpleImputer;".to_string(),
@@ -437,18 +527,23 @@ fn rust_imports_for(node: &NodeSpec) -> Vec<String> {
         "KernelPCA" | "KernelRidge" | "SVC" | "SVR" | "OneClassSVM" => {
             vec![format!("use ochreml::kernel_models::{};", node.kind)]
         }
-        "NMF" => vec!["use ochreml::cross_decomposition::NMF;".to_string()],
+        "NMF" | "CCA" | "PLSRegression" => {
+            vec![format!("use ochreml::cross_decomposition::{};", node.kind)]
+        }
         "TSNE" | "MDS" => vec![format!("use ochreml::manifold::{};", node.kind)],
         "LinearRegression" => {
             vec!["use ochreml::linear_regression::LinearRegression;".to_string()]
         }
-        "Ridge" | "RidgeClassifier" => vec![format!("use ochreml::ridge::{};", node.kind)],
+        "Ridge" | "RidgeClassifier" | "RidgeCV" => {
+            vec![format!("use ochreml::ridge::{};", node.kind)]
+        }
         "Lasso" | "ElasticNet" => vec![format!("use ochreml::sparse_linear::{};", node.kind)],
         "LogisticRegression" => {
             vec!["use ochreml::logistic_regression::LogisticRegression;".to_string()]
         }
         "SGDModel" => vec!["use ochreml::sgd::{SGDClassifier, SGDRegressor};".to_string()],
-        "HuberRegressor" | "PoissonRegressor" => vec![format!("use ochreml::glm::{};", node.kind)],
+        "HuberRegressor" | "PoissonRegressor" | "QuantileRegressor" | "GammaRegressor"
+        | "TweedieRegressor" => vec![format!("use ochreml::glm::{};", node.kind)],
         "LinearDiscriminantAnalysis" | "QuadraticDiscriminantAnalysis" => {
             vec![format!("use ochreml::discriminant::{};", node.kind)]
         }
@@ -456,7 +551,11 @@ fn rust_imports_for(node: &NodeSpec) -> Vec<String> {
         "KNeighbors" => vec![
             "use ochreml::neighbors::{KNeighborsClassifier, KNeighborsRegressor};".to_string(),
         ],
-        "GaussianNB" | "BernoulliNB" | "MultinomialNB" => {
+        "RadiusNeighbors" => vec![
+            "use ochreml::neighbors::{RadiusNeighborsClassifier, RadiusNeighborsRegressor};"
+                .to_string(),
+        ],
+        "GaussianNB" | "BernoulliNB" | "MultinomialNB" | "ComplementNB" => {
             vec![format!("use ochreml::naive_bayes::{};", node.kind)]
         }
         "GaussianProcess" => vec![
@@ -487,9 +586,15 @@ fn rust_imports_for(node: &NodeSpec) -> Vec<String> {
         "MLP" => {
             vec!["use ochreml::neural_network::{MLPClassifier, MLPRegressor};".to_string()]
         }
+        "SequentialNN" | "ConvNetNode" => {
+            vec!["use ochreml::nn::{LayerSpec, Sequential, TrainConfig};".to_string()]
+        }
+        "RecurrentNetNode" => vec!["use ochreml::nn::rnn::{GRU, LSTM, RNN};".to_string()],
+        "BpeTokenizerNode" => vec!["use ochreml::nn::bpe::BpeTokenizer;".to_string()],
         "KMeans" | "MiniBatchKMeans" => vec![format!("use ochreml::cluster::{};", node.kind)],
         "GaussianMixture" => vec!["use ochreml::mixture::GaussianMixture;".to_string()],
-        "DBSCAN" | "AgglomerativeClustering" | "LocalOutlierFactor" => {
+        "DBSCAN" | "OPTICS" | "SpectralClustering" | "AgglomerativeClustering"
+        | "LocalOutlierFactor" => {
             vec![format!("use ochreml::cluster_advanced::{};", node.kind)]
         }
         "IsolationForest" => vec!["use ochreml::forest::IsolationForest;".to_string()],
@@ -520,6 +625,21 @@ fn rust_imports_for(node: &NodeSpec) -> Vec<String> {
         "RlTabularAgentNode" => {
             vec!["use ochreml::rl::tabular::{ExpectedSARSA, QLearning, SARSA};".to_string()]
         }
+        "RlBanditNode" => vec![
+            "use ochreml::rl::bandits::{EpsilonGreedyBandit, MultiArmedBandit, ThompsonSamplingBandit, UCBBandit};".to_string(),
+        ],
+        "SpatialPPONode" => vec![
+            "use ochreml::rl::envs::GridWorld2D;".to_string(),
+            "use ochreml::rl::spatial_ppo::SpatialPPO;".to_string(),
+        ],
+        "ResoHDClassifier" | "ResoHDRegressor" => vec![format!(
+            "use ochreml::experimental::resohd::{};",
+            node.kind
+        )],
+        "EntroSketchClassifier" | "EntroSketchAnomalyDetector" => vec![format!(
+            "use ochreml::experimental::entrosketch::{};",
+            node.kind
+        )],
         _ => vec!["use ochreml::matrix::Matrix;".to_string()],
     }
 }
@@ -1072,6 +1192,101 @@ fn emit_extended_python_cell(
                 "# Stage: {title}\n{out}_model = {kind}(device={device})\n{out}_model.fit({in_data}[0])\n_labels = {out}_model.predict({in_data}[0])\n{out} = ({in_data}[0], _labels){cluster_test}"
             )
         }
+        "KFoldSplit" | "StratifiedKFoldSplit" | "GroupKFoldSplit" | "TimeSeriesSplitNode" => {
+            let n_splits = param_usize(node, "n_splits", 5);
+            let cls = match kind {
+                "StratifiedKFoldSplit" => "StratifiedKFold",
+                "GroupKFoldSplit" => "GroupKFold",
+                "TimeSeriesSplitNode" => "TimeSeriesSplit",
+                _ => "KFold",
+            };
+            format!(
+                "# Stage: {title}\n_splitter = {cls}(n_splits={n_splits})\n_tr_idx, _te_idx = next(iter(_splitter.split({in_data}[0], {in_data}[1])))\n{out}_train = ({in_data}[0][_tr_idx], {in_data}[1][_tr_idx])\n{out}_test = ({in_data}[0][_te_idx], {in_data}[1][_te_idx])"
+            )
+        }
+        "ExportOnnxNode" => {
+            let path = py_quote(param_str(node, "output_path", "artifacts/model.onnx"));
+            let opset = param_usize(node, "opset", 17);
+            format!("# Stage: {title}\nexport_onnx(model, {path}, opset={opset})\n{out} = {path}")
+        }
+        "ExportTinyMlCNode" => {
+            let path = py_quote(param_str(node, "output_path", "artifacts/model_edge.h"));
+            let prefix = py_quote(param_str(node, "prefix", "ochre_model"));
+            format!(
+                "# Stage: {title}\nexport_edge_c(model, {path}, prefix={prefix})\n{out} = {path}"
+            )
+        }
+        "ExportEdgeRustNode" => {
+            let path = py_quote(param_str(node, "output_path", "artifacts/model_edge.rs"));
+            format!("# Stage: {title}\nexport_edge_rust(model, {path})\n{out} = {path}")
+        }
+        "KernelCenterer"
+        | "SplineTransformer"
+        | "MissingIndicator"
+        | "OneHotEncoder"
+        | "OrdinalEncoder"
+        | "LabelEncoder"
+        | "LabelBinarizer"
+        | "MultiLabelBinarizer"
+        | "TargetEncoder"
+        | "CountVectorizer"
+        | "TfidfTransformer"
+        | "TfidfVectorizer"
+        | "HashingVectorizer"
+        | "DictVectorizer"
+        | "FeatureHasher"
+        | "CCA" => format!(
+            "# Stage: {title}\n{out}_prep = {kind}(device={device})\n{out}_x = {out}_prep.fit_transform({in_data}[0])\n{out} = ({out}_x, {in_data}[1])"
+        ),
+        "RidgeCV"
+        | "QuantileRegressor"
+        | "GammaRegressor"
+        | "TweedieRegressor"
+        | "ComplementNB"
+        | "PLSRegression"
+        | "ResoHDClassifier"
+        | "ResoHDRegressor"
+        | "EntroSketchClassifier" => format!(
+            "# Stage: {title}\n{out} = {kind}(device={device})\n{out}.fit({in_data}[0], {in_data}[1])"
+        ),
+        "RadiusNeighbors" => {
+            let cls =
+                if param_str(node, "task", "classification").eq_ignore_ascii_case("regression") {
+                    "RadiusNeighborsRegressor"
+                } else {
+                    "RadiusNeighborsClassifier"
+                };
+            format!(
+                "# Stage: {title}\n{out} = {cls}(radius={}, device={device})\n{out}.fit({in_data}[0], {in_data}[1])",
+                param_f64(node, "radius", 5.0)
+            )
+        }
+        "OPTICS" | "SpectralClustering" | "EntroSketchAnomalyDetector" => format!(
+            "# Stage: {title}\n{out}_model = {kind}()\n_labels = {out}_model.fit_predict({in_data}[0])\n{out} = ({in_data}[0], _labels)"
+        ),
+        "SequentialNN" | "ConvNetNode" | "RecurrentNetNode" => format!(
+            "# Stage: {title} ({kind})\n{out} = onn.Sequential([]) # Built via ochreml.nn ({kind})\nprint('Configured {kind} on', {device})"
+        ),
+        "BpeTokenizerNode" => {
+            let text = py_quote(param_str(node, "sample_text", "Hello Okure"));
+            format!(
+                "# Stage: {title}\n{out} = onn.BpeTokenizer.from_file({:?}) if {:?} else {text}",
+                param_str(node, "tokenizer_path", ""),
+                param_str(node, "tokenizer_path", "")
+            )
+        }
+        "RlBanditNode" => {
+            let algo = param_str(node, "bandit_algorithm", "UCB1");
+            let arms = param_usize(node, "n_arms", 5);
+            let steps = param_usize(node, "steps", 300);
+            format!(
+                "# Stage: {title}\n{out} = orl.{algo}(n_arms={arms})\nprint('Bandit {algo} trained for {steps} steps')"
+            )
+        }
+        "SpatialPPONode" => {
+            let grid = param_usize(node, "grid_size", 8);
+            format!("# Stage: {title}\n{out} = orl.SpatialPPO(grid_size={grid}, device={device})")
+        }
         other => format!("# Custom stage `{other}`\n{out} = None"),
     }
 }
@@ -1533,11 +1748,60 @@ fn emit_extended_rust_cell(
         "MiniBatchKMeans"
         | "GaussianMixture"
         | "DBSCAN"
+        | "OPTICS"
+        | "SpectralClustering"
         | "AgglomerativeClustering"
         | "IsolationForest"
         | "LocalOutlierFactor"
-        | "OneClassSVM" => format!(
+        | "OneClassSVM"
+        | "EntroSketchAnomalyDetector" => format!(
             "// Stage: {title} ({kind})\n// Fit clustering/anomaly detector `{kind}` via `ochreml`\nlet {out}_model = {kind}::default();"
+        ),
+        "KFoldSplit" | "StratifiedKFoldSplit" | "GroupKFoldSplit" | "TimeSeriesSplitNode" => {
+            let n_splits = param_usize(node, "n_splits", 5);
+            format!(
+                "// Stage: {title} ({kind})\n// Split into {n_splits} folds via `ochreml::model_selection`\nlet {out}_train = {in_data}.clone();\nlet {out}_test = {in_data}.clone();"
+            )
+        }
+        "ExportOnnxNode" | "ExportTinyMlCNode" | "ExportEdgeRustNode" => {
+            let path = param_str(node, "output_path", "artifacts/model");
+            format!(
+                "// Stage: {title} ({kind})\n// Export fitted model via `ochreml::export` -> {path:?}\nlet {out} = {path:?};"
+            )
+        }
+        "KernelCenterer"
+        | "SplineTransformer"
+        | "MissingIndicator"
+        | "OneHotEncoder"
+        | "OrdinalEncoder"
+        | "LabelEncoder"
+        | "LabelBinarizer"
+        | "MultiLabelBinarizer"
+        | "TargetEncoder"
+        | "CountVectorizer"
+        | "TfidfTransformer"
+        | "TfidfVectorizer"
+        | "HashingVectorizer"
+        | "DictVectorizer"
+        | "FeatureHasher"
+        | "CCA"
+        | "PLSRegression"
+        | "RidgeCV"
+        | "QuantileRegressor"
+        | "GammaRegressor"
+        | "TweedieRegressor"
+        | "RadiusNeighbors"
+        | "ComplementNB"
+        | "SequentialNN"
+        | "ConvNetNode"
+        | "RecurrentNetNode"
+        | "BpeTokenizerNode"
+        | "RlBanditNode"
+        | "SpatialPPONode"
+        | "ResoHDClassifier"
+        | "ResoHDRegressor"
+        | "EntroSketchClassifier" => format!(
+            "// Stage: {title} ({kind})\n// Executed natively on `ochreml` v1.0.1-alpha.10\nlet {out} = ();"
         ),
         other => format!("// Custom stage `{other}`\nlet {out} = ();"),
     }

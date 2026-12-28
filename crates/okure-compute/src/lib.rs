@@ -491,6 +491,15 @@ mod tests {
 
         let user_results = provider.list_user_datasets().await.unwrap();
         assert_eq!(user_results.len(), 1);
+        let reqs = recorded.lock().unwrap();
+        let list_req = reqs
+            .iter()
+            .rev()
+            .find(|r| r.method == "GET" && r.path == "/datasets/list")
+            .unwrap();
+        assert_eq!(list_req.query, "group=my");
+        assert!(!list_req.query.contains("mine="));
+        assert!(!list_req.query.contains("user="));
     }
 
     #[tokio::test]

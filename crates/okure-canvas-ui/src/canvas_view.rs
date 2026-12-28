@@ -1975,7 +1975,10 @@ impl CanvasView {
         let matches = self.filtered_quick_add_templates();
         let selected_ix = self.quick_add_selected.min(matches.len().saturating_sub(1));
         let query_display = if self.quick_add_query.is_empty() {
-            "Search 74 nodes (e.g. Ridge, PCA, LoRA)...".to_string()
+            format!(
+                "Search {} nodes (e.g. Ridge, PCA, LoRA)...",
+                NodeCatalog::builtin().all().len()
+            )
         } else {
             self.quick_add_query.clone()
         };
@@ -2396,7 +2399,7 @@ impl CanvasView {
                         .py(px(3.0))
                         .text_xs()
                         .text_color(theme_colors.muted_foreground)
-                        .child("ADD NODE GROUP (74)"),
+                        .child(format!("ADD NODE GROUP ({})", catalog.all().len())),
                 )
                 .children(groups.into_iter().enumerate().map(|(ix, (grp, items))| {
                     let grp_name = grp.to_string();

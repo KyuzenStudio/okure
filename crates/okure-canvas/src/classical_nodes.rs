@@ -57,7 +57,7 @@ use crate::preflight::{
 };
 
 /// Trait implemented by all fitted pure-Rust estimators so `SaveDit` and `MetricsEval`
-/// handle all 74 canvas node algorithms uniformly.
+/// handle all 116 canvas node algorithms uniformly.
 pub(crate) trait NativeEstimator: Send + Sync {
     fn is_classifier(&self) -> bool;
     fn kind_name(&self) -> &'static str;

@@ -74,12 +74,10 @@ impl SettingsView {
                 .placeholder("8765")
                 .default_value(colab_port)
         });
-        let ssh_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Profile name (e.g. Lab A100)"));
+        let ssh_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Lab A100"));
         let ssh_host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("gpu01.campus.edu"));
-        let ssh_user_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("username (e.g. root)"));
+        let ssh_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("root"));
         let ssh_port_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("22")
@@ -272,309 +270,400 @@ impl Render for SettingsView {
         let palette = OkurePalette::from_theme(&theme);
         let is_dark = self.settings.theme == ThemeMode::OchreDark;
 
-        v_flex()
+        div()
             .size_full()
             .bg(theme.background)
-            .p_4()
-            .gap_3()
             .overflow_y_scrollbar()
             .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.foreground)
-                            .child("Okure Settings"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when_some(self.save_status.clone(), |r, msg| {
-                                r.child(div().text_xs().text_color(palette.badge_ok_fg).child(msg))
-                            })
-                            .child(
-                                Button::new("settings-save")
-                                    .small()
-                                    .primary()
-                                    .icon(IconName::Check)
-                                    .label("Save Settings")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_all(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                // Appearance section
-                section_card("Appearance & Theme", &theme, &palette).child(
-                    h_flex()
+                h_flex().w_full().justify_center().px_6().py_8().child(
+                    v_flex()
                         .w_full()
-                        .justify_between()
-                        .items_center()
+                        .max_w(px(640.))
+                        .gap_7()
                         .child(
-                            v_flex()
-                                .gap_1()
+                            // Quiet editorial page header
+                            h_flex()
+                                .w_full()
+                                .pb_4()
+                                .justify_between()
+                                .items_end()
+                                .border_b_1()
+                                .border_color(theme.border.opacity(0.45))
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child("Ochre Dark Mode"),
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child("Settings"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(
+                                                    "Appearance, cloud compute, and SSH profiles",
+                                                ),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Switch between Ochre Dark and Ochre Light themes"),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .when_some(self.save_status.clone(), |r, msg| {
+                                            r.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.badge_ok_fg)
+                                                    .child(msg),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("settings-save")
+                                                .small()
+                                                .outline()
+                                                .icon(IconName::Check)
+                                                .label("Save")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_all(cx);
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(
-                            Switch::new("settings-theme-switch")
-                                .checked(is_dark)
-                                .label(if is_dark { "Ochre Dark" } else { "Ochre Light" })
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.toggle_theme(*checked, cx);
-                                })),
-                        ),
-                ),
-            )
-            .child(
-                // Kaggle section
-                section_card("Kaggle Overnight Compute (kaggle.json)", &theme, &palette)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(140.))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("kaggle.json path"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.kaggle_path_input).small()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(140.))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Default username"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.kaggle_user_input).small()),
-                            )
-                            .child(
-                                Button::new("settings-test-kaggle")
-                                    .small()
-                                    .outline()
-                                    .label("Test Connection")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.test_kaggle(window, cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(self.kaggle_test_status.clone(), |c, status| {
-                        c.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.ochre_accent)
-                                .child(status),
-                        )
-                    }),
-            )
-            .child(
-                // Google Colab OAuth section
-                section_card("Google Colab OAuth (PKCE Loopback)", &theme, &palette)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(140.))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("OAuth Client ID"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.colab_client_id_input).small()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(140.))
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Loopback Port"),
-                            )
-                            .child(
-                                div()
-                                    .w(px(120.))
-                                    .child(Input::new(&self.colab_port_input).small()),
-                            )
-                            .child(
-                                Button::new("settings-colab-auth")
-                                    .small()
-                                    .outline()
-                                    .label("Connect Colab OAuth")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_colab_oauth(window, cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(self.colab_auth_status.clone(), |c, status| {
-                        c.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.badge_info_fg)
-                                .child(status),
-                        )
-                    }),
-            )
-            .child(
-                // SSH Profiles section
-                section_card("Remote Jupyter & SSH GPU Profiles", &theme, &palette)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.ssh_name_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.ssh_host_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(120.))
-                                    .child(Input::new(&self.ssh_user_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(72.))
-                                    .child(Input::new(&self.ssh_port_input).small()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("ssh-add-campus")
-                                    .small()
-                                    .outline()
-                                    .icon(IconName::Plus)
-                                    .label("Add Campus/SSH")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_ssh_profile("campus", cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ssh-add-runpod")
-                                    .small()
-                                    .outline()
-                                    .label("+ RunPod Preset")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_ssh_profile("runpod", cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("ssh-add-vast")
-                                    .small()
-                                    .outline()
-                                    .label("+ Vast.ai Preset")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.add_ssh_profile("vast", cx);
-                                    })),
-                            ),
-                    )
-                    .children(
-                        self.settings
-                            .ssh_profiles
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, p)| {
+                            // Appearance
+                            section_block("Appearance", &theme).child(
                                 h_flex()
                                     .w_full()
-                                    .p_2()
                                     .justify_between()
                                     .items_center()
-                                    .rounded(px(3.))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(palette.surface_elevated)
-                                    .child(div().text_xs().text_color(theme.foreground).child(
-                                        format!(
-                                            "{} — {}@{}:{} (local :{} -> remote :{})",
-                                            p.name,
-                                            p.username,
-                                            p.host,
-                                            p.ssh_port,
-                                            p.local_forward_port,
-                                            p.remote_jupyter_port
+                                    .child(
+                                        v_flex()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme.foreground)
+                                                    .child("Dark mode"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if is_dark {
+                                                        "Ochre Dark"
+                                                    } else {
+                                                        "Ochre Light"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("settings-theme-switch")
+                                            .checked(is_dark)
+                                            .on_change(cx.listener(|this, checked, _, cx| {
+                                                this.toggle_theme(*checked, cx);
+                                            })),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            // Kaggle
+                            section_block("Kaggle", &theme)
+                                .child(setting_row(
+                                    "Credentials",
+                                    Input::new(&self.kaggle_path_input).small(),
+                                    &theme,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(110.))
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Username"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&self.kaggle_user_input).small()),
+                                        )
+                                        .child(
+                                            Button::new("settings-test-kaggle")
+                                                .small()
+                                                .ghost()
+                                                .label("Test")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.test_kaggle(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .when_some(self.kaggle_test_status.clone(), |c, status| {
+                                    c.child(
+                                        div()
+                                            .pl(px(122.))
+                                            .text_xs()
+                                            .text_color(palette.ochre_accent)
+                                            .child(status),
+                                    )
+                                }),
+                        )
+                        .child(
+                            // Google Colab
+                            section_block("Google Colab", &theme)
+                                .child(setting_row(
+                                    "Client ID",
+                                    Input::new(&self.colab_client_id_input).small(),
+                                    &theme,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(110.))
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Loopback port"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(108.))
+                                                .child(Input::new(&self.colab_port_input).small()),
+                                        )
+                                        .child(
+                                            Button::new("settings-colab-auth")
+                                                .small()
+                                                .ghost()
+                                                .label("Connect OAuth")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.start_colab_oauth(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .when_some(self.colab_auth_status.clone(), |c, status| {
+                                    c.child(
+                                        div()
+                                            .pl(px(122.))
+                                            .text_xs()
+                                            .text_color(palette.badge_info_fg)
+                                            .child(status),
+                                    )
+                                }),
+                        )
+                        .child(
+                            // SSH GPU Profiles
+                            section_block("SSH profiles", &theme)
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(labeled_field(
+                                                    "Name",
+                                                    Input::new(&self.ssh_name_input).small(),
+                                                    &theme,
+                                                ))
+                                                .child(labeled_field(
+                                                    "Host",
+                                                    Input::new(&self.ssh_host_input).small(),
+                                                    &theme,
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .items_end()
+                                                .child(labeled_field(
+                                                    "User",
+                                                    Input::new(&self.ssh_user_input).small(),
+                                                    &theme,
+                                                ))
+                                                .child(
+                                                    v_flex()
+                                                        .w(px(88.))
+                                                        .flex_none()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(theme.muted_foreground)
+                                                                .child("Port"),
+                                                        )
+                                                        .child(
+                                                            Input::new(&self.ssh_port_input)
+                                                                .small(),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .pt_1()
+                                        .child(
+                                            Button::new("ssh-add-campus")
+                                                .small()
+                                                .outline()
+                                                .icon(IconName::Plus)
+                                                .label("Campus")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_ssh_profile("campus", cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ssh-add-runpod")
+                                                .small()
+                                                .ghost()
+                                                .icon(IconName::Plus)
+                                                .label("RunPod")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_ssh_profile("runpod", cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ssh-add-vast")
+                                                .small()
+                                                .ghost()
+                                                .icon(IconName::Plus)
+                                                .label("Vast.ai")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_ssh_profile("vast", cx);
+                                                })),
+                                        ),
+                                )
+                                .when(!self.settings.ssh_profiles.is_empty(), |col| {
+                                    col.child(v_flex().w_full().pt_2().children(
+                                        self.settings.ssh_profiles.iter().enumerate().map(
+                                            |(idx, p)| {
+                                                h_flex()
+                                                    .w_full()
+                                                    .py_2()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_t_1()
+                                                    .border_color(theme.border.opacity(0.35))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_baseline()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.foreground)
+                                                                    .truncate()
+                                                                    .child(p.name.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(
+                                                                        theme
+                                                                            .mono_font_family
+                                                                            .clone(),
+                                                                    )
+                                                                    .text_size(px(11.))
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .truncate()
+                                                                    .child(format!(
+                                                                        "{}@{}:{}",
+                                                                        p.username,
+                                                                        p.host,
+                                                                        p.ssh_port
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new(("ssh-del", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Delete)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.remove_ssh_profile(
+                                                                        idx, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                            },
                                         ),
                                     ))
-                                    .child(
-                                        Button::new(("ssh-del", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Delete)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_ssh_profile(idx, cx);
-                                            })),
-                                    )
-                            }),
-                    ),
+                                }),
+                        ),
+                ),
             )
     }
 }
 
-fn section_card(
-    title: &str,
-    theme: &gpui_kit::component::theme::Theme,
-    _palette: &OkurePalette,
-) -> gpui_kit::Div {
+fn section_block(title: &str, theme: &gpui_kit::component::theme::Theme) -> gpui_kit::Div {
     v_flex()
         .w_full()
-        .pb_4()
+        .pb_6()
         .gap_3()
         .border_b_1()
-        .border_color(theme.border)
+        .border_color(theme.border.opacity(0.35))
         .child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .child(title.to_ascii_uppercase()),
+                .text_color(theme.foreground.opacity(0.85))
+                .child(title.to_string()),
         )
+}
+
+fn setting_row(
+    label: &str,
+    control: impl IntoElement,
+    theme: &gpui_kit::component::theme::Theme,
+) -> gpui_kit::Div {
+    h_flex()
+        .w_full()
+        .gap_3()
+        .items_center()
+        .child(
+            div()
+                .w(px(110.))
+                .flex_none()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label.to_string()),
+        )
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+fn labeled_field(
+    label: &str,
+    control: impl IntoElement,
+    theme: &gpui_kit::component::theme::Theme,
+) -> gpui_kit::Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme.muted_foreground)
+                .child(label.to_string()),
+        )
+        .child(control)
 }

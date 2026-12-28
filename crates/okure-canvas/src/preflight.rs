@@ -1198,6 +1198,293 @@ impl PreflightEstimator {
                             vram_mb,
                         )
                     }
+                    "KFoldSplit"
+                    | "StratifiedKFoldSplit"
+                    | "GroupKFoldSplit"
+                    | "TimeSeriesSplitNode" => {
+                        let (rows, feats, has_target) = match lookup_input("data") {
+                            Some(InferredPortMeta::Dataset {
+                                rows,
+                                features,
+                                has_target,
+                            }) => (*rows, *features, *has_target),
+                            _ => (200, 4, true),
+                        };
+                        let n_splits = param_usize(node, "n_splits", 5).max(2);
+                        let test_rows = (rows / n_splits).max(1);
+                        let train_rows = rows.saturating_sub(test_rows).max(1);
+                        port_meta.insert(
+                            (node_id, "train".to_string()),
+                            InferredPortMeta::Dataset {
+                                rows: train_rows,
+                                features: feats,
+                                has_target,
+                            },
+                        );
+                        port_meta.insert(
+                            (node_id, "test".to_string()),
+                            InferredPortMeta::Dataset {
+                                rows: test_rows,
+                                features: feats,
+                                has_target,
+                            },
+                        );
+                        let ram_mb = ((rows * feats * 8) as f64) / BYTES_PER_MIB;
+                        (
+                            format!("CV({n_splits} folds: {train_rows}/{test_rows} x {feats})"),
+                            0,
+                            0,
+                            ram_mb.max(0.1),
+                            0.0,
+                        )
+                    }
+                    "ExportOnnxNode" | "ExportTinyMlCNode" | "ExportEdgeRustNode" => {
+                        let out_path = param_str(node, "output_path", "artifacts/model");
+                        (format!("Export -> {out_path}"), 0, 0, 0.2, 0.0)
+                    }
+                    "KernelCenterer"
+                    | "SplineTransformer"
+                    | "MissingIndicator"
+                    | "OneHotEncoder"
+                    | "OrdinalEncoder"
+                    | "LabelEncoder"
+                    | "LabelBinarizer"
+                    | "MultiLabelBinarizer"
+                    | "TargetEncoder"
+                    | "CountVectorizer"
+                    | "TfidfTransformer"
+                    | "TfidfVectorizer"
+                    | "HashingVectorizer"
+                    | "DictVectorizer"
+                    | "FeatureHasher"
+                    | "CCA" => {
+                        let (rows, feats, has_target) = match lookup_input("data") {
+                            Some(InferredPortMeta::Dataset {
+                                rows,
+                                features,
+                                has_target,
+                            }) => (*rows, *features, *has_target),
+                            _ => (200, 4, true),
+                        };
+                        let out_feats = match node.kind.as_str() {
+                            "HashingVectorizer" | "FeatureHasher" => {
+                                param_usize(node, "n_features", 32).max(2)
+                            }
+                            "CountVectorizer" | "TfidfVectorizer" => {
+                                param_usize(node, "max_features", 32).max(2)
+                            }
+                            "CCA" => param_usize(node, "n_components", 1).min(feats).max(1),
+                            "SplineTransformer" => {
+                                let knots = param_usize(node, "n_knots", 5);
+                                let deg = param_usize(node, "degree", 3);
+                                feats * (knots + deg - 1)
+                            }
+                            _ => feats,
+                        };
+                        let test_meta = match lookup_input("test") {
+                            Some(InferredPortMeta::Dataset {
+                                rows: tr,
+                                has_target: tht,
+                                ..
+                            }) => Some((*tr, *tht)),
+                            _ => None,
+                        };
+                        port_meta.insert(
+                            (node_id, "data".to_string()),
+                            InferredPortMeta::Dataset {
+                                rows,
+                                features: out_feats,
+                                has_target,
+                            },
+                        );
+                        if let Some((tr, tht)) = test_meta {
+                            port_meta.insert(
+                                (node_id, "test".to_string()),
+                                InferredPortMeta::Dataset {
+                                    rows: tr,
+                                    features: out_feats,
+                                    has_target: tht,
+                                },
+                            );
+                        }
+                        let ram_mb = ((rows * out_feats * 8) as f64) / BYTES_PER_MIB;
+                        (
+                            format!("Dataset[{rows} x {out_feats}]"),
+                            out_feats as u64,
+                            out_feats as u64,
+                            ram_mb.max(0.2),
+                            0.0,
+                        )
+                    }
+                    "RidgeCV"
+                    | "QuantileRegressor"
+                    | "GammaRegressor"
+                    | "TweedieRegressor"
+                    | "RadiusNeighbors"
+                    | "ComplementNB"
+                    | "PLSRegression"
+                    | "ResoHDClassifier"
+                    | "ResoHDRegressor"
+                    | "EntroSketchClassifier" => {
+                        let (rows, feats) = match lookup_input("data") {
+                            Some(InferredPortMeta::Dataset { rows, features, .. }) => {
+                                (*rows, *features)
+                            }
+                            _ => (200, 4),
+                        };
+                        let params = match node.kind.as_str() {
+                            "ResoHDClassifier" | "ResoHDRegressor" => {
+                                let stages = param_usize(node, "n_stages", 4) as u64;
+                                let dim = param_usize(node, "stage_dim", 256) as u64;
+                                stages * dim
+                            }
+                            "EntroSketchClassifier" => {
+                                1u64 << param_usize(node, "sketch_bits", 12).min(18)
+                            }
+                            _ => (feats + 1) as u64,
+                        };
+                        port_meta.insert(
+                            (node_id, "model".to_string()),
+                            InferredPortMeta::ClassicalModel {
+                                kind: node.kind.clone(),
+                            },
+                        );
+                        let uses_gpu = device_uses_gpu(param_str(node, "device", "cpu"));
+                        let mem_mb =
+                            (((rows * feats * 8) as f64) + (params as f64) * 8.0) / BYTES_PER_MIB;
+                        (
+                            format!("{}(in={feats})", node.kind),
+                            params,
+                            params,
+                            mem_mb.max(0.3),
+                            if uses_gpu { mem_mb.max(0.5) } else { 0.0 },
+                        )
+                    }
+                    "OPTICS" | "SpectralClustering" | "EntroSketchAnomalyDetector" => {
+                        let (rows, feats) = match lookup_input("data") {
+                            Some(InferredPortMeta::Dataset { rows, features, .. }) => {
+                                (*rows, *features)
+                            }
+                            _ => (200, 4),
+                        };
+                        port_meta.insert(
+                            (node_id, "data".to_string()),
+                            InferredPortMeta::Dataset {
+                                rows,
+                                features: feats,
+                                has_target: true,
+                            },
+                        );
+                        port_meta.insert(
+                            (node_id, "model".to_string()),
+                            InferredPortMeta::ClassicalModel {
+                                kind: node.kind.clone(),
+                            },
+                        );
+                        let ram_mb = ((rows * feats * 8) as f64) / BYTES_PER_MIB;
+                        (
+                            format!("{}[{rows} x {feats}]", node.kind),
+                            feats as u64,
+                            feats as u64,
+                            ram_mb.max(0.4),
+                            0.0,
+                        )
+                    }
+                    "SequentialNN" | "ConvNetNode" | "RecurrentNetNode" => {
+                        let feats = match lookup_input("data") {
+                            Some(InferredPortMeta::Dataset { features, .. }) => *features,
+                            _ => 4,
+                        };
+                        let params: u64 = match node.kind.as_str() {
+                            "SequentialNN" => {
+                                let hidden = param_usize_list(node, "hidden_dims");
+                                let h = if hidden.is_empty() {
+                                    vec![64, 32]
+                                } else {
+                                    hidden
+                                };
+                                compute_mlp_params(feats, &h, 2)
+                            }
+                            "ConvNetNode" => {
+                                let ch = param_usize(node, "out_channels", 8) as u64;
+                                let k = param_usize(node, "kernel_size", 3) as u64;
+                                ch * k * k + ch * 3
+                            }
+                            _ => {
+                                let h = param_usize(node, "hidden_size", 16) as u64;
+                                let layers = param_usize(node, "num_layers", 1) as u64;
+                                3 * layers * (h * (feats as u64 + h + 2))
+                            }
+                        };
+                        let uses_gpu = device_uses_gpu(param_str(node, "device", "cpu"));
+                        let mem_mb = ((params as f64) * 16.0) / BYTES_PER_MIB;
+                        port_meta.insert(
+                            (node_id, "model".to_string()),
+                            InferredPortMeta::ClassicalModel {
+                                kind: node.kind.clone(),
+                            },
+                        );
+                        (
+                            format!("{}(params={params})", node.kind),
+                            params,
+                            params,
+                            mem_mb.max(0.5),
+                            if uses_gpu { mem_mb.max(1.0) } else { 0.0 },
+                        )
+                    }
+                    "BpeTokenizerNode" => {
+                        let seq_len = param_usize(node, "seq_len", 16);
+                        let batch_size = param_usize(node, "batch_size", 2);
+                        port_meta.insert(
+                            (node_id, "tokens".to_string()),
+                            InferredPortMeta::Tokens {
+                                seq_len,
+                                batch_size,
+                            },
+                        );
+                        (
+                            format!("Tokens[B={batch_size}, T={seq_len}]"),
+                            0,
+                            0,
+                            0.4,
+                            0.0,
+                        )
+                    }
+                    "RlBanditNode" => {
+                        let algo = param_str(node, "bandit_algorithm", "UCB1").to_string();
+                        let arms = param_usize(node, "n_arms", 5) as u64;
+                        port_meta.insert(
+                            (node_id, "agent".to_string()),
+                            InferredPortMeta::RlAgent {
+                                algorithm: algo.clone(),
+                                buffer_bytes: (arms * 32) as f64,
+                                uses_gpu: false,
+                            },
+                        );
+                        (format!("{algo}(arms={arms})"), arms, arms, 0.1, 0.0)
+                    }
+                    "SpatialPPONode" => {
+                        let ch = param_usize(node, "base_channels", 8) as u64;
+                        let grid = param_usize(node, "grid_size", 8) as u64;
+                        let params = ch * ch * 48 + grid * grid;
+                        let uses_gpu = device_uses_gpu(param_str(node, "device", "cpu"));
+                        let mem_mb = ((params as f64) * 16.0) / BYTES_PER_MIB;
+                        port_meta.insert(
+                            (node_id, "agent".to_string()),
+                            InferredPortMeta::RlAgent {
+                                algorithm: "SpatialPPO".to_string(),
+                                buffer_bytes: (params * 16) as f64,
+                                uses_gpu,
+                            },
+                        );
+                        (
+                            format!("SpatialPPO(grid={grid}x{grid}, ch={ch})"),
+                            params,
+                            params,
+                            mem_mb.max(1.0),
+                            if uses_gpu { mem_mb.max(2.0) } else { 0.0 },
+                        )
+                    }
                     other => {
                         warnings.push(PreflightWarning {
                             node_id: Some(node_id),
@@ -1282,7 +1569,7 @@ fn round2(val: f64) -> f64 {
 
 fn device_uses_gpu(device: &str) -> bool {
     let d = device.trim().to_ascii_lowercase();
-    d.starts_with("cuda") || d.starts_with("gpu") || d.starts_with("wgpu")
+    d.starts_with("cuda") || d.starts_with("gpu") || d.starts_with("wgpu") || d.starts_with("tpu")
 }
 
 fn quant_bytes_per_param(quant_type: &str) -> f64 {

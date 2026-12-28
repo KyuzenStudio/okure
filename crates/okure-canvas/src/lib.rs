@@ -6,6 +6,7 @@
 mod classical_nodes;
 pub mod codegen;
 pub mod executor;
+mod extended_nodes;
 pub mod preflight;
 pub mod registry;
 
@@ -53,12 +54,19 @@ mod tests {
     fn catalog_contains_all_required_nodes_and_valid_starters() {
         let catalog = NodeCatalog::builtin();
         let required_kinds = [
-            // Data, Split & Eval (5)
+            // Data, Split & Eval (12)
             "CsvParquetLoader",
             "ColumnSelect",
             "TrainTestSplit",
+            "KFoldSplit",
+            "StratifiedKFoldSplit",
+            "GroupKFoldSplit",
+            "TimeSeriesSplitNode",
             "MetricsEval",
             "SaveDit",
+            "ExportOnnxNode",
+            "ExportTinyMlCNode",
+            "ExportEdgeRustNode",
             // Preprocessing & Scaling (9)
             "StandardScaler",
             "MinMaxScaler",
@@ -69,31 +77,53 @@ mod tests {
             "PowerTransformer",
             "QuantileTransformer",
             "KBinsDiscretizer",
-            // Imputation & Features (7)
+            // Imputation & Features (10)
             "SimpleImputer",
             "KNNImputer",
+            "MissingIndicator",
             "PolynomialFeatures",
+            "SplineTransformer",
+            "KernelCenterer",
             "RBFSampler",
             "VarianceThreshold",
             "SelectKBest",
             "SelectPercentile",
-            // Decomposition & Manifold (6)
+            // Encoders & Text (12)
+            "OneHotEncoder",
+            "OrdinalEncoder",
+            "LabelEncoder",
+            "LabelBinarizer",
+            "MultiLabelBinarizer",
+            "TargetEncoder",
+            "CountVectorizer",
+            "TfidfTransformer",
+            "TfidfVectorizer",
+            "HashingVectorizer",
+            "DictVectorizer",
+            "FeatureHasher",
+            // Decomposition & Manifold (8)
             "PCA",
             "TruncatedSVD",
             "KernelPCA",
             "NMF",
+            "CCA",
+            "PLSRegression",
             "TSNE",
             "MDS",
-            // Linear, Sparse & GLM (11)
+            // Linear, Sparse & GLM (15)
             "LinearRegression",
             "Ridge",
+            "RidgeCV",
             "RidgeClassifier",
             "Lasso",
             "ElasticNet",
             "LogisticRegression",
             "SGDModel",
             "HuberRegressor",
+            "QuantileRegressor",
             "PoissonRegressor",
+            "GammaRegressor",
+            "TweedieRegressor",
             "LinearDiscriminantAnalysis",
             "QuadraticDiscriminantAnalysis",
             // SVM & Kernel (5)
@@ -102,11 +132,13 @@ mod tests {
             "SVC",
             "SVR",
             "KernelRidge",
-            // Neighbors, NB & GP (5)
+            // Neighbors, NB & GP (7)
             "KNeighbors",
+            "RadiusNeighbors",
             "GaussianNB",
             "BernoulliNB",
             "MultinomialNB",
+            "ComplementNB",
             "GaussianProcess",
             // Trees & Ensembles (6)
             "DecisionTree",
@@ -115,17 +147,23 @@ mod tests {
             "GradientBoosting",
             "AdaBoost",
             "HistGradientBoosting",
-            // Clustering & Anomaly (8)
+            // Clustering & Anomaly (10)
             "KMeans",
             "MiniBatchKMeans",
             "GaussianMixture",
             "DBSCAN",
+            "OPTICS",
+            "SpectralClustering",
             "AgglomerativeClustering",
             "IsolationForest",
             "LocalOutlierFactor",
             "OneClassSVM",
-            // Neural Nets & LLM (8)
+            // Neural Nets & LLM (12)
             "MLP",
+            "SequentialNN",
+            "ConvNetNode",
+            "RecurrentNetNode",
+            "BpeTokenizerNode",
             "PretrainedModelLoader",
             "QuantizeNode",
             "TokenDatasetNode",
@@ -133,11 +171,18 @@ mod tests {
             "TrainLoRANode",
             "SaveAdapterNode",
             "PromptEvalNode",
-            // Reinforcement Learning (4)
+            // Reinforcement Learning (6)
             "RlEnvNode",
             "RlAgentNode",
             "RlTabularAgentNode",
             "RlTrainEvalNode",
+            "RlBanditNode",
+            "SpatialPPONode",
+            // Experimental (4)
+            "ResoHDClassifier",
+            "ResoHDRegressor",
+            "EntroSketchClassifier",
+            "EntroSketchAnomalyDetector",
         ];
 
         for kind in required_kinds {
@@ -147,7 +192,8 @@ mod tests {
             );
         }
         assert_eq!(catalog.all().len(), required_kinds.len());
-        assert_eq!(catalog.groups().len(), 11);
+        assert_eq!(catalog.all().len(), 116);
+        assert_eq!(catalog.groups().len(), 13);
         assert!(!catalog.search("kmeans").is_empty());
         assert!(!catalog.search("pca").is_empty());
 
@@ -497,7 +543,7 @@ mod tests {
                     assert!(
                         reparsed.cells[1]
                             .source
-                            .contains(":dep ochreml = \"1.0.0\"")
+                            .contains(":dep ochreml = \"1.0.1-alpha.10\"")
                     );
                 }
                 CodegenTarget::PythonLocal => {}
@@ -767,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn clustering_anomaly_and_tabular_rl_execute_and_codegen_all_74_templates() {
+    fn clustering_anomaly_and_tabular_rl_execute_and_codegen_all_116_templates() {
         let catalog = NodeCatalog::builtin();
 
         // Execute clustering starter
@@ -856,17 +902,285 @@ mod tests {
             assert_eq!(sum.completed_nodes, 3, "rl {algo_name} failed");
         }
 
-        // Verify preflight + Python & Rust codegen across all 74 node templates without error.
+        // Verify preflight (no unknown-node warnings) + Python & Rust codegen across all 116 node templates.
         for tpl in catalog.all() {
             let mut g = CanvasGraph::new(&tpl.kind);
             g.add_node(tpl.instantiate([0.0, 0.0])).unwrap();
             let report = PreflightEstimator::default().estimate(&g).unwrap();
             assert_eq!(report.nodes.len(), 1);
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|w| w.message.contains("Unknown node kind")),
+                "preflight missing handler for `{}`",
+                tpl.kind
+            );
             let py = export_to_notebook(&g, CodegenTarget::PythonLocal).unwrap();
             let rs = export_to_notebook(&g, CodegenTarget::RustEvcxr).unwrap();
             assert!(!py.cells.is_empty());
             assert!(!rs.cells.is_empty());
         }
+    }
+
+    #[test]
+    fn v101_all_42_new_nodes_execute_natively() {
+        let catalog = NodeCatalog::builtin();
+        let dir = temp_artifact_dir("v101_42_nodes");
+
+        // 1. CV Splitters (4)
+        for (split_kind, task) in [
+            ("KFoldSplit", "regression"),
+            ("StratifiedKFoldSplit", "classification"),
+            ("GroupKFoldSplit", "regression"),
+            ("TimeSeriesSplitNode", "regression"),
+        ] {
+            let mut g = CanvasGraph::new(split_kind);
+            let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+            loader
+                .params
+                .insert("synthetic_rows".to_string(), json!(36));
+            loader
+                .params
+                .insert("synthetic_features".to_string(), json!(4));
+            loader
+                .params
+                .insert("synthetic_task".to_string(), json!(task));
+            let l_id = g.add_node(loader).unwrap();
+            let s_id = g
+                .add_node(catalog.instantiate(split_kind, [150.0, 0.0]).unwrap())
+                .unwrap();
+            g.connect(l_id, "data", s_id, "data").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 2, "splitter {split_kind} failed");
+        }
+
+        // 2. ONNX, TinyML C99, Edge no_std Rust exports (3)
+        {
+            let mut g = CanvasGraph::new("Exports");
+            let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+            loader
+                .params
+                .insert("synthetic_rows".to_string(), json!(30));
+            loader
+                .params
+                .insert("synthetic_features".to_string(), json!(3));
+            let l_id = g.add_node(loader).unwrap();
+            let r_id = g
+                .add_node(catalog.instantiate("Ridge", [150.0, 0.0]).unwrap())
+                .unwrap();
+            let mut onnx = catalog.instantiate("ExportOnnxNode", [300.0, 0.0]).unwrap();
+            onnx.params.insert(
+                "output_path".to_string(),
+                json!(dir.join("model.onnx").to_string_lossy()),
+            );
+            let onnx_id = g.add_node(onnx).unwrap();
+            let mut tiny_c = catalog
+                .instantiate("ExportTinyMlCNode", [300.0, 120.0])
+                .unwrap();
+            tiny_c.params.insert(
+                "output_path".to_string(),
+                json!(dir.join("model_edge.h").to_string_lossy()),
+            );
+            let c_id = g.add_node(tiny_c).unwrap();
+            let mut edge_rs = catalog
+                .instantiate("ExportEdgeRustNode", [300.0, 240.0])
+                .unwrap();
+            edge_rs.params.insert(
+                "output_path".to_string(),
+                json!(dir.join("model_edge.rs").to_string_lossy()),
+            );
+            let rs_id = g.add_node(edge_rs).unwrap();
+            g.connect(l_id, "data", r_id, "data").unwrap();
+            g.connect(r_id, "model", onnx_id, "model").unwrap();
+            g.connect(r_id, "model", c_id, "model").unwrap();
+            g.connect(r_id, "model", rs_id, "model").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 5);
+            assert!(dir.join("model.onnx").exists());
+            assert!(dir.join("model_edge.h").exists());
+            assert!(dir.join("model_edge.rs").exists());
+        }
+
+        // 3. Preprocessing / Encoders / Cross-Decomp (11)
+        for prep_kind in [
+            "KernelCenterer",
+            "SplineTransformer",
+            "MissingIndicator",
+            "OneHotEncoder",
+            "OrdinalEncoder",
+            "LabelEncoder",
+            "LabelBinarizer",
+            "MultiLabelBinarizer",
+            "TargetEncoder",
+            "TfidfTransformer",
+            "CCA",
+        ] {
+            let mut g = CanvasGraph::new(prep_kind);
+            let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+            loader
+                .params
+                .insert("synthetic_rows".to_string(), json!(24));
+            loader
+                .params
+                .insert("synthetic_features".to_string(), json!(4));
+            let l_id = g.add_node(loader).unwrap();
+            let s_id = g
+                .add_node(catalog.instantiate("TrainTestSplit", [100.0, 0.0]).unwrap())
+                .unwrap();
+            let p_id = g
+                .add_node(catalog.instantiate(prep_kind, [200.0, 0.0]).unwrap())
+                .unwrap();
+            g.connect(l_id, "data", s_id, "data").unwrap();
+            g.connect(s_id, "train", p_id, "data").unwrap();
+            g.connect(s_id, "test", p_id, "test").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 3, "prep/encoder {prep_kind} failed");
+        }
+
+        // 4. Text / dict feature extractors (5)
+        for text_kind in [
+            "CountVectorizer",
+            "TfidfVectorizer",
+            "HashingVectorizer",
+            "DictVectorizer",
+            "FeatureHasher",
+        ] {
+            let mut g = CanvasGraph::new(text_kind);
+            let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+            loader
+                .params
+                .insert("synthetic_rows".to_string(), json!(20));
+            loader
+                .params
+                .insert("synthetic_features".to_string(), json!(4));
+            let l_id = g.add_node(loader).unwrap();
+            let s_id = g
+                .add_node(catalog.instantiate("TrainTestSplit", [100.0, 0.0]).unwrap())
+                .unwrap();
+            let t_id = g
+                .add_node(catalog.instantiate(text_kind, [200.0, 0.0]).unwrap())
+                .unwrap();
+            g.connect(l_id, "data", s_id, "data").unwrap();
+            g.connect(s_id, "train", t_id, "data").unwrap();
+            g.connect(s_id, "test", t_id, "test").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 3, "text node {text_kind} failed");
+        }
+
+        // 5. Supervised models + Cross-Decomp Regressor + Deep Learning + Experimental (12)
+        let supervised_cases: &[(&str, &str)] = &[
+            ("PLSRegression", "regression"),
+            ("RidgeCV", "regression"),
+            ("QuantileRegressor", "regression"),
+            ("GammaRegressor", "regression"),
+            ("TweedieRegressor", "regression"),
+            ("RadiusNeighbors", "classification"),
+            ("ComplementNB", "classification"),
+            ("SequentialNN", "classification"),
+            ("ConvNetNode", "classification"),
+            ("ResoHDClassifier", "classification"),
+            ("ResoHDRegressor", "regression"),
+            ("EntroSketchClassifier", "classification"),
+        ];
+        for &(model_kind, synth_task) in supervised_cases {
+            let mut g = CanvasGraph::new(model_kind);
+            let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+            loader
+                .params
+                .insert("synthetic_rows".to_string(), json!(32));
+            loader
+                .params
+                .insert("synthetic_features".to_string(), json!(4));
+            loader
+                .params
+                .insert("synthetic_task".to_string(), json!(synth_task));
+            let l_id = g.add_node(loader).unwrap();
+            let s_id = g
+                .add_node(catalog.instantiate("TrainTestSplit", [100.0, 0.0]).unwrap())
+                .unwrap();
+            let mut model_node = catalog.instantiate(model_kind, [200.0, 0.0]).unwrap();
+            if model_kind == "SequentialNN" || model_kind == "ConvNetNode" {
+                model_node.params.insert("epochs".to_string(), json!(3));
+            }
+            if model_kind == "ConvNetNode" {
+                model_node.params.insert("height".to_string(), json!(2));
+                model_node.params.insert("width".to_string(), json!(2));
+            }
+            let m_id = g.add_node(model_node).unwrap();
+            let e_id = g
+                .add_node(catalog.instantiate("MetricsEval", [300.0, 0.0]).unwrap())
+                .unwrap();
+            g.connect(l_id, "data", s_id, "data").unwrap();
+            g.connect(s_id, "train", m_id, "data").unwrap();
+            g.connect(s_id, "test", e_id, "data").unwrap();
+            g.connect(m_id, "model", e_id, "model").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 4, "model {model_kind} failed");
+        }
+
+        // 6. Unsupervised clustering, RNN sequence training & experimental anomaly (4)
+        for unsup_kind in [
+            "OPTICS",
+            "SpectralClustering",
+            "RecurrentNetNode",
+            "EntroSketchAnomalyDetector",
+        ] {
+            let mut g = CanvasGraph::new(unsup_kind);
+            let mut loader = catalog.instantiate("CsvParquetLoader", [0.0, 0.0]).unwrap();
+            loader
+                .params
+                .insert("synthetic_rows".to_string(), json!(24));
+            loader
+                .params
+                .insert("synthetic_features".to_string(), json!(3));
+            let l_id = g.add_node(loader).unwrap();
+            let u_id = g
+                .add_node(catalog.instantiate(unsup_kind, [150.0, 0.0]).unwrap())
+                .unwrap();
+            g.connect(l_id, "data", u_id, "data").unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 2, "unsupervised {unsup_kind} failed");
+        }
+
+        // 7. BPE Tokenizer, Multi-Armed Bandit, SpatialPPO (3)
+        {
+            let mut g = CanvasGraph::new("BpeAndRl");
+            g.add_node(catalog.instantiate("BpeTokenizerNode", [0.0, 0.0]).unwrap())
+                .unwrap();
+            let mut bandit = catalog.instantiate("RlBanditNode", [0.0, 120.0]).unwrap();
+            bandit.params.insert("steps".to_string(), json!(60));
+            g.add_node(bandit).unwrap();
+            let mut sppo = catalog.instantiate("SpatialPPONode", [0.0, 240.0]).unwrap();
+            sppo.params.insert("total_timesteps".to_string(), json!(32));
+            sppo.params.insert("eval_episodes".to_string(), json!(2));
+            g.add_node(sppo).unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let sum = NativeCanvasExecutor::new()
+                .execute(&g, Arc::new(AtomicBool::new(false)), tx)
+                .unwrap();
+            assert_eq!(sum.completed_nodes, 3);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

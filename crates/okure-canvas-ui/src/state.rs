@@ -835,7 +835,7 @@ pub fn is_path_param_key(key: &str) -> bool {
 /// Returns predefined enum choices for known categorical node parameters.
 pub fn param_enum_choices(kind: &str, key: &str) -> &'static [&'static str] {
     match (kind, key) {
-        (_, "device") => &["cpu", "cuda"],
+        (_, "device") => &["cpu", "cuda", "wgpu", "tpu"],
         ("MetricsEval", "task") => &["auto", "regression", "classification"],
         (_, "task") | ("CsvParquetLoader", "synthetic_task") => &["regression", "classification"],
         ("CsvParquetLoader", "format") | ("PretrainedModelLoader", "format") => {
@@ -843,6 +843,10 @@ pub fn param_enum_choices(kind: &str, key: &str) -> &'static [&'static str] {
         }
         ("QuantizeNode", "quant_type") => &["NF4", "Q4_K", "BF16"],
         ("TrainLoRANode", "optimizer") => &["AdamW8bit", "Muon", "AdamW"],
+        ("SequentialNN", "optimizer") | ("ConvNetNode", "optimizer") => &["AdamW", "Adam", "SGD"],
+        ("SequentialNN", "norm") => &["layernorm", "rmsnorm", "none"],
+        ("SequentialNN", "activation") => &["gelu", "relu", "silu", "tanh", "sigmoid"],
+        ("RecurrentNetNode", "rnn_kind") => &["GRU", "LSTM", "RNN"],
         ("RlEnvNode", "env_kind") => &["CartPole", "Pendulum", "GridWorld"],
         ("RlAgentNode", "algorithm") => &[
             "PPO",
@@ -855,6 +859,14 @@ pub fn param_enum_choices(kind: &str, key: &str) -> &'static [&'static str] {
             "TD3",
         ],
         ("RlTabularAgentNode", "algorithm") => &["QLearning", "SARSA", "ExpectedSARSA"],
+        ("RlBanditNode", "bandit_algorithm") => &["UCB1", "EpsilonGreedy", "ThompsonSampling"],
+        ("RlBanditNode", "reward_type") => &["bernoulli", "gaussian"],
+        ("ResoHDRegressor", "loss") => &["huber", "mse"],
+        ("TweedieRegressor", "link") => &["auto", "identity", "log"],
+        ("SpectralClustering", "affinity") => &["rbf", "nearest_neighbors"],
+        ("SplineTransformer", "knots") => &["uniform", "quantile"],
+        ("SplineTransformer", "extrapolation") => &["constant", "linear", "periodic", "continue"],
+        ("MissingIndicator", "features") => &["all", "missing-only"],
         (_, "kernel") => &["rbf", "linear", "poly"],
         (_, "activation") => &["relu", "tanh", "logistic"],
         (_, "solver") => &["adam", "sgd"],

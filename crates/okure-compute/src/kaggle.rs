@@ -519,17 +519,14 @@ print(
         self.parse_dataset_list_response(response).await
     }
 
-    /// Lists datasets owned by the authenticated Kaggle user via `GET /datasets/list?mine=true`.
+    /// Lists datasets owned by the authenticated Kaggle user via `GET /datasets/list?group=my`.
     pub async fn list_user_datasets(&self) -> OkureResult<Vec<RemoteDatasetInfo>> {
         let url = format!("{}/datasets/list", self.base_url);
         let response = self
             .client
             .get(&url)
             .basic_auth(&self.credentials.username, Some(&self.credentials.key))
-            .query(&[
-                ("mine", "true"),
-                ("user", self.credentials.username.as_str()),
-            ])
+            .query(&[("group", "my")])
             .send()
             .await
             .map_err(|err| {

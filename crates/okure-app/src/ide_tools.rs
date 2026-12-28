@@ -14,7 +14,7 @@ use crate::runtime::spawn_tokio_channel;
 
 const MAX_UNTRACKED_DIFF_BYTES: u64 = 512 * 1024;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const RECENT_COMMITS_LIMIT: usize = 20;
+const RECENT_COMMITS_LIMIT: usize = 40;
 
 // ---------------------------------------------------------------------------
 // 1. Script Runner
@@ -473,9 +473,166 @@ pub struct GitBranchEntry {
 pub struct GitCommitEntry {
     pub hash: String,
     pub short_hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
     pub author: String,
     pub relative_date: String,
     pub message: String,
+}
+
+/// Visual lane geometry for a single commit row in the Git commit graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitGraphRow {
+    pub lane: usize,
+    pub color_idx: usize,
+    pub is_merge: bool,
+    pub is_head: bool,
+    /// Straight vertical rails passing behind this row: `(lane, color_idx)`.
+    pub pass_through: Vec<(usize, usize)>,
+    /// Incoming edges from top of row into this commit dot: `(from_lane, to_lane, color_idx)`.
+    pub in_edges: Vec<(usize, usize, usize)>,
+    /// Outgoing edges from this commit dot to bottom of row: `(from_lane, to_lane, color_idx)`.
+    pub out_edges: Vec<(usize, usize, usize)>,
+}
+
+/// Complete multi-lane DAG layout computed for a list of topological commits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitGraphLayout {
+    pub rows: Vec<GitGraphRow>,
+    pub max_lanes: usize,
+}
+
+/// Computes a compact VS Code-style multi-lane commit graph layout from topological `git log` entries.
+pub fn compute_git_graph_layout(commits: &[GitCommitEntry]) -> GitGraphLayout {
+    let mut active_lanes: Vec<Option<(String, usize)>> = Vec::new();
+    let mut next_color: usize = 0;
+    let mut rows = Vec::with_capacity(commits.len());
+    let mut max_lanes = 1usize;
+
+    for commit in commits {
+        let mut matching_lanes: Vec<usize> = active_lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                slot.as_ref()
+                    .and_then(|(h, _)| (h == &commit.hash).then_some(i))
+            })
+            .collect();
+
+        let (lane, color_idx, had_incoming) =
+            if let Some(first_lane) = matching_lanes.first().copied() {
+                matching_lanes.remove(0);
+                let c = active_lanes[first_lane].as_ref().map_or(0, |(_, c)| *c);
+                (first_lane, c, true)
+            } else {
+                let c = next_color;
+                next_color = next_color.wrapping_add(1);
+                if let Some(free) = active_lanes.iter().position(Option::is_none) {
+                    active_lanes[free] = Some((commit.hash.clone(), c));
+                    (free, c, false)
+                } else {
+                    let idx = active_lanes.len();
+                    active_lanes.push(Some((commit.hash.clone(), c)));
+                    (idx, c, false)
+                }
+            };
+
+        let mut in_edges = Vec::new();
+        if had_incoming {
+            in_edges.push((lane, lane, color_idx));
+        }
+        // Converge any duplicate lanes expecting this same commit into `lane`.
+        for extra_lane in matching_lanes {
+            if let Some((_, extra_color)) = active_lanes[extra_lane].take() {
+                in_edges.push((extra_lane, lane, extra_color));
+            }
+        }
+
+        // Remaining active lanes pass straight through from top to bottom.
+        let mut pass_through = Vec::new();
+        for (i, slot) in active_lanes.iter().enumerate() {
+            if i != lane
+                && let Some((_, c)) = slot
+            {
+                pass_through.push((i, *c));
+            }
+        }
+
+        // Route outgoing edges to parents (first parent continues lane; extra parents branch out).
+        let mut out_edges = Vec::new();
+        if commit.parents.is_empty() {
+            active_lanes[lane] = None;
+        } else {
+            let first_parent = &commit.parents[0];
+            if let Some((existing_lane, existing_color)) =
+                active_lanes.iter().enumerate().find_map(|(i, slot)| {
+                    if i == lane {
+                        return None;
+                    }
+                    slot.as_ref()
+                        .and_then(|(h, c)| (h == first_parent).then_some((i, *c)))
+                })
+            {
+                // Collapse branch back into the already-active parent lane.
+                out_edges.push((lane, existing_lane, color_idx));
+                let _ = existing_color;
+                active_lanes[lane] = None;
+            } else {
+                active_lanes[lane] = Some((first_parent.clone(), color_idx));
+                out_edges.push((lane, lane, color_idx));
+            }
+
+            for parent in commit.parents.iter().skip(1) {
+                if let Some((existing_lane, existing_color)) =
+                    active_lanes.iter().enumerate().find_map(|(i, slot)| {
+                        slot.as_ref()
+                            .and_then(|(h, c)| (h == parent).then_some((i, *c)))
+                    })
+                {
+                    out_edges.push((lane, existing_lane, existing_color));
+                } else {
+                    let branch_color = next_color;
+                    next_color = next_color.wrapping_add(1);
+                    let target_lane =
+                        if let Some(free) = active_lanes.iter().position(Option::is_none) {
+                            active_lanes[free] = Some((parent.clone(), branch_color));
+                            free
+                        } else {
+                            let idx = active_lanes.len();
+                            active_lanes.push(Some((parent.clone(), branch_color)));
+                            idx
+                        };
+                    out_edges.push((lane, target_lane, branch_color));
+                }
+            }
+        }
+
+        while active_lanes.last().is_some_and(Option::is_none) {
+            active_lanes.pop();
+        }
+
+        let row_max_lane = std::iter::once(lane)
+            .chain(pass_through.iter().map(|(l, _)| *l))
+            .chain(in_edges.iter().flat_map(|(a, b, _)| [*a, *b]))
+            .chain(out_edges.iter().flat_map(|(a, b, _)| [*a, *b]))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        max_lanes = max_lanes.max(row_max_lane);
+
+        let is_head = commit.refs.iter().any(|r| r.starts_with("HEAD"));
+        rows.push(GitGraphRow {
+            lane,
+            color_idx,
+            is_merge: commit.parents.len() > 1,
+            is_head,
+            pass_through,
+            in_edges,
+            out_edges,
+        });
+    }
+
+    GitGraphLayout { rows, max_lanes }
 }
 
 /// A single stash entry reported by `git stash list`.
@@ -610,9 +767,11 @@ pub fn git_status_snapshot_channel(
         let recent_commits = match tokio_git_command(&root)
             .args([
                 "log",
+                "--all",
+                "--topo-order",
                 "-n",
                 limit_str.as_str(),
-                "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s",
+                "--pretty=format:%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ar%x1f%s",
             ])
             .output()
             .await
@@ -1004,19 +1163,39 @@ fn parse_commit_log(output: &str) -> Vec<GitCommitEntry> {
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(5, '\x1f');
-        let (Some(hash), Some(short_hash), Some(author), Some(relative_date), Some(message)) = (
+        let mut parts = line.splitn(7, '\x1f');
+        let (
+            Some(hash),
+            Some(short_hash),
+            Some(parents_raw),
+            Some(refs_raw),
+            Some(author),
+            Some(relative_date),
+            Some(message),
+        ) = (
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
-        ) else {
+            parts.next(),
+            parts.next(),
+        )
+        else {
             continue;
         };
+        let parents = parents_raw.split_whitespace().map(str::to_string).collect();
+        let refs = refs_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string)
+            .collect();
         entries.push(GitCommitEntry {
             hash: hash.to_string(),
             short_hash: short_hash.to_string(),
+            parents,
+            refs,
             author: author.to_string(),
             relative_date: relative_date.to_string(),
             message: message.to_string(),
@@ -1095,7 +1274,7 @@ pub fn git_create_branch(root: &Path, name: &str) -> Result<String, String> {
     }
 }
 
-/// Returns up to `limit` recent commit entries from `git log`.
+/// Returns up to `limit` recent commit entries from `git log` in topological order across branches.
 pub fn git_log(root: &Path, limit: usize) -> Vec<GitCommitEntry> {
     if limit == 0 {
         return Vec::new();
@@ -1104,9 +1283,11 @@ pub fn git_log(root: &Path, limit: usize) -> Vec<GitCommitEntry> {
     match git_command(root)
         .args([
             "log",
+            "--all",
+            "--topo-order",
             "-n",
             limit_str.as_str(),
-            "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s",
+            "--pretty=format:%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ar%x1f%s",
         ])
         .output()
     {
@@ -1731,5 +1912,45 @@ mod tests {
             .recv_blocking()
             .unwrap();
         assert!(push_res.is_err());
+    }
+
+    #[test]
+    fn git_graph_layout_tracks_branches_and_merges() {
+        let mk = |h: &str, parents: &[&str], refs: &[&str], msg: &str| GitCommitEntry {
+            hash: h.to_string(),
+            short_hash: h.to_string(),
+            parents: parents.iter().map(|s| (*s).to_string()).collect(),
+            refs: refs.iter().map(|s| (*s).to_string()).collect(),
+            author: "Alice".to_string(),
+            relative_date: "1m ago".to_string(),
+            message: msg.to_string(),
+        };
+        // Merge commit M -> parents [A, B], where B -> parent [A], A -> parent [Root].
+        let commits = vec![
+            mk("M", &["A", "B"], &["HEAD -> main"], "Merge branch 'feat'"),
+            mk("B", &["A"], &["feat"], "feat: add graph"),
+            mk("A", &["R"], &[], "main: base"),
+            mk("R", &[], &[], "init"),
+        ];
+        let layout = compute_git_graph_layout(&commits);
+        assert_eq!(layout.rows.len(), 4);
+        assert!(layout.max_lanes >= 2);
+        // Merge row opens lane 1 for second parent B.
+        assert!(layout.rows[0].is_merge);
+        assert!(layout.rows[0].is_head);
+        assert_eq!(layout.rows[0].lane, 0);
+        assert_eq!(layout.rows[0].out_edges.len(), 2);
+        // Feature commit B sits on lane 1 and collapses back into lane 0 (parent A).
+        assert_eq!(layout.rows[1].lane, 1);
+        assert!(
+            layout.rows[1]
+                .out_edges
+                .iter()
+                .any(|&(from, to, _)| from == 1 && to == 0)
+        );
+        // Base commit A sits on lane 0 and root commit R has no outgoing edges.
+        assert_eq!(layout.rows[2].lane, 0);
+        assert_eq!(layout.rows[3].lane, 0);
+        assert!(layout.rows[3].out_edges.is_empty());
     }
 }
